@@ -1,0 +1,291 @@
+import json
+from dataclasses import dataclass
+from uuid import UUID
+
+from django.db import IntegrityError, transaction
+
+from .configuration import save_task_configuration
+from .models import CredentialReference, Detection, MonitorTask, WebhookChannel
+
+
+FORMAT_VERSION = 1
+MAX_TASKS = 100
+MAX_BYTES = 512 * 1024
+
+Source = MonitorTask.Source
+Kind = Detection.Kind
+
+TARGET_FIELDS = {
+    Source.GITHUB: ("owner", "repo", "auth_scope", "token_env", "token_credential"),
+    Source.GITLAB: ("gitlab_api_url", "gitlab_project", "auth_scope", "token_env", "token_credential"),
+    Source.GIT: (
+        "git_remote_url", "git_auth", "token_env", "token_credential", "git_username_env",
+        "git_username_credential", "ssh_key_env", "ssh_key_credential",
+    ),
+    Source.WEB: ("web_url",),
+    Source.DIRECTORY: ("web_url",),
+}
+TASK_FIELDS = {
+    "config_id", "name", "software_group", "source", "interval_minutes", "failure_alerts_enabled",
+    "failure_threshold", "target", "detections", "channels",
+}
+CREDENTIAL_FIELDS = {
+    "token_credential": "token_env",
+    "git_username_credential": "git_username_env",
+    "ssh_key_credential": "ssh_key_env",
+}
+COMMIT_RULES = {"branch": ("commit_branch", str)}
+TAG_RULES = {"include": ("tag_include", str), "exclude": ("tag_exclude", str)}
+VERSION_RULES = {
+    "pattern": ("version_pattern", str), "strategy": ("version_strategy", str),
+    "strip_v": ("version_strip_v", bool), "include": ("version_include", str), "exclude": ("version_exclude", str),
+}
+DETECTION_RULES = {
+    Source.GITHUB: {
+        Kind.COMMIT: COMMIT_RULES,
+        Kind.RELEASE: {"include_prereleases": ("include_prereleases", bool)},
+        Kind.TAG: TAG_RULES,
+    },
+    Source.GITLAB: {
+        Kind.COMMIT: COMMIT_RULES,
+        Kind.RELEASE: {"include": ("release_include", str), "exclude": ("release_exclude", str)},
+        Kind.TAG: TAG_RULES,
+    },
+    Source.GIT: {Kind.COMMIT: COMMIT_RULES, Kind.TAG: TAG_RULES},
+    Source.WEB: {Kind.VERSION: VERSION_RULES},
+    Source.DIRECTORY: {Kind.VERSION: {
+        **VERSION_RULES,
+        "entry_type": ("entry_type", str), "entry_include": ("entry_include", str), "entry_exclude": ("entry_exclude", str),
+    }},
+}
+
+
+class TaskConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class NewTask:
+    task: MonitorTask
+    rules: dict
+    channels: tuple
+
+
+def _source_fields(task):
+    fields = TARGET_FIELDS[task.source]
+    if task.source == Source.GIT:
+        base = ("git_remote_url", "git_auth")
+        if task.git_auth == MonitorTask.GitAuth.HTTPS_TOKEN:
+            return (*base, "token_env", "token_credential", "git_username_env", "git_username_credential")
+        if task.git_auth == MonitorTask.GitAuth.SSH_KEY:
+            return (*base, "ssh_key_env", "ssh_key_credential")
+        return base
+    return fields
+
+
+def _export_task(task):
+    target = {}
+    for name in _source_fields(task):
+        value = getattr(task, name)
+        if value:
+            target[name] = value.alias if name in CREDENTIAL_FIELDS else value
+    for reference, env_name in CREDENTIAL_FIELDS.items():
+        if reference in target:
+            target.pop(env_name, None)
+    rules = {}
+    for detection in task.detections.all():
+        if not detection.enabled:
+            continue
+        allowed_rules = DETECTION_RULES[task.source].get(detection.kind)
+        if allowed_rules is None or not isinstance(detection.rules, dict):
+            raise TaskConfigError("选中任务有不支持的检测项或规则。")
+        selected = {key: detection.rules[key] for key in allowed_rules if key in detection.rules}
+        if any(type(value) is not allowed_rules[key][1] for key, value in selected.items()):
+            raise TaskConfigError("选中任务有无效的检测规则值。")
+        rules[detection.kind] = selected
+    aliases = sorted(channel.alias for channel in task.channels.all())
+    if not all(aliases):
+        raise TaskConfigError("选中任务绑定的通道缺少别名。")
+    return {
+        "config_id": str(task.config_id), "name": task.name, "software_group": task.software_group,
+        "source": task.source, "interval_minutes": task.interval_minutes, "target": target,
+        "detections": rules, "channels": aliases,
+        "failure_alerts_enabled": task.failure_alerts_enabled, "failure_threshold": task.failure_threshold,
+    }
+
+
+def export_task_configs(queryset):
+    tasks = list(queryset.select_related(*CREDENTIAL_FIELDS).prefetch_related("detections", "channels")[:MAX_TASKS + 1])
+    if not tasks:
+        raise TaskConfigError("请选择要导出的任务。")
+    if len(tasks) > MAX_TASKS:
+        raise TaskConfigError(f"单次导出最多 {MAX_TASKS} 个任务。")
+    if any(task.source not in TARGET_FIELDS for task in tasks):
+        raise TaskConfigError("选中任务包含不支持的数据源。")
+    document = {
+        "format_version": FORMAT_VERSION,
+        "tasks": [_export_task(task) for task in tasks],
+    }
+    file_bytes = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(file_bytes) > MAX_BYTES:
+        raise TaskConfigError(f"导出超过 {MAX_BYTES // 1024} KiB，请减少所选任务。")
+    return file_bytes
+
+
+def _unique_pairs(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise TaskConfigError("JSON 包含重复字段。")
+        values[key] = value
+    return values
+
+
+def _reject_json_constant(value):
+    raise TaskConfigError("JSON 包含不支持的数值。")
+
+
+def parse_task_configs(raw):
+    if not isinstance(raw, (str, bytes)):
+        raise TaskConfigError("请选择 UTF-8 JSON 文件或粘贴 JSON。")
+    try:
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if len(raw) > MAX_BYTES:
+            raise TaskConfigError(f"配置文件超过 {MAX_BYTES // 1024} KiB。")
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+        # JSON escapes can encode lone surrogates that SQLite cannot store as UTF-8.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except TaskConfigError:
+        raise
+    except (ValueError, RecursionError):
+        raise TaskConfigError("配置必须是有效的 UTF-8 JSON。") from None
+    if not isinstance(data, dict) or set(data) != {"format_version", "tasks"}:
+        raise TaskConfigError("JSON 仅接受 format_version 和 tasks。")
+    if type(data["format_version"]) is not int or data["format_version"] != FORMAT_VERSION:
+        raise TaskConfigError("不支持此配置格式版本。")
+    rows = data["tasks"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_TASKS:
+        raise TaskConfigError(f"每次导入须包含 1 至 {MAX_TASKS} 个任务。")
+    return rows
+
+
+def _credential(alias, field):
+    if not alias:
+        return ""
+    try:
+        return CredentialReference.objects.get(alias=alias).pk
+    except (CredentialReference.DoesNotExist, CredentialReference.MultipleObjectsReturned):
+        raise TaskConfigError(f"凭据引用字段 {field} 的别名不存在或不唯一。") from None
+
+
+def _target_data(target, source):
+    if not isinstance(target, dict) or not set(target).issubset(TARGET_FIELDS[source]):
+        raise TaskConfigError("target 含当前来源不支持的字段，或格式不正确。")
+    if any(not isinstance(value, str) for value in target.values()):
+        raise TaskConfigError("target 中的字段必须是文本。")
+    values = dict(target)
+    if "git_auth" in values and values["git_auth"] not in MonitorTask.GitAuth.values:
+        raise TaskConfigError("Git 认证方式无效。")
+    for field, env_field in CREDENTIAL_FIELDS.items():
+        if field in values:
+            if values[field] and values.get(env_field):
+                raise TaskConfigError("同一认证字段请只提供凭据别名或环境变量名。")
+            values[field] = _credential(values[field], field)
+    return values
+
+
+def _detection_data(detections, source):
+    allowed = DETECTION_RULES[source]
+    if not isinstance(detections, dict) or not set(detections).issubset(allowed):
+        raise TaskConfigError("detections 含当前来源不支持的检测项，或格式不正确。")
+    if source in (Source.WEB, Source.DIRECTORY) and set(detections) != {Kind.VERSION}:
+        raise TaskConfigError("网页或目录必须配置 Version 检测项。")
+    values = {"checks": [kind for kind in detections if kind != Kind.VERSION]}
+    for kind, rule in detections.items():
+        fields = allowed[kind]
+        if not isinstance(rule, dict) or not set(rule).issubset(fields):
+            raise TaskConfigError("检测项包含不支持的规则。")
+        for key, value in rule.items():
+            field, expected_type = fields[key]
+            if type(value) is not expected_type:
+                raise TaskConfigError(f"检测规则字段 {key} 类型不正确。")
+            values[field] = value
+    return values
+
+
+def _channels(aliases):
+    if not isinstance(aliases, list) or any(not isinstance(alias, str) or not alias for alias in aliases):
+        raise TaskConfigError("channels 必须是通道别名列表。")
+    if len(set(aliases)) != len(aliases):
+        raise TaskConfigError("通道别名重复。")
+    channels = WebhookChannel.objects.in_bulk(aliases, field_name="alias")
+    if len(channels) != len(aliases):
+        raise TaskConfigError("绑定的通道别名不存在或不唯一。")
+    return tuple(channels[alias] for alias in aliases)
+
+
+def _prepare_task(row, form_class):
+    if not isinstance(row, dict) or not set(row).issubset(TASK_FIELDS):
+        raise TaskConfigError("任务包含不支持的配置字段。")
+    identity = row.get("config_id")
+    try:
+        if not isinstance(identity, str):
+            raise ValueError
+        identity = UUID(identity)
+    except ValueError:
+        raise TaskConfigError("config_id 必须为 UUID。") from None
+    source = row.get("source")
+    if not isinstance(source, str) or source not in TARGET_FIELDS:
+        raise TaskConfigError("数据源类型无效。")
+    values = {"source": source, "enabled": False}
+    for key, default in (
+        ("name", ""), ("software_group", ""), ("interval_minutes", 15),
+        ("failure_alerts_enabled", False), ("failure_threshold", 3),
+    ):
+        value = row.get(key, default)
+        if type(value) is not type(default):
+            raise TaskConfigError(f"字段 {key} 类型不正确。")
+        values[key] = value
+    values.update(_target_data(row.get("target"), source))
+    values.update(_detection_data(row.get("detections"), source))
+    channels = _channels(row.get("channels", []))
+    form = form_class(data={**values, "channels": [channel.pk for channel in channels]}, allow_empty_checks=True)
+    if not form.is_valid():
+        fields = [(form.fields[key].label or key) if key in form.fields else "任务" for key in form.errors]
+        raise TaskConfigError(f"字段校验失败（{'、'.join(fields)}）。")
+    task = form.save(commit=False)
+    task.config_id = identity
+    return NewTask(task, form.detection_rules(), channels)
+
+
+def prepare_task_configs(raw, form_class):
+    seen = set()
+    tasks = []
+    for index, row in enumerate(parse_task_configs(raw), start=1):
+        try:
+            plan = _prepare_task(row, form_class)
+            if plan.task.config_id in seen:
+                raise TaskConfigError("config_id 在文件中重复。")
+        except TaskConfigError as exc:
+            raise TaskConfigError(f"第 {index} 项校验失败。{exc}") from None
+        seen.add(plan.task.config_id)
+        tasks.append(plan)
+    existing = MonitorTask.objects.filter(config_id__in=seen).values_list("config_id", flat=True)
+    conflicts = set(existing)
+    for index, plan in enumerate(tasks, start=1):
+        if plan.task.config_id in conflicts:
+            raise TaskConfigError(f"第 {index} 项的 config_id 已存在。")
+    return tasks
+
+
+@transaction.atomic
+def apply_task_configs(raw, form_class):
+    tasks = prepare_task_configs(raw, form_class)
+    try:
+        for plan in tasks:
+            save_task_configuration(plan.task, plan.rules)
+            plan.task.channels.set(plan.channels)
+    except IntegrityError:
+        raise TaskConfigError("导入遇到配置冲突，整批未写入。") from None
+    return len(tasks)

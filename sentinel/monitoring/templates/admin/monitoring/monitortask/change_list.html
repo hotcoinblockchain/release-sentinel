@@ -1,0 +1,10 @@
+{% extends "admin/change_list.html" %}
+{% block object-tools-items %}
+  {% if show_monitoring_overview %}
+    <li><a href="{% url 'admin:monitoring_overview' %}">运行概览</a></li>
+  {% endif %}
+  {% if can_transfer_task_config %}
+    <li><a href="{% url 'admin:monitoring_monitortask_import_config' %}">导入任务配置</a></li>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

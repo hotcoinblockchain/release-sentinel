@@ -1,0 +1,392 @@
+import logging
+from datetime import timedelta
+from fnmatch import fnmatchcase
+from itertools import batched, islice
+from urllib.parse import quote
+from uuid import uuid4
+
+from django.db import transaction
+from django.db.models import F
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+from .configuration import ALERT_FIELDS, reset_alert, task_status
+from .models import Delivery, Detection, MonitorTask, ObservedObject, UpdateEvent
+from .source_errors import SourceError
+
+
+logger = logging.getLogger(__name__)
+
+
+def event(item, now, event_type, new_value="", *, old_value="", details=None, url="", upstream_at=None,
+          incident_id=None):
+    return UpdateEvent(
+        detection=item, task_name=item.task.name, repository=item.task.repository,
+        source=item.task.source, kind=item.kind, event_type=event_type, old_value=old_value, new_value=new_value,
+        details=details or {}, url=url, discovered_at=now, upstream_at=upstream_at, incident_id=incident_id,
+    )
+
+
+def store_commit(item, result, now):
+    sha = result["sha"]
+    branch = item.rules["branch"]
+    upstream_at = parse_datetime(result["upstream_at"]) if result["upstream_at"] else None
+    details = {"branch": branch, "message": result["message"], "url": result["url"]}
+    ObservedObject.objects.update_or_create(
+        detection=item, generation=item.generation, key=sha,
+        defaults={"value": sha, "details": details, "upstream_at": upstream_at, "last_seen_at": now},
+        create_defaults={
+            "value": sha, "details": details, "upstream_at": upstream_at,
+            "first_seen_at": now, "last_seen_at": now,
+        },
+    )
+    events = []
+    if item.initialized_at is not None and item.last_value["sha"] != sha:
+        events.append(event(
+            item, now, UpdateEvent.Type.COMMIT_HEAD_CHANGED, sha, old_value=item.last_value["sha"],
+            details={"branch": branch, "message": result["message"]},
+            url=result["url"], upstream_at=upstream_at,
+        ))
+    return result, events
+
+
+def eligible_records(item, result):
+    if item.kind == Detection.Kind.RELEASE:
+        if item.task.source == MonitorTask.Source.GITLAB:
+            for record in result:
+                if matches_patterns(record["tag"], item.rules):
+                    yield str(record["id"]), record
+            return
+        for record in result:
+            if not record["draft"] and (not record["prerelease"] or item.rules["include_prereleases"]):
+                yield str(record["id"]), record
+    else:
+        for record in result:
+            name = record["name"]
+            if matches_patterns(name, item.rules):
+                yield name, record
+
+
+def matches_patterns(name, rules):
+    include, exclude = rules.get("include", ""), rules.get("exclude", "")
+    return (not include or fnmatchcase(name, include)) and not (exclude and fnmatchcase(name, exclude))
+
+
+def release_change(item, now, record, previous):
+    upstream_at = parse_datetime(record["upstream_at"]) if record["upstream_at"] else None
+    if item.task.source == MonitorTask.Source.GITLAB:
+        phase = "scheduled" if upstream_at > now else "published"
+    else:
+        phase = "prerelease" if record["prerelease"] else "published"
+    seen = list(previous.details["seen_phases"]) if previous else []
+    details = {"release_id": record["id"], "title": record["title"], "phase": phase}
+    change = None
+    if phase not in seen:
+        if phase != "scheduled" and item.initialized_at is not None and "published" not in seen:
+            kind = UpdateEvent.Type.RELEASE_PRERELEASED if phase == "prerelease" else UpdateEvent.Type.RELEASE_PUBLISHED
+            change = event(
+                item, now, kind, record["tag"], details=details,
+                url=record["url"], upstream_at=upstream_at,
+            )
+        seen.append(phase)
+    return record["tag"], {**details, "seen_phases": seen, "url": record["url"]}, upstream_at, change
+
+
+def tag_change(item, now, record, previous):
+    name, sha = record["name"], record["sha"]
+    details = {"tag": name}
+    if "raw_oid" in record:
+        details["raw_oid"] = record["raw_oid"]
+    if item.task.source == MonitorTask.Source.GITHUB:
+        url = f"https://github.com/{item.task.repository}/tree/{quote(name, safe='')}"
+    else:
+        url = record.get("url", "")
+    upstream_at = parse_datetime(record["upstream_at"]) if record.get("upstream_at") else None
+    change = None
+    if item.initialized_at is not None and (previous is None or previous.value != sha):
+        kind = UpdateEvent.Type.TAG_TARGET_CHANGED if previous else UpdateEvent.Type.TAG_CREATED
+        change = event(
+            item, now, kind, sha, old_value=previous.value if previous else "", details=details,
+            url=url, upstream_at=upstream_at,
+        )
+    return sha, details, upstream_at, change
+
+
+def store_observed(item, records, now, change_record):
+    objects = ObservedObject.objects.filter(detection=item, generation=item.generation)
+    previous = {}
+    for keys in batched(records, 500):
+        previous.update((obj.key, obj) for obj in objects.filter(key__in=keys))
+
+    created, updated, unchanged, events = [], [], [], []
+    for key, record in records.items():
+        obj = previous.get(key)
+        value, details, upstream_at, change = change_record(item, now, record, obj)
+        if change is not None:
+            events.append(change)
+        if obj is None:
+            created.append(ObservedObject(
+                detection=item, generation=item.generation, key=key, value=value, details=details,
+                upstream_at=upstream_at, first_seen_at=now, last_seen_at=now,
+            ))
+        elif (obj.value, obj.details, obj.upstream_at) != (value, details, upstream_at):
+            obj.value, obj.details, obj.upstream_at, obj.last_seen_at = value, details, upstream_at, now
+            updated.append(obj)
+        else:
+            unchanged.append(obj.pk)
+
+    ObservedObject.objects.bulk_create(created)
+    ObservedObject.objects.bulk_update(updated, ["value", "details", "upstream_at", "last_seen_at"])
+    for pks in batched(unchanged, 500):
+        objects.filter(pk__in=pks).update(last_seen_at=now)
+    return events
+
+
+def store_list(item, result, now):
+    records = dict(eligible_records(item, result))
+    change_record = release_change if item.kind == Detection.Kind.RELEASE else tag_change
+    events = store_observed(item, records, now, change_record)
+    sample_field = "tag" if item.kind == Detection.Kind.RELEASE else "name"
+    sample = [record[sample_field] for record in islice(records.values(), 5)]
+    return {"count": len(records), "sample": sample}, events
+
+
+def store_versions(item, result, now):
+    records = {record["version"]: record for record in result["versions"]}
+    final_url = result["final_url"]
+    discover = result["strategy"] == "all"
+    item.last_notice = "" if records else "无符合条件版本"
+    if not records and not discover:
+        return item.last_value, []
+
+    def observe(item, now, record, previous):
+        version = record["version"]
+        details = {
+            "raw_versions": record["raw_versions"], "links": record["links"],
+            "source_url": item.task.web_url, "final_url": final_url,
+        }
+        change = None
+        if item.initialized_at is not None:
+            url = next(iter(record["links"]), final_url)
+            if discover and previous is None:
+                change = event(item, now, UpdateEvent.Type.VERSION_DISCOVERED, version, details=details, url=url)
+            if not discover and item.last_value["version"] != version:
+                change = event(
+                    item, now, UpdateEvent.Type.VERSION_CHANGED, version, old_value=item.last_value["version"],
+                    details=details, url=url,
+                )
+        return version, details, None, change
+
+    events = store_observed(item, records, now, observe)
+    if discover:
+        return {"count": len(records), "sample": list(islice(records, 5)), "final_url": final_url}, events
+    return {"version": next(iter(records)), "final_url": final_url}, events
+
+
+def alert_event(item, now, event_type):
+    return event(
+        item, now, event_type, incident_id=item.incident_id,
+        details={
+            "first_failed_at": item.first_failed_at.isoformat(),
+            "consecutive_failures": item.alert_failure_count,
+            "error_category": item.error_category,
+            "error": item.last_error,
+            "initialized": item.initialized_at is not None,
+        },
+    )
+
+
+def record_failure(item, now, error):
+    item.consecutive_failures += 1
+    item.error_category = error.category
+    item.last_error = str(error)
+    if not item.task.failure_alerts_enabled:
+        return []
+    item.alert_failure_count += 1
+    item.first_failed_at = item.first_failed_at or now
+    if item.incident_id is not None or item.alert_failure_count < item.task.failure_threshold:
+        return []
+    item.incident_id = uuid4()
+    return [alert_event(item, now, UpdateEvent.Type.SOURCE_FAILED)]
+
+
+def persist_events(item, events):
+    if not events:
+        return
+    UpdateEvent.objects.bulk_create(events)
+    bound = item.task.channels.all()
+    channels = list(bound.filter(enabled=True).values_list("pk", "target_revision"))
+    deliveries = []
+    for update in events:
+        payload = update.webhook_payload()
+        targets = channels
+        if update.event_type == UpdateEvent.Type.SOURCE_RECOVERED:
+            targets = Delivery.objects.filter(
+                event__incident_id=update.incident_id,
+                event__event_type=UpdateEvent.Type.SOURCE_FAILED,
+                channel__in=bound,
+                target_revision=F("channel__target_revision"),
+            ).values_list("channel_id", "target_revision")
+        deliveries.extend(
+            Delivery(event=update, channel_id=channel_id, payload=payload, target_revision=revision)
+            for channel_id, revision in targets
+        )
+    Delivery.objects.bulk_create(deliveries)
+
+
+@transaction.atomic
+def save_result(snapshot, result=None, *, error=None):
+    item = Detection.objects.select_related("task").filter(
+        pk=snapshot.pk, revision=snapshot.revision, enabled=True, task__enabled=True
+    ).first()
+    if item is None:
+        return None
+
+    now = timezone.now()
+    item.last_checked_at = now
+    fields = ["last_checked_at", "consecutive_failures", "error_category", "last_error", *ALERT_FIELDS]
+    if error is not None:
+        events = record_failure(item, now, error)
+        item.save(update_fields=fields)
+        persist_events(item, events)
+        return len(events)
+
+    if item.kind == Detection.Kind.VERSION:
+        item.last_value, events = store_versions(item, result, now)
+        if result["versions"] or result["strategy"] == "all":
+            item.initialized_at = item.initialized_at or now
+        fields.append("last_notice")
+    else:
+        store = store_commit if item.kind == Detection.Kind.COMMIT else store_list
+        item.last_value, events = store(item, result, now)
+        item.initialized_at = item.initialized_at or now
+    if item.incident_id is not None:
+        events.insert(0, alert_event(item, now, UpdateEvent.Type.SOURCE_RECOVERED))
+    reset_alert(item)
+    item.last_success_at = now
+    item.consecutive_failures = 0
+    item.error_category = item.last_error = ""
+    item.save(update_fields=[*fields, "last_value", "initialized_at", "last_success_at"])
+    persist_events(item, events)
+    return len(events)
+
+
+@transaction.atomic
+def finish_check(snapshot, retry_at, *, executed):
+    task = MonitorTask.objects.filter(pk=snapshot.pk).first()
+    if task is None:
+        return
+    task.status = task_status(task.enabled, task.detections.all())
+    fields = ["status"]
+    if task.schedule_revision == snapshot.schedule_revision:
+        now = timezone.now()
+        task.next_check_at = now + timedelta(minutes=task.interval_minutes)
+        if retry_at is not None:
+            task.next_check_at = max(task.next_check_at, retry_at)
+        fields.append("next_check_at")
+        if executed:
+            task.last_checked_at = now
+            fields.append("last_checked_at")
+        if task.request_revision == snapshot.request_revision and task.check_requested_at is not None:
+            task.check_requested_at = None
+            fields.append("check_requested_at")
+    task.save(update_fields=fields)
+
+
+def check_task(task_id, collector):
+    with transaction.atomic():
+        task = MonitorTask.objects.filter(pk=task_id, enabled=True).first()
+        if task is None:
+            return
+        detections = list(task.detections.filter(enabled=True).order_by("pk"))
+
+    retry_at = None
+    executed = False
+    for item in detections:
+        try:
+            result = collector.scan(task, item)
+        except SourceError as error:
+            if error.retry_at is not None:
+                retry_at = max(retry_at, error.retry_at) if retry_at else error.retry_at
+            if error.skipped:
+                logger.info("task=%s detection=%s result=skipped category=%s", task.pk, item.kind, error.category)
+            elif save_result(item, error=error) is not None:
+                executed = True
+                logger.warning("task=%s detection=%s result=failed category=%s", task.pk, item.kind, error.category)
+            else:
+                logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
+        else:
+            count = save_result(item, result)
+            if count is None:
+                logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
+            else:
+                executed = True
+                logger.info("task=%s detection=%s result=ok events=%s", task.pk, item.kind, count)
+
+    finish_check(task, retry_at, executed=executed)
+
+
+def connection_preview(result):
+    fields = ("request_ok", "final_url", "matches", "valid", "eligible", "merged", "samples", "strategy")
+    preview = {field: result[field] for field in fields if field in result}
+    versions = result.get("versions", [])
+    selected = [
+        {
+            "version": item["version"],
+            "raw_versions": item["raw_versions"][:5],
+            "links": item["links"][:5],
+        }
+        for item in versions[:10]
+    ]
+    preview["selected"] = selected
+    preview["selected_count"] = len(versions)
+    preview["truncated"] = (
+        len(versions) > len(selected) or result.get("samples_truncated", False)
+        or any(len(item["links"]) > 5 or len(item["raw_versions"]) > 5 for item in versions[:10])
+    )
+    return preview
+
+
+def check_connection(task_id, collector):
+    with transaction.atomic():
+        task = MonitorTask.objects.filter(pk=task_id, connection_requested_at__isnull=False).first()
+        if task is None:
+            return
+        items = list(task.detections.filter(enabled=True).order_by("pk"))
+
+    errors = []
+    preview = {}
+    if task.is_web_source:
+        item = next((item for item in items if item.kind == Detection.Kind.VERSION), None)
+        if item is None:
+            errors.append("任务缺少版本检测配置")
+        else:
+            try:
+                preview = connection_preview(collector.preview(task, item))
+            except SourceError as error:
+                preview = connection_preview(error.preview or {"request_ok": False})
+                errors.append(f"[{error.category}] {error}")
+    else:
+        for item in items or [Detection(kind=Detection.Kind.TAG)]:
+            try:
+                collector.scan(task, item)
+            except SourceError as error:
+                errors.append(f"{item.get_kind_display()} [{error.category}] {error}")
+                if error.retry_at is not None:
+                    break
+    status = MonitorTask.ConnectionStatus
+    changed = MonitorTask.objects.filter(
+        pk=task_id,
+        schedule_revision=task.schedule_revision,
+        connection_request_revision=task.connection_request_revision,
+    ).update(
+        connection_requested_at=None,
+        connection_checked_at=timezone.now(),
+        connection_status=status.FAILED if errors else status.OK,
+        connection_error="\n".join(errors),
+        connection_preview=preview,
+    )
+    logger.info(
+        "task=%s source=%s connection=%s",
+        task_id, task.source, ("failed" if errors else "ok") if changed else "stale",
+    )

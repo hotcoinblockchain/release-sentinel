@@ -1,0 +1,45 @@
+{% extends "admin/base_site.html" %}
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">首页</a>
+    › <a href="{% url 'admin:monitoring_monitortask_changelist' %}">监控任务</a>
+    › 导入任务配置
+  </div>
+{% endblock %}
+{% block content %}
+  {% if import_error %}<p class="errornote" role="alert">{{ import_error }}</p>{% endif %}
+  {% if confirmation %}
+    <p>{{ plans|length }} 个新增任务通过校验。导入后全部暂停。</p>
+    <table>
+      <thead><tr><th>名称</th><th>数据源</th><th>监控目标</th><th>检测项</th><th>间隔（分钟）</th><th>通道别名</th></tr></thead>
+      <tbody>
+        {% for plan in plans %}
+          <tr>
+            <td>{{ plan.task.name }}</td>
+            <td>{{ plan.task.get_source_display }}</td>
+            <td>{{ plan.task.repository }}</td>
+            <td>{{ plan.rules.keys|join:", " }}</td>
+            <td>{{ plan.task.interval_minutes }}</td>
+            <td>{% for channel in plan.channels %}{{ channel.alias }}{% if not forloop.last %}、{% endif %}{% empty %}—{% endfor %}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <form method="post">
+      {% csrf_token %}
+      <input type="hidden" name="stage" value="confirm">
+      <input type="hidden" name="confirmation" value="{{ confirmation }}">
+      <p><input type="submit" value="确认新增并暂停" class="default"></p>
+    </form>
+  {% endif %}
+  <form method="post" enctype="multipart/form-data">
+    {% csrf_token %}
+    <input type="hidden" name="stage" value="preview">
+    <p>上传 UTF-8 文件或粘贴 JSON。格式版本 {{ format_version }}，每批最多 {{ max_tasks }} 个任务及 {{ max_size_kib }} KiB。</p>
+    <p><label for="configuration-file">配置文件</label>
+      <input type="file" accept=".json,application/json" name="configuration_file" id="configuration-file"></p>
+    <p><label for="configuration-document">JSON 配置</label><br>
+      <textarea cols="80" rows="12" name="document" id="configuration-document"></textarea></p>
+    <p><input type="submit" value="校验并预览"></p>
+  </form>
+{% endblock %}
