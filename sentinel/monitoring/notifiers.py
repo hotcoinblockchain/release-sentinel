@@ -6,10 +6,13 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from .credentials import resolve_environment
+from sentinel.presentation_time import local_timestamp
+
+from .credentials import decrypt_secret, resolve_environment
 from .http_cache import cache_key
-from .http_utils import retry_after_at
+from .http_utils import release_notes_excerpt, retry_after_at
 from .models import CredentialReference, MonitorTask, UpdateEvent, WebhookChannel
+from .registry_config import REGISTRY_SOURCES
 from .source_errors import SourceError
 
 
@@ -35,6 +38,64 @@ def normalize_telegram_chat_id(value):
     if re.fullmatch(r"-?[0-9]{1,16}", value) and 0 < abs(int(value)) < 2**52:
         return str(int(value))
     raise ValueError("请输入 Telegram 的非零数字会话 ID 或 @用户名。")
+
+
+def normalize_telegram_bot_token(token: str) -> str:
+    if not isinstance(token, str) or len(token) > 256 or not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        raise ValueError("Telegram Bot Token 格式无效")
+    return token
+
+
+def normalize_webhook_url(address: str) -> httpx.URL:
+    try:
+        url = httpx.URL(address.strip()).copy_with(fragment=None)
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("Webhook 地址格式无效") from None
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError("Webhook 地址必须使用 HTTP 或 HTTPS")
+    return url
+
+
+def _stored_channel_secret(ciphertext, purpose):
+    value = decrypt_secret(ciphertext)
+    if not value.strip():
+        raise SourceError("configuration", f"已保存的{purpose}为空")
+    return value
+
+
+def channel_webhook_address(channel, *, required=True) -> str:
+    if channel.encrypted_webhook_url:
+        return _stored_channel_secret(channel.encrypted_webhook_url, "Webhook 地址")
+    if channel.direct_webhook_config:
+        if required:
+            raise SourceError("configuration", "尚未保存 Webhook 地址")
+        return ""
+    return resolve_environment(
+        channel.url_credential, channel.url_env, kind=CredentialReference.Kind.WEBHOOK,
+        purpose="Webhook 地址", required=required,
+    )
+
+
+def channel_signing_secret(channel) -> str:
+    purpose = "飞书／Lark 签名密钥"
+    if channel.encrypted_signing_secret:
+        return _stored_channel_secret(channel.encrypted_signing_secret, purpose)
+    if channel.direct_webhook_config:
+        return ""
+    return resolve_environment(
+        channel.signing_credential, channel.signing_secret_env, kind=CredentialReference.Kind.SIGNING_SECRET,
+        purpose=purpose, required=False,
+    )
+
+
+def channel_bot_token(channel, *, required=True) -> str:
+    purpose = "Telegram Bot Token"
+    if channel.encrypted_bot_token:
+        return _stored_channel_secret(channel.encrypted_bot_token, purpose)
+    return resolve_environment(
+        channel.bot_token_credential, channel.bot_token_env, kind=CredentialReference.Kind.BOT_TOKEN,
+        purpose=purpose, required=required,
+    )
 
 
 @dataclass(frozen=True)
@@ -66,17 +127,12 @@ class Outcome:
 
 def resolve_target(channel):
     kind = WebhookChannel.Kind
-    credentials = CredentialReference.Kind
     if channel.kind == kind.TELEGRAM:
-        token = resolve_environment(
-            channel.bot_token_credential, channel.bot_token_env, kind=credentials.BOT_TOKEN, purpose="Telegram Bot Token",
-        )
-        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token) or len(token) > 256:
-            raise SourceError("configuration", "Telegram Bot Token 格式无效")
         try:
+            token = normalize_telegram_bot_token(channel_bot_token(channel))
             chat_id = normalize_telegram_chat_id(channel.chat_id)
-        except ValueError as exc:
-            raise SourceError("configuration", str(exc)) from None
+        except ValueError as error:
+            raise SourceError("configuration", str(error)) from None
         if channel.message_thread_id is not None and channel.message_thread_id < 1:
             raise SourceError("configuration", "Telegram 话题 ID 必须为正整数")
         bot_id = token.partition(":")[0]
@@ -86,21 +142,11 @@ def resolve_target(channel):
         )
     if channel.kind not in (kind.WEBHOOK, kind.LARK):
         raise SourceError("configuration", "未知通知通道类型")
-    address = resolve_environment(
-        channel.url_credential, channel.url_env, kind=credentials.WEBHOOK, purpose="Webhook 地址",
-    ).strip()
     try:
-        url = httpx.URL(address).copy_with(fragment=None)
-    except (ValueError, httpx.InvalidURL):
-        raise SourceError("configuration", "Webhook 地址格式无效") from None
-    if url.scheme not in ("http", "https") or not url.host:
-        raise SourceError("configuration", "Webhook 地址必须使用 HTTP 或 HTTPS")
-    secret = ""
-    if channel.kind == kind.LARK:
-        secret = resolve_environment(
-            channel.signing_credential, channel.signing_secret_env,
-            kind=credentials.SIGNING_SECRET, purpose="飞书／Lark 签名密钥", required=False,
-        )
+        url = normalize_webhook_url(channel_webhook_address(channel))
+    except ValueError as error:
+        raise SourceError("configuration", str(error)) from None
+    secret = channel_signing_secret(channel) if channel.kind == kind.LARK else ""
     return Target(channel.kind, url, cache_key(["webhook", str(url)]), secret, prefix=channel.message_prefix)
 
 
@@ -113,20 +159,33 @@ def _plain(value, limit, *, allow_at=False):
     return value if len(value) <= limit else f"{value[:limit - 1]}…"
 
 
-def _message_text(payload, prefix):
-    event_type = payload.get("event_type")
+def _display_time(value):
+    label = _plain(value, 80)
+    timestamp = local_timestamp(label)
+    return timestamp.isoformat(sep=" ") if timestamp is not None else label
+
+
+def _message_heading(event_type):
     labels = dict(UpdateEvent.Type.choices)
     label = "测试通知" if event_type == "test" else labels.get(event_type, "监控通知")
-    lines = [f"Release Sentinel · {label}", f"事件 ID：{_plain(payload.get('event_id'), 80)}"]
+    return f"Release Sentinel · {label}"
+
+
+def _message_text(payload, prefix, *, include_heading=True):
+    event_type = payload.get("event_type")
+    lines = [_message_heading(event_type)] if include_heading else []
     if prefix:
         lines.insert(0, prefix.replace("<", "＜").replace(">", "＞"))
+    lines.append(f"事件 ID：{_plain(payload.get('event_id'), 80)}")
     if task := _plain(payload.get("task_name"), 150):
         lines.append(f"任务：{task}")
     if event_type != "test":
         source = payload.get("source") or MonitorTask.Source.GITHUB
         source_name = dict(MonitorTask.Source.choices).get(source, _plain(source, 32))
         lines.append(f"来源：{source_name} · {_plain(payload.get('detection_type'), 32)}")
-    if observed := _plain(payload.get("discovered_at"), 80):
+        if source in REGISTRY_SOURCES and (target := _plain(payload.get("repository"), 512, allow_at=True)):
+            lines.append(f"项目：{target}")
+    if observed := _display_time(payload.get("discovered_at")):
         lines.append(f"发生时间：{observed}")
     if new := _plain(payload.get("new_value"), 260):
         old = _plain(payload.get("old_value"), 260)
@@ -138,12 +197,15 @@ def _message_text(payload, prefix):
         lines.append("详情链接过长，可按事件 ID 查看记录。")
 
     details = payload.get("details") or {}
+    if event_type in (UpdateEvent.Type.IMAGE_DIGEST_CHANGED, UpdateEvent.Type.DIST_TAG_CHANGED):
+        if tag := _plain(details.get("tag"), 130):
+            lines.append(f"标签：{tag}")
     if incident := _plain(payload.get("incident_id"), 80):
         lines.append(f"故障周期：{incident}")
         if replay := payload.get("delivery_context"):
             replay_state = "仍在故障" if replay["incident_active"] else "周期已结束"
             lines.append(f"历史故障补发（{replay_state}）")
-        if first := _plain(details.get("first_failed_at"), 80):
+        if first := _display_time(details.get("first_failed_at")):
             lines.append(f"首次失败：{first}")
         if count := details.get("consecutive_failures"):
             lines.append(f"连续失败次数：{count}")
@@ -171,25 +233,57 @@ def _fit_text(text, fits):
     return f"{text[:start]}…"
 
 
-def _lark_body(text, secret, now):
-    body = {"msg_type": "text", "content": {"text": ""}}
-    if secret:
+def _lark_plain_text(content):
+    return {"tag": "plain_text", "content": content}
+
+
+def _lark_body(payload, target, now):
+    event_type = payload.get("event_type")
+    summary = _lark_plain_text("")
+    elements = [{"tag": "div", "text": summary}]
+    if event_type in (UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED):
+        details = payload.get("details") or {}
+        if notes := release_notes_excerpt(details.get("release_notes")):
+            elements.extend({"tag": "div", "text": _lark_plain_text(content)} for content in ("Release notes", notes))
+
+    body = {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {"template": "blue", "title": _lark_plain_text(_message_heading(event_type))},
+            "elements": elements,
+        },
+    }
+    if target.signing_secret:
         timestamp = str(int(now.timestamp()))
-        key = f"{timestamp}\n{secret}".encode()
+        key = f"{timestamp}\n{target.signing_secret}".encode()
         signature = base64.b64encode(hmac.digest(key, b"", "sha256")).decode("ascii")
         body.update(timestamp=timestamp, sign=signature)
 
     def encode(candidate):
-        body["content"]["text"] = candidate
+        summary["content"] = candidate
         return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+    text = _message_text(payload, target.prefix, include_heading=False)
     return encode(_fit_text(text, lambda candidate: len(encode(candidate)) <= LARK_MAX_BYTES))
 
 
-def _telegram_body(text, target):
-    text = _fit_text(text, lambda candidate: len(candidate.encode("utf-16-le")) // 2 <= TELEGRAM_MAX_CHARACTERS)
+def _telegram_body(payload, target):
+    notes_block = ""
+    if (payload.get("source") or MonitorTask.Source.GITHUB) == MonitorTask.Source.GITHUB and payload.get("event_type") in (
+        UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED,
+    ):
+        details = payload.get("details") or {}
+        if notes := release_notes_excerpt(details.get("release_notes")):
+            notes = notes.replace("<", "＜").replace(">", "＞").replace("@", "＠")
+            notes_block = f"\nRelease notes\n{notes}"
+
+    text = _fit_text(
+        _message_text(payload, target.prefix),
+        lambda candidate: len((candidate + notes_block).encode("utf-16-le")) // 2 <= TELEGRAM_MAX_CHARACTERS,
+    )
     chat_id = target.chat_id
-    body = {"text": text, "chat_id": chat_id if chat_id.startswith("@") else int(chat_id)}
+    body = {"text": text + notes_block, "chat_id": chat_id if chat_id.startswith("@") else int(chat_id)}
     if target.thread_id is not None:
         body["message_thread_id"] = target.thread_id
     return body
@@ -276,13 +370,12 @@ def post_notification(client, target, payload, now):
         if target.kind == kind.WEBHOOK:
             request = {"json": payload}
         else:
-            text = _message_text(payload, target.prefix)
             headers = {"Accept-Encoding": "identity"}
             if target.kind == kind.LARK:
                 headers["Content-Type"] = "application/json"
-                request = {"content": _lark_body(text, target.signing_secret, now), "headers": headers}
+                request = {"content": _lark_body(payload, target, now), "headers": headers}
             else:
-                request = {"json": _telegram_body(text, target), "headers": headers}
+                request = {"json": _telegram_body(payload, target), "headers": headers}
         with client.stream("POST", target.url, follow_redirects=False, **request) as response:
             if target.kind == kind.WEBHOOK:
                 return Outcome(response.status_code) if response.is_success else _http_failure(response, "Webhook")

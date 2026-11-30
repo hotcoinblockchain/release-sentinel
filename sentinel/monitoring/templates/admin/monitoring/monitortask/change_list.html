@@ -1,4 +1,47 @@
 {% extends "admin/change_list.html" %}
+
+{% block extrastyle %}
+  {{ block.super }}
+  <style>
+    #result_list thead .text > :is(a, span) {
+      padding: 0.45rem 0.5rem;
+    }
+    #result_list tbody tr > :is(th, td) {
+      padding: 0.5rem;
+      vertical-align: middle;
+    }
+    #result_list :is(.field-name, .field-task_group, .field-notification_channels) {
+      max-width: 12rem;
+      overflow-wrap: anywhere;
+    }
+    #result_list .field-name {
+      min-width: 6em;
+    }
+    #result_list .field-repository_name {
+      min-width: 9em;
+      width: 21%;
+    }
+    #result_list .task-list-target {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      max-width: 22rem;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    #result_list :is(.field-last_checked_at, .field-next_check_at) {
+      min-width: 6em;
+      white-space: normal;
+    }
+    @media (min-width: 768px) {
+      #changelist #changelist-filter {
+        flex-basis: 9.5rem;
+        margin-inline: 1rem 0;
+      }
+    }
+  </style>
+{% endblock %}
+
 {% block object-tools-items %}
   {% if show_monitoring_overview %}
     <li><a href="{% url 'admin:monitoring_overview' %}">运行概览</a></li>

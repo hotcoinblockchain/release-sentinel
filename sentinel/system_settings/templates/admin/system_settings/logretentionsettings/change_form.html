@@ -1,0 +1,28 @@
+{% extends "admin/change_form.html" %}
+
+{% block form_top %}
+  {{ block.super }}
+  <p>系统会自动清理到期的更新记录和已结束的投递记录。排队或重试中的投递、仍需这些投递的事件和监控基线会保留。</p>
+{% endblock %}
+
+{% block admin_change_form_document_ready %}
+  {{ block.super }}
+  <script>
+    (() => {
+      const policy = document.getElementById("id_retention_policy");
+      const days = document.getElementById("id_retention_days");
+      if (!policy || !days) return;
+
+      const row = days.closest(".form-row");
+      function updateCustomDays() {
+        const custom = policy.value === "custom";
+        row.classList.toggle("hidden", !custom);
+        days.disabled = !custom;
+        days.required = custom;
+      }
+      policy.addEventListener("change", updateCustomDays);
+      window.addEventListener("pageshow", updateCustomDays);
+      updateCustomDays();
+    })();
+  </script>
+{% endblock %}

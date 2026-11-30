@@ -1,6 +1,6 @@
 # Release Sentinel
 
-Release Sentinel 在单台机器上监控 GitHub、GitLab、通用 Git、静态官网页面和 HTTP 下载目录。Django Admin 提供配置、运行状态和历史查看。独立 worker 执行检测，并通过通用 HTTP Webhook、飞书／Lark 或 Telegram 投递通知。
+Release Sentinel 在单台机器上监控 GitHub、GitLab、通用 Git、静态官网页面、HTTP 下载目录、Docker Hub、PyPI、npm 和 Maven Central。Django Admin 提供配置、运行状态和历史查看。独立 worker 执行检测，并通过通用 HTTP Webhook、飞书／Lark 或 Telegram 投递通知。
 
 ## 安装和启动
 
@@ -37,6 +37,8 @@ python manage.py check_monitor --task-id 1
 
 先停止使用旧代码的 Web、worker 和正在执行的单次检查。在仓库根目录激活原虚拟环境，并设置与原进程相同的 `SENTINEL_DB_PATH`。备份 SQLite 数据库后，用新代码执行迁移，再启动新版 Web 和 worker。原有任务、基线、历史、排队记录及可用缓存随数据库保留。
 
+镜像和包仓库使用迁移 `monitoring.0010_registry_sources`。继续使用原有的 `SENTINEL_CREDENTIAL_KEY`，以便读取已录入的访问令牌。
+
 ```bash
 source .venv/bin/activate
 python - <<'PY'
@@ -59,50 +61,99 @@ python manage.py init_roles
 
 ## 配置任务和通知
 
-1. 如需通知，在「通知通道」新增并启用通道。在「地址环境变量」填写变量名，例如 `SENTINEL_WEBHOOK_LOCAL`。该变量的值是 worker 可访问的 HTTP 或 HTTPS URL。
-2. 在「监控任务」新增任务，填写名称并选择数据源，按下文配置目标及通知通道。仓库任务可勾选相应检测项。网页和目录任务自动使用 Version 检测。默认检查周期为 15 分钟。启用 Commit 时请填写分支名，例如 `main` 或 `release/1.x`。
+1. 如需通知，在「系统设置 → 通知通道」新增通道，选择「通知类型」后填写该类型显示的字段，再启用通道。以通用 Webhook 为例，在「Webhook URL」直接填写 worker 可访问的 HTTP 或 HTTPS 地址。
+2. 在「监控任务」新增任务，依次填写「基本信息」「来源连接」「监控内容」「执行设置」「通知设置」。连接与监控字段随数据源及检测项展开。启用 Commit 时填写分支名，例如 `main`。网页和目录任务自动使用版本检测。检查间隔默认为 15 分钟，可选择直连或指定代理。通知下拉框支持搜索、多选和清空，开启运行故障告警后可以设置连续失败阈值。
 3. 在任务列表勾选任务并执行「立即检查所选任务（加入队列）」。页面显示「已排队」，实际结果由 worker 写入。首次成功检查建立基线，后续变化才产生事件和通知。
-4. 在「检测项」查看各项基线摘要、最近成功时间和错误。「已观测对象」「更新事件」「投递记录」及「Worker 心跳」分别展示观测记录、变化、通知处理结果和 worker 最近活动。后台时间使用 UTC。
+4. 在「检测项」查看各项基线摘要、最近成功时间和错误。「已观测对象」「更新事件」「投递记录」及「Worker 心跳」分别展示观测记录、变化、通知处理结果和 worker 最近活动。后台时间按运行服务的机器系统时区显示。
+
+运行日志和飞书／Lark、Telegram 消息中的时间也使用系统时区。更改机器时区后，重启后台和 worker 使新时区生效。
 
 | 数据源 | 检测能力 | 认证 |
 | --- | --- | --- |
-| GitHub | Commit、Release、Tag | 匿名或 Token |
-| GitLab API | Commit、Release、Tag | 匿名或 `PRIVATE-TOKEN` |
-| 通用 Git | Commit、Tag | HTTPS 匿名／用户名与 Token，或 SSH agent／密钥文件 |
-| 官网网页 | Version，匹配响应文本 | 公开 HTTP(S) |
-| HTTP 下载目录 | Version，匹配文件名或目录名 | 公开 HTTP(S) |
+| Github | Commit、Release、Tag | 匿名或 Token |
+| Gitlab | Commit、Release、Tag | 匿名或 `PRIVATE-TOKEN` |
+| 通用Git | Commit、Tag | HTTPS 匿名／用户名与 Token，或 SSH agent／密钥 |
+| 官网页面正则 | 提取响应中的版本 | 公开 HTTP(S) |
+| HTTP下载目录 | 从文件名或目录名提取版本 | 公开 HTTP(S) |
+| Docker Hub | 新 Tag、指定 Tag 的顶层镜像摘要变化 | 匿名或用户名加 PAT |
+| PyPI | 新增符合筛选条件的可用版本 | 官方公开索引 |
+| npm | 新版本、dist-tag 指向变化 | 匿名或 Bearer Token |
+| Maven Central | 新增符合筛选条件的发布版本 | 官方中央仓库 |
 
 保存后可在任务列表执行「测试连接／提取预览（加入队列）」。worker 按该任务的来源、凭证和检测范围验证读取能力。任务详情显示测试结果和错误。网页来源还显示请求状态、最终 URL、匹配及过滤统计、样例和选中版本，详情会提示样例截断。暂停任务也可测试和预览。预览属于独立操作，无版本事件、基线更新或 Webhook 投递。修改网页来源或提取规则后，已有预览会标为过期。
 
+### 任务代理
+
+在「系统设置 → 代理管理」添加已有代理。填写名称、唯一别名、协议、地址和端口。有认证时选择「用户名密码」并填写实际值，编辑时可看到已保存的值。密码沿用部署已有的凭据加密密钥。
+
+在代理列表勾选一条记录，选择「测试代理连通性（Google）」并执行。测试从后台 Web 服务经过所选代理访问 Google 的 `https://www.google.com/generate_204`。返回 HTTP 204 时显示耗时。停用的代理也能单独测试，测试不会改变其启用状态。 [Google 连通性检测说明](https://support.google.com/work/android/answer/10513641?hl=en)
+
+- HTTP 通过普通 HTTP 连接代理，可访问 HTTP 或 HTTPS 目标。
+- HTTPS 通过 TLS 连接代理服务器，再访问目标。使用私有 CA 时，HTTP 数据源可用 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 指定受信任 CA。系统 Git 的 HTTPS 代理 CA 文件可通过 `GIT_PROXY_SSL_CAINFO` 或 `SSL_CERT_FILE` 提供。
+- SOCKS5 支持用户名密码和无认证，目标域名由代理解析。
+
+代理地址必须能从 worker 所在环境访问。127.0.0.1 指 worker 所在主机或容器，不是打开后台页面的电脑。
+
+在任务的「执行设置」选择一个已启用的代理或「不使用代理（直连）」。所选代理覆盖定时和手动排队检查、`check_monitor`、连接测试和网页预览，包括分页和重试。通用Git 的 HTTPS 仓库由系统 Git 使用代理，SSH 仓库由 OpenSSH 经 HTTP CONNECT、HTTPS CONNECT 或 SOCKS5 转发，继续验证 TLS 证书和 SSH 主机密钥。通知发送使用独立网络配置。
+
+停用代理后，已有绑定继续显示并可解除，运行时会记录失败。代理不可达或认证失败也会记录失败。删除代理前需解除所有任务引用。切换或移除任务代理会在后续执行生效，保留业务基线和历史。
+
+升级后旧任务默认直连，采集不再继承进程的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 或 `NO_PROXY`。原先依赖环境代理的任务，需要创建相应代理并在任务中明确选择。
+
+### 镜像和包仓库
+
+以下示例可直接填入任务表单。未列出的选择使用默认值。按需要在「执行设置」选择代理，在「通知设置」绑定通道。
+
+| 数据源 | 来源连接 | 监控内容 |
+| --- | --- | --- |
+| Docker Hub | 镜像仓库 `nginx`，保存为 `library/nginx` | 新 Tag，可选包含模式 `1.*` |
+| Docker Hub | 镜像仓库 `library/nginx` | 指定 Tag 摘要，目标 Tag `latest` |
+| PyPI | 包名 `requests` | 新版本，默认排除预发布、开发版和所有文件均已撤回的版本 |
+| npm | 包名 `@babel/core`，Registry `https://registry.npmjs.org/` | 新版本，默认排除预发布 |
+| npm | 包名 `react`，Registry 留空使用官方地址 | dist-tag 指向，目标标签 `latest` |
+| Maven Central | groupId `org.apache.commons`，artifactId `commons-lang3` | 新版本，可用 glob 筛选 RC、Beta 等命名 |
+
+Docker Hub 使用 Registry V2。新 Tag 模式按完整分页结果和 Tag 名称检测新增。同名 Tag 的内容变化可用指定 Tag 摘要模式检测。指定 Tag 使用 manifest HEAD 的顶层 Docker 或 OCI 摘要，多架构镜像比较整个索引。没有有效摘要时会记录失败。公开读取也可能向 Docker 的认证服务换取临时 Bearer Token，认证和 Registry 请求都走同一个任务代理。配置认证时，填写 Docker Hub 用户名和 PAT。 [Docker Registry 认证](https://docs.docker.com/reference/api/registry/auth/)
+
+PyPI 使用官方 Simple JSON 索引并按 PEP 440 归并版本。一个版本须有可识别的发行文件，同一版本补传 wheel 不产生新事件。npm 使用包元数据及 SemVer，支持保留路径前缀的兼容 Registry。dist-tag 模式比较实际指向，升版、降版和回退都会记录。Maven Central 按坐标读取 artifact 级 `maven-metadata.xml`，比较版本集合并排除 SNAPSHOT。四种来源都只读取元数据。 [PyPI Simple API](https://docs.pypi.org/api/index-api/) · [npm Registry 元数据](https://github.com/npm/registry/blob/main/docs/responses/package-metadata.md) · [Maven 元数据](https://maven.apache.org/repositories/metadata.html)
+
+Docker PAT 和 npm Token 直接填在对应的任务表单中，使用部署原有的凭据密钥加密保存。编辑时显示实际值。选择匿名会清除这项认证。任务 JSON 保留认证模式和 Docker 用户名，导入带认证的任务后需补填令牌再启用。加密配置备份可还原已保存的令牌。
+
+保存后用任务列表的「测试连接／提取预览（加入队列）」查看识别出的项目、模式、直连或代理、版本样例、筛选统计、缓存和读取是否完整。暂停任务也可预览。首次正式成功检查静默建立基线。新增模式累计记录已观测身份，临时消失再出现不会重复告警。修改网络认证或代理保留基线，修改监控对象或检测规则后使用新基线。
+
+仓库元数据默认单个请求超时 15 秒、解压后正文上限 32 MiB，Docker Tag 默认最多读取 100 页。分页或解析失败会保留上一次有效基线。
+
 ### GitHub
 
-选择「GitHub API」，分别填写仓库 Owner 和仓库名。
+选择「Github」，粘贴仓库首页或 HTTPS 克隆链接，例如 `https://github.com/owner/repository`。
 
-公开仓库可将「Token 环境变量」留空，worker 会匿名访问。私有仓库使用具备目标仓库访问权限的 Token。例如，在 worker 环境中设置 `SENTINEL_GITHUB_TOKEN`，在任务中填写 `SENTINEL_GITHUB_TOKEN`。细粒度 Token 应覆盖目标仓库，并满足所用 GitHub 接口的读取权限。 [GitHub 细粒度 Token 权限](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
+公开仓库可保持「匿名访问」。认证访问时，在「凭据」中新增一条「API Token」凭据，粘贴实际 Token 并保存。回到任务，选择「使用 API Token」和刚保存的凭据。细粒度 Token 应覆盖目标仓库，并具备检测所用 GitHub 接口的读取权限。 [GitHub 细粒度 Token 权限](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 
-已配置的变量缺失、为空或无效时，相应检测项会记录配置错误并保留已有基线。轮换 Token 后重启 worker，新 Token 使用不同的缓存身份。同一 Token 的仓库访问权限发生变化时，可在任务中把「授权范围版本」从 `v1` 改为 `v2`，以换用新的缓存身份。认证引用或范围版本调整保留业务基线和历史。
+勾选 Release 后，可分别选择「通知中显示 Release 标题」和「通知中显示 Release notes」，默认两项都开启。说明取自列表响应，最多保留前 256 个字符，超长以 `…` 标记。修改这两个选项只影响之后新生成的通知，保留检测基线和已排队的投递。
+
+在后台轮换 Token 后，下次检查使用新值和新的请求缓存身份。同一 Token 的仓库访问权限发生变化时，可在任务中把「授权范围版本」从 `v1` 改为 `v2`，以换用新的缓存身份。认证凭据或范围版本调整保留业务基线和历史。
 
 ### GitLab API
 
-选择「GitLab API」，在对应字段填入 API 地址和项目。GitLab.com 任务可使用 `https://gitlab.com/api/v4` 或将 API 地址留空。自建实例可填写 `https://gitlab.example.org/forge` 或 `https://gitlab.example.org/forge/api/v4`，路径前缀 `/forge` 会保留。项目填写数字 ID，例如 `12345`，或完整路径 `group/subgroup/project`。分支和项目路径使用原始文本，应用负责 URL 编码。搬迁或更名后请填写当前路径或使用项目 ID。 [GitLab REST API](https://docs.gitlab.com/api/rest/)
+选择「Gitlab」，填写实例地址和项目。GitLab.com 任务可使用 `https://gitlab.com/api/v4` 或将实例地址留空。自建实例可填写 `https://gitlab.example.org/forge` 或 `https://gitlab.example.org/forge/api/v4`，路径前缀 `/forge` 会保留。项目填写数字 ID，例如 `12345`，或完整路径 `group/subgroup/project`。分支和项目路径使用原始文本，应用负责 URL 编码。搬迁或更名后请填写当前路径或使用项目 ID。 [GitLab REST API](https://docs.gitlab.com/api/rest/)
 
-公开项目可将「Token 环境变量」留空。认证访问时，在 worker 环境中提供 `SENTINEL_GITLAB_TOKEN` 的值，并在后台填入变量名 `SENTINEL_GITLAB_TOKEN`。应用使用 `PRIVATE-TOKEN` 请求头，缺少已引用的变量会报配置错误。自建实例使用私有 CA 时，可通过 worker 的 `SSL_CERT_FILE` 设置可信 CA 文件。 [GitLab API 认证](https://docs.gitlab.com/api/rest/authentication/)
+公开项目可以不选 Token 凭据。认证访问时，选择保存的「API Token」凭据。应用使用 `PRIVATE-TOKEN` 请求头。自建实例使用私有 CA 时，可通过 worker 的 `SSL_CERT_FILE` 设置可信 CA 文件。 [GitLab API 认证](https://docs.gitlab.com/api/rest/authentication/)
 
 GitLab Release 以 `released_at` 到达为发布条件。未来发布会在后续检查重新评估，即使 API 返回 304。可分别设置「GitLab Release 包含模式」和「GitLab Release 排除模式」，对 `tag_name` 使用区分大小写的 glob，排除优先。留空时接受所有已到期的标签名。若项目的 RC 标签包含 `-rc`，可使用 `*-rc*` 排除这些标签。 [GitLab Releases API](https://docs.gitlab.com/api/releases/)
 
 ### 通用 Git
 
-选择「通用 Git」并填写远程地址。可监控 GitHub、GitLab 或其他支持的 Git 仓库，以系统 `git ls-remote` 读取引用。只勾选 Commit、Tag 或两者。 [Git ls-remote](https://git-scm.com/docs/git-ls-remote)
+选择「通用Git」并填写远程地址。可监控 GitHub、GitLab 或其他支持的 Git 仓库，以系统 `git ls-remote` 读取引用。只勾选 Commit、Tag 或两者。 [Git ls-remote](https://git-scm.com/docs/git-ls-remote)
 
-- HTTPS 例如 `https://git.example.org/group/project.git`。公开仓库选择「匿名 HTTPS」。认证访问选择「HTTPS 用户名和 Token」，在 worker 环境中提供 `SENTINEL_GIT_USERNAME` 和 `SENTINEL_GIT_TOKEN`，再将两个变量名分别填到后台用户名和 Token 字段。 [Git 凭证](https://git-scm.com/docs/gitcredentials)
+- HTTPS 例如 `https://git.example.org/group/project.git`。公开仓库选择「匿名 HTTPS」。认证访问选择「HTTPS 账号密码或 Token」，并选择一条「通用账号密码」凭据。上游要求使用 Token 时，可在密码字段填入其允许的 Token。旧的用户名和 Token 引用继续可用。 [Git 凭证](https://git-scm.com/docs/gitcredentials)
 - SSH 例如 `git@git.example.org:group/project.git` 或 `ssh://git@git.example.org:2222/group/project.git`。预先核对服务器主机密钥，将验证过的主机密钥写入 worker 用户的 `~/.ssh/known_hosts`。非默认端口的条目使用 `[git.example.org]:2222`。远程地址需写明主机以及所需的用户、端口。
-- 选择 SSH agent 时，先将密钥加入 agent，并让 worker 继承 `SSH_AUTH_SOCK`。选择 SSH 密钥文件时，在 worker 环境中将 `SENTINEL_GIT_SSH_KEY` 设为密钥文件的绝对路径，然后在后台填写变量名 `SENTINEL_GIT_SSH_KEY`。密钥权限须符合 OpenSSH 要求。需要口令的密钥可先加载到 agent。SSH 使用非交互模式及当前用户的默认信任文件，依赖 SSH 配置别名的仓库应改填完整地址。
+- 选择「SSH 密钥」时，选择保存的 SSH 私钥凭据。旧的密钥文件路径引用继续可用。需要口令的私钥可加载到 SSH agent，选择「SSH agent」，并让 worker 继承 `SSH_AUTH_SOCK`。SSH 使用非交互模式及当前用户的默认信任文件，依赖 SSH 配置别名的仓库应改填完整地址。
 
 Git 引用提供分支或标签和对象 ID。Git 模式的提交说明、作者、上游提交时间与网页详情链接保持空值，事件仍记录仓库地址和系统发现时间。附注标签按解引用后的最终目标比较，同时保留原始对象 ID。
 
 ### 官网网页与 HTTP 下载目录
 
-在「网页与下载目录」填写 HTTP(S) 地址、版本提取正则及规则。正则的命名捕获组 `(?P<version>...)` 必填。官网匹配静态 HTML 或纯文本，可用 `(?P<url>...)` 捕获链接，省略时使用源页面。目录使用 HTML 链接的解码后末段名称进行匹配，目录末尾斜杠、查询和片段不参与匹配。实际关联链接保留查询，去掉片段。相对链接基于最终响应地址解析。
+选择「官网页面正则」或「HTTP下载目录」，填写 HTTP(S) 地址、版本提取正则及规则。正则的命名捕获组 `(?P<version>...)` 必填。官网匹配静态 HTML 或纯文本，可用 `(?P<url>...)` 捕获链接，省略时使用源页面。目录使用 HTML 链接的解码后末段名称进行匹配，目录末尾斜杠、查询和片段不参与匹配。实际关联链接保留查询，去掉片段。相对链接基于最终响应地址解析。
 
 版本身份默认只移除首尾空白，可勾选去掉单个 `v` 或 `V`。`1.0`、`1.0.0` 和 `1.0+vendor` 各自保留。版本包含及排除模式以规范化后的版本作为输入，目录条目包含及排除模式以解码后的文件名或目录名作为输入。两者使用区分大小写的 glob，排除优先。预发布由项目的命名规则筛选，例如用 `*rc*` 排除含 `rc` 的版本。
 
@@ -196,36 +247,43 @@ with HTTPServer(("127.0.0.1", 9000), Receiver) as server:
 PY
 ```
 
-在 worker 的终端设置地址后启动或重启 worker。
+给后台和 worker 配置同一个凭据加密密钥后启动服务。在「通知通道」新增通用 Webhook，填入 `http://127.0.0.1:9000/release-sentinel`。保存后选中该通道，执行「发送测试通知（加入队列）」。接收器应看到 `event_type` 为 `test` 的 JSON，「投递记录」应显示 HTTP 204 和「已送达」。
 
-```bash
-export SENTINEL_WEBHOOK_LOCAL='http://127.0.0.1:9000/release-sentinel'
-python manage.py monitor_worker
-```
-
-在「通知通道」选中使用 `SENTINEL_WEBHOOK_LOCAL` 的通道，执行「发送测试通知（加入队列）」。接收器应看到 `event_type` 为 `test` 的 JSON，「投递记录」应显示 HTTP 204 和「已送达」。
-
-Webhook 以实际 HTTP POST 发送 JSON，任意 HTTP 2xx 均视为成功。更新消息包含 `event_id`、任务名、仓库、检测类型、事件类型、适用的旧值和新值、详情链接、发现时间以及可获取的上游时间。GitLab 和通用 Git 事件另含 `source`，值分别为 `gitlab` 和 `git`。已配置的地址变量缺失、为空或无效时，投递会记录配置错误。修复地址并重启 worker 后，可在「投递记录」选中失败记录执行「排队补发失败的通知」。
+Webhook 以实际 HTTP POST 发送 JSON，任意 HTTP 2xx 均视为成功。更新消息包含 `event_id`、任务名、仓库、检测类型、事件类型、适用的旧值和新值、详情链接、发现时间以及可获取的上游时间。GitLab 和通用 Git 事件另含 `source`，值分别为 `gitlab` 和 `git`。地址配置有误时，投递会记录配置错误。修复同一目标的配置后，可在「投递记录」选中失败记录执行「排队补发失败的通知」。
 
 ## 通知和运维
 
-### 凭据和通道
+### 凭据
 
-在「凭据引用」新建别名，选择用途并填环境变量名。例如创建别名 `ops-lark-url`，用途选 Webhook 地址，变量名填 `SENTINEL_LARK_URL`。实际地址、Token、签名密钥等由 worker 的 shell 或服务环境提供，后台保存引用信息。任务和通道也可以继续使用原有的环境变量名字段。两者都填时，凭据引用优先。修改部署环境后通常要重启 worker。绑定中的凭据无法直接删除。
+在后台打开「凭据 → 增加」，填写名称并选择类型。API Token 填实际 Token，SSH 密钥粘贴完整私钥，通用账号密码填写用户名和密码或 Token。任务按名称选用已保存的凭据。管理员打开编辑页时可直接看到实际值，修改后保存即可。清空必填字段会提示补齐。绑定中的凭据无法直接删除。
+
+部署时，Web 进程和 worker 共用同一个 `SENTINEL_CREDENTIAL_KEY`，数据库中的配置值使用该密钥加密。首次部署可用 `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` 生成服务密钥。将密钥与数据库分开保存和备份，重启沿用相同的密钥。任务 JSON 继续保存凭据标识。旧配置暂时沿用兼容读取，编辑页能可靠读取时会显示实际值，无法读取时会提示补填。保存直接配置后解除相应旧引用。
+
+### 通道
+
+Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各自的通道记录中，并在管理员编辑页回显实际值。清空飞书签名密钥会停用签名，清空 Telegram 话题 ID 会使用默认话题。历史通道仍可兼容读取旧配置。在表单保存后，当前类型会使用填写的值。
 
 | 通道 | 配置 |
 | --- | --- |
-| 通用 Webhook | 选择地址凭据，或在「地址环境变量」填写 `SENTINEL_WEBHOOK_LOCAL`，将实际 HTTP(S) 地址配置到 worker。接收任意 HTTP 2xx 时视为成功。 |
-| 飞书／Lark | 使用机器人设置中提供的实际 Webhook URL，例如让地址凭据引用 `SENTINEL_LARK_URL`。开启签名时，将机器人签名密钥通过 `SENTINEL_LARK_SIGNING_SECRET` 提供，并绑定签名密钥凭据。可填固定前缀以满足机器人关键词要求。每次尝试生成新的签名，平台业务状态成功后才标记送达。 |
-| Telegram | 将 Bot Token 放入 `SENTINEL_TELEGRAM_TOKEN`，绑定 Bot Token 凭据。聊天 ID 可填写数字形式，例如 `-1001234567890`，或支持的 `@username`。论坛话题可填写正整数话题 ID。通过 Bot API `sendMessage` 发送纯文本，按响应中的 `ok` 判断成功。 |
+| 通用 Webhook | 在「Webhook URL」填写实际 HTTP 或 HTTPS 地址。接收任意 HTTP 2xx 时视为成功。 |
+| 飞书／Lark | 填写机器人的 Webhook URL。机器人启用签名时，填写「签名密钥」。可填固定前缀以满足机器人关键词要求。每次尝试生成新的签名，平台业务状态成功后才标记送达。 |
+| Telegram | 填写实际 Bot Token 和聊天 ID。聊天 ID 可填写数字形式，例如 `-1001234567890`，或支持的 `@username`。论坛话题可填写正整数话题 ID。通过 Bot API `sendMessage` 发送纯文本，按响应中的 `ok` 判断成功。 |
 
-同一任务可绑定多个通道。飞书／Lark 和 Telegram 发送受限长度的纯文本摘要，完整事件保留在历史中。 [飞书自定义机器人](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [Lark 自定义机器人](https://open.larksuite.com/document/client-docs/bot-v3/add-custom-bot) · [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage)
+同一任务可绑定多个通道。飞书／Lark 发送消息卡片，Telegram 发送纯文本摘要。GitHub 或 GitLab 的 Release 有发布说明时，飞书／Lark 卡片会显示「Release notes」，超过 256 个字符时显示开头 256 个字符并加 `…`。卡片包含发布详情地址。 [飞书自定义机器人](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [Lark 自定义机器人](https://open.larksuite.com/document/client-docs/bot-v3/add-custom-bot) · [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage)
+
+在「通知通道」列表选中一条已启用的通道，执行「设为全局默认通知通道」。选中当前默认通道并执行「取消所选通道的默认设置」即可清除。停用默认通道也会清除此设置。需要再次使用时，可在重新启用后手动设为默认。
+
+管理员可在监控任务和通知通道的详情页点击「删除」，也可以从列表批量删除。确认页会列出受影响的记录。已有更新事件的任务会保留，仍绑定到任务或已有投递记录的通道也会保留。删除无引用的默认通道后，全局默认为空。
+
+检测项、更新事件和投递记录也可在列表批量删除。确认页会列出引用和保护原因。删除检测项会清理它的观测基线，已有更新事件的检测项会保留。仍关联投递的更新事件、待投递或等待重试的投递，以及正在进行的故障周期记录会保留。
+
+全局默认只用于首次打开新建任务表单时的预选。用户可改选、添加同类型的其他通道或清空。编辑已有任务时，显示它自己保存的通道及其停用状态。保存空选择后，任务继续检测并保存事件，后续事件不生成通知投递。导入 JSON 使用显式通道列表，空数组继续表示不发送通知。修改全局默认或任务选择只影响后续配置或投递，已有投递按原通道记录处理。
 
 「测试连接／提取预览」读取数据源，保持基线和通知记录独立。「发送测试通知」会通过 worker 向所选通道发出一条明确标为测试的消息。管理员可以显式测试停用通道，通道仍处于停用状态。
 
 网络错误、超时、HTTP 408、429 和 5xx 最多自动重试三次，分别在失败后 1、5、15 分钟安排下一次尝试。有效且更晚的 `Retry-After` 或 Telegram `retry_after` 优先。共享机器人或通知目标进入冷却后，该目标的其他投递也延期。一个通道失败不影响其他通道。人工补发启动新一轮尝试，并记录时间和次数。请求超时或 worker 在发送后异常退出可能导致重复，接收端可使用 `event_id` 去重。
 
-停用通道会保留已有队列，恢复启用后继续投递。存在待投递或重试记录时，通道类型、目标和指向目标的凭据环境变量名不能修改。目标修改后，旧目标的历史失败记录无法再补发。部署环境中的地址变更由运维人员控制，换群时使用一个新通道和独立的地址引用。
+停用通道会保留已有队列，恢复启用后继续投递。存在待投递或重试记录时，修改通道类型或替换目标地址须等待队列处理完成。目标修改后，旧目标的历史失败记录无法再补发。换群时可新建通道并调整任务绑定。
 
 ### 角色
 
@@ -236,6 +294,20 @@ Webhook 以实际 HTTP POST 发送 JSON，任意 HTTP 2xx 均视为成功。更�
 | 超级管理员 | 配置任务、重建基线、导入导出、管理通道与凭据、发送测试通知和管理账号。 |
 | Release Sentinel 运维操作员 | 查看运行信息、批量启停、排队正式检查或连接预览、人工补发。 |
 | Release Sentinel 只读用户 | 查看任务、历史、运行概览、心跳和投递结果。 |
+
+### 系统设置
+
+通知通道在「系统设置 → 通知通道」中管理。「关于版本」位于该菜单末尾，显示当前版本号、Commit ID 和打包发布时间。发行包在构建时写入这些信息，时间按服务机器的系统时区显示。从源码运行时显示当前检出的提交及源码状态，打包时间标为未打包。
+
+在后台打开「系统设置 → 日志清理」。默认永久保留，也可选择保留 7、30、90 天或输入自定义天数。保存后，worker 会自动分批清理超期的更新事件和已完成的投递记录。更新事件按发现时间计算，已送达、失败或已取消的投递按最后更新时间计算。待投递、重试、仍有关联的事件及进行中的故障周期记录继续保留。自动清理只处理历史事件和投递，监控任务及检测基线继续用于后续检查。
+
+#### 备份与还原
+
+超级管理员可从「系统设置 → 备份与还原」下载 `.rsbackup` 文件。备份包含全部凭据及其已保存的值、通知通道和默认通道、监控任务的检测配置及绑定。输入独立的备份密码生成文件，异机还原时使用同一密码，配置中的秘密会按目标部署的凭据加密密钥重新加密。
+
+上传备份后，系统补齐缺失的配置并跳过相同的记录。遇到配置不同的同名别名、任务标识或不同的全局默认通道时，整次还原停止。还原的任务以暂停状态加入，可检查配置后手动启用。历史事件、投递、已观测对象和检测基线需要通过 SQLite 数据库备份保留。旧环境变量配置会恢复引用关系，实际值仍由目标部署提供。
+
+任务的代理绑定通过别名记录。异机还原前，请在目标环境建好并启用同别名的代理。配置备份不包含代理服务器和密码。
 
 ### 故障告警与运行概览
 
@@ -249,6 +321,8 @@ Webhook 以实际 HTTP POST 发送 JSON，任意 HTTP 2xx 均视为成功。更�
 
 超级管理员可从任务列表导出所选任务的 JSON，或通过「导入任务配置」上传或粘贴 JSON。先预览，确认后服务端重新校验整个批次并在同一事务内新增。导入任务均暂停，无基线。重复 UUID、缺失别名或不合法项会拒绝整批。每份配置最多 100 个任务及 512 KiB。
 
+`proxy` 是启用代理的稳定别名，直连为 `null`。旧格式省略该字段时按直连处理。代理不存在或已停用时，导入预览会报错。任务 JSON 不包含代理密码。
+
 ```json
 {
   "format_version": 1,
@@ -259,6 +333,7 @@ Webhook 以实际 HTTP POST 发送 JSON，任意 HTTP 2xx 均视为成功。更�
       "software_group": "示例",
       "source": "web",
       "interval_minutes": 15,
+      "proxy": null,
       "failure_alerts_enabled": true,
       "failure_threshold": 3,
       "target": {"web_url": "https://releases.example.org/current"},
@@ -303,6 +378,9 @@ Webhook 以实际 HTTP POST 发送 JSON，任意 HTTP 2xx 均视为成功。更�
 | `SENTINEL_WEB_MAX_CANDIDATES` | `5000` | 有效版本候选及目录链接各自的数量上限。 |
 | `SENTINEL_WEB_MAX_MATCHES` | `5000` | 单轮版本正则匹配数量上限。 |
 | `SENTINEL_WEB_REGEX_TIMEOUT` | `0.5` | 单轮提取预算，含匹配、筛选和排序，单位为秒。 |
+| `SENTINEL_REGISTRY_TIMEOUT` | `15.0` | 镜像和包仓库元数据的单请求超时，单位为秒。 |
+| `SENTINEL_REGISTRY_MAX_BYTES` | `33554432` | 单个仓库元数据响应解压后正文上限，单位为字节。 |
+| `SENTINEL_REGISTRY_MAX_PAGES` | `100` | 完整扫描 Docker Hub Tag 时的页数上限。 |
 | `SENTINEL_WEBHOOK_TIMEOUT` | `10.0` | Webhook 请求的 HTTPX 超时，单位为秒。 |
 | `SENTINEL_WORKER_POLL_INTERVAL` | `5.0` | 每次 worker 循环结束后的等待时间，单位为秒。 |
 | `SENTINEL_WORKER_STALE_AFTER` | `300.0` | 运行概览将 worker 心跳标为过期的时间，单位为秒。 |

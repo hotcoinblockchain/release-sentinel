@@ -5,13 +5,27 @@ import os
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
-from django.test import TransactionTestCase
+from cryptography.fernet import Fernet
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 
+from ..credentials import encrypt_secret
 from ..delivery import enqueue_test, process_due, retry_failed
 from ..models import CredentialReference, Delivery, DeliveryCooldown, Detection, MonitorTask, UpdateEvent, WebhookChannel
-from ..notifiers import LARK_MAX_BYTES, TELEGRAM_MAX_CHARACTERS, normalize_telegram_chat_id
+from ..notifiers import LARK_MAX_BYTES, TELEGRAM_MAX_CHARACTERS, _display_time, normalize_telegram_chat_id
+
+
+class NotificationTimeDisplayTests(SimpleTestCase):
+    @override_settings(SYSTEM_TIME_ZONE=ZoneInfo("America/New_York"))
+    def test_valid_times_localize_and_malformed_or_naive_times_remain_safe(self):
+        self.assertEqual(_display_time("2026-07-02T01:20:30Z"), "2026-07-01 21:20:30-04:00")
+        self.assertEqual(_display_time("2026-11-25T08:00:00+00:00"), "2026-11-25 03:00:00-05:00")
+        self.assertEqual(_display_time("2026-02-31T08:00:00+00:00"), "2026-02-31T08:00:00+00:00")
+        self.assertEqual(_display_time("2026-11-25T08:00:00"), "2026-11-25T08:00:00")
+        self.assertEqual(_display_time("旧记录\n<时间>"), "旧记录 ＜时间＞")
+        self.assertEqual(_display_time(None), "")
 
 
 class NotificationTests(TransactionTestCase):
@@ -45,6 +59,206 @@ class NotificationTests(TransactionTestCase):
             event=event, channel=channel, payload=event.webhook_payload(), next_attempt_at=self.now, **kwargs,
         )
 
+    def lark_contents(self, body):
+        self.assertEqual(body["msg_type"], "interactive")
+        self.assertNotIn("content", body)
+        card = body["card"]
+        self.assertEqual(card["header"]["title"]["tag"], "plain_text")
+        for element in card["elements"]:
+            self.assertEqual((element["tag"], element["text"]["tag"]), ("div", "plain_text"))
+        return [element["text"]["content"] for element in card["elements"]]
+
+    @override_settings(SYSTEM_TIME_ZONE=ZoneInfo("Asia/Singapore"))
+    @patch.dict(os.environ, {
+        "TEST_TIME_GENERIC_URL": "https://generic.example/hook",
+        "TEST_TIME_LARK_URL": "https://lark.example/hook",
+        "TEST_TIME_TELEGRAM_TOKEN": "123:FIXTURE_TOKEN",
+    })
+    def test_human_notification_times_localize_but_generic_webhook_payload_is_unchanged(self):
+        event = self.event(UpdateEvent.Type.SOURCE_FAILED, incident_id=uuid4())
+        event.details = {"first_failed_at": "2026-11-25T05:30:00-02:00", "consecutive_failures": 3}
+        event.save(update_fields=["details"])
+        channels = (
+            WebhookChannel.objects.create(name="Generic", url_env="TEST_TIME_GENERIC_URL"),
+            WebhookChannel.objects.create(name="Lark", kind=WebhookChannel.Kind.LARK, url_env="TEST_TIME_LARK_URL"),
+            WebhookChannel.objects.create(
+                name="Telegram", kind=WebhookChannel.Kind.TELEGRAM, bot_token_env="TEST_TIME_TELEGRAM_TOKEN",
+                chat_id="-10012345",
+            ),
+        )
+        deliveries = [self.queue(event, channel) for channel in channels]
+
+        def post(request):
+            body = json.loads(request.content)
+            if request.url.host == "generic.example":
+                self.assertEqual(body, event.webhook_payload())
+                self.assertEqual(body["discovered_at"], "2026-11-25T08:00:00+00:00")
+                self.assertEqual(body["details"]["first_failed_at"], "2026-11-25T05:30:00-02:00")
+                return httpx.Response(204)
+            is_lark = request.url.host == "lark.example"
+            text = self.lark_contents(body)[0] if is_lark else body["text"]
+            self.assertIn("发生时间：2026-11-25 16:00:00+08:00", text)
+            self.assertIn("首次失败：2026-11-25 15:30:00+08:00", text)
+            return httpx.Response(200, json={"code": 0} if is_lark else {"ok": True})
+
+        self.assertEqual(self.tick(self.now, post), 3)
+        for delivery in deliveries:
+            delivery.refresh_from_db()
+            self.assertEqual(delivery.status, Delivery.Status.SENT)
+            self.assertEqual(delivery.payload, event.webhook_payload())
+
+    @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
+    @patch.dict(os.environ, {"TEST_STORED_HOOK_FALLBACK": "https://fallback.example/hook"})
+    def test_stored_webhook_address_wins_over_environment_fallback(self):
+        channel = WebhookChannel.objects.create(
+            name="Stored Webhook", url_env="TEST_STORED_HOOK_FALLBACK",
+            encrypted_webhook_url=encrypt_secret(" https://stored.example/hook?key=fixture#unused "),
+        )
+        delivery = self.queue_test(channel)
+
+        def webhook(request):
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(str(request.url), "https://stored.example/hook?key=fixture")
+            self.assertEqual(json.loads(request.content), delivery.payload)
+            return httpx.Response(204)
+
+        self.assertEqual(self.tick(self.now, webhook), 1)
+        delivery.refresh_from_db()
+        self.assertEqual((delivery.status, delivery.response_status), (Delivery.Status.SENT, 204))
+
+    @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
+    @patch.dict(os.environ, {"TEST_STORED_SIGN_FALLBACK": "fixture-fallback"})
+    def test_lark_signs_with_the_stored_secret(self):
+        secret = "fixture-direct-signing-secret"
+        fallback = CredentialReference.objects.create(
+            alias="fallback-signing", kind=CredentialReference.Kind.SIGNING_SECRET, env_name="TEST_STORED_SIGN_FALLBACK",
+        )
+        channel = WebhookChannel.objects.create(
+            name="Stored Lark", kind=WebhookChannel.Kind.LARK, signing_credential=fallback,
+            encrypted_webhook_url=encrypt_secret("https://stored.example/lark"),
+            encrypted_signing_secret=encrypt_secret(secret),
+        )
+        delivery = self.queue_test(channel)
+
+        def lark(request):
+            self.assertEqual(str(request.url), "https://stored.example/lark")
+            body = json.loads(request.content)
+            self.assertEqual(len(self.lark_contents(body)), 1)
+            self.assertEqual(body["timestamp"], str(int(self.now.timestamp())))
+            key = f"{body['timestamp']}\n{secret}".encode()
+            self.assertEqual(body["sign"], base64.b64encode(hmac.digest(key, b"", "sha256")).decode())
+            self.assertNotIn(secret.encode(), request.content)
+            return httpx.Response(200, json={"code": 0})
+
+        self.assertEqual(self.tick(self.now, lark), 1)
+        delivery.refresh_from_db()
+        self.assertEqual(delivery.status, Delivery.Status.SENT)
+
+    @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
+    @patch.dict(os.environ, {
+        "TEST_DIRECT_LARK_URL_FALLBACK": "https://fallback.example/lark",
+        "TEST_DIRECT_LARK_SIGN_FALLBACK": "fixture-signing-legacy",
+    })
+    def test_direct_lark_configuration_can_explicitly_omit_a_signer(self):
+        channel = WebhookChannel.objects.create(
+            name="Lark", kind=WebhookChannel.Kind.LARK, url_env="TEST_DIRECT_LARK_URL_FALLBACK",
+            encrypted_webhook_url=encrypt_secret("https://stored.example/lark"),
+            signing_secret_env="TEST_DIRECT_LARK_SIGN_FALLBACK",
+        )
+
+        def lark(request):
+            self.assertEqual(str(request.url), "https://stored.example/lark")
+            body = json.loads(request.content)
+            self.assertEqual(body["card"]["header"]["title"]["content"], "Release Sentinel · 测试通知")
+            self.assertEqual(len(self.lark_contents(body)), 1)
+            if channel.direct_webhook_config:
+                self.assertNotIn("timestamp", body)
+                self.assertNotIn("sign", body)
+            else:
+                self.assertIn("sign", body)
+            return httpx.Response(200, json={"code": 0})
+
+        first = self.queue_test(channel)
+        self.assertEqual(self.tick(self.now, lark), 1)
+        channel.direct_webhook_config = True
+        channel.save(update_fields=["direct_webhook_config"])
+        second = self.queue_test(channel)
+        self.assertEqual(self.tick(self.now, lark), 1)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.status, second.status), (Delivery.Status.SENT, Delivery.Status.SENT))
+
+        channel.encrypted_webhook_url = ""
+        channel.save(update_fields=["encrypted_webhook_url"])
+        incomplete = self.queue_test(channel)
+        self.assertEqual(self.tick(self.now, lambda _: self.fail("direct Webhook used legacy fallback")), 1)
+        incomplete.refresh_from_db()
+        self.assertEqual(incomplete.status, Delivery.Status.FAILED)
+        self.assertIn("configuration:", incomplete.last_error)
+
+    @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
+    @patch.dict(os.environ, {"TEST_STORED_TELEGRAM_FALLBACK": "123:LEGACY_FALLBACK"})
+    def test_telegram_uses_the_stored_token_and_observes_rotation(self):
+        channel = WebhookChannel.objects.create(
+            name="Stored Telegram", kind=WebhookChannel.Kind.TELEGRAM, chat_id="-10012345", message_thread_id=2,
+            bot_token_env="TEST_STORED_TELEGRAM_FALLBACK", encrypted_bot_token=encrypt_secret("123:STORED_FIRST"),
+        )
+        seen_paths = []
+
+        def telegram(request):
+            self.assertEqual((request.method, request.url.host), ("POST", "api.telegram.org"))
+            body = json.loads(request.content)
+            self.assertEqual((body["chat_id"], body["message_thread_id"]), (-10012345, 2))
+            seen_paths.append(request.url.path)
+            return httpx.Response(200, json={"ok": True})
+
+        first = self.queue_test(channel)
+        self.assertEqual(self.tick(self.now, telegram), 1)
+        channel.encrypted_bot_token = encrypt_secret("123:STORED_ROTATED")
+        channel.save(update_fields=["encrypted_bot_token"])
+        second = self.queue_test(channel)
+        self.assertEqual(self.tick(self.now, telegram), 1)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.status, second.status), (Delivery.Status.SENT, Delivery.Status.SENT))
+        self.assertEqual(seen_paths, ["/bot123:STORED_FIRST/sendMessage", "/bot123:STORED_ROTATED/sendMessage"])
+
+    @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
+    @patch.dict(os.environ, {
+        "TEST_STORED_HOOK_FALLBACK": "https://fallback.example/hook",
+        "TEST_STORED_SIGN_FALLBACK": "fixture-fallback",
+        "TEST_STORED_TELEGRAM_FALLBACK": "123:LEGACY_FALLBACK",
+    })
+    def test_unreadable_stored_values_fail_without_request_or_fallback(self):
+        address = "https://stored.example/private-hook-token"
+        secret = "private-signing-secret"
+        token = "123:PRIVATE_STORED_TELEGRAM"
+        with override_settings(CREDENTIAL_KEY=Fernet.generate_key()):
+            url_ciphertext = encrypt_secret(address)
+            signing_ciphertext = encrypt_secret(secret)
+            token_ciphertext = encrypt_secret(token)
+        webhook = WebhookChannel.objects.create(
+            name="Unreadable Hook", url_env="TEST_STORED_HOOK_FALLBACK", encrypted_webhook_url=url_ciphertext,
+        )
+        lark = WebhookChannel.objects.create(
+            name="Unreadable Signature", kind=WebhookChannel.Kind.LARK, url_env="TEST_STORED_HOOK_FALLBACK",
+            signing_secret_env="TEST_STORED_SIGN_FALLBACK", encrypted_signing_secret=signing_ciphertext,
+        )
+        telegram = WebhookChannel.objects.create(
+            name="Unreadable Telegram", kind=WebhookChannel.Kind.TELEGRAM, chat_id="-10012345",
+            bot_token_env="TEST_STORED_TELEGRAM_FALLBACK", encrypted_bot_token=token_ciphertext,
+        )
+        deliveries = [self.queue_test(channel) for channel in (webhook, lark, telegram)]
+
+        with self.assertLogs("sentinel.monitoring.delivery", "WARNING") as output:
+            self.assertEqual(self.tick(self.now, lambda _: self.fail("unreadable stored credentials sent a request")), 3)
+        for delivery in deliveries:
+            delivery.refresh_from_db()
+            self.assertEqual((delivery.status, delivery.response_status), (Delivery.Status.FAILED, None))
+            self.assertIn("configuration:", delivery.last_error)
+            for sensitive in (address, secret, token, url_ciphertext, signing_ciphertext, token_ciphertext):
+                self.assertNotIn(sensitive, delivery.last_error + " ".join(output.output))
+
     @patch.dict(os.environ, {"TEST_LARK_URL": "https://lark.example/hook/test-webhook-key", "TEST_LARK_SIGN": "test-sign"})
     def test_lark_signs_each_attempt_and_bounds_serialized_body(self):
         signing = CredentialReference.objects.create(
@@ -62,13 +276,12 @@ class NotificationTests(TransactionTestCase):
             self.assertEqual(request.url.path, "/hook/test-webhook-key")
             self.assertLessEqual(len(request.content), LARK_MAX_BYTES)
             body = json.loads(request.content)
-            self.assertEqual(body["msg_type"], "text")
             timestamp = body["timestamp"]
             key = f"{timestamp}\ntest-sign".encode()
             expected = base64.b64encode(hmac.digest(key, b"", "sha256")).decode()
             self.assertEqual(body["sign"], expected)
             signatures.append((timestamp, body["sign"]))
-            message = body["content"]["text"]
+            message, = self.lark_contents(body)
             self.assertTrue(message.startswith("发布  监控\n"))
             for essential in (str(event.pk), "2.0 → 1.9", "https://releases.example/v1.9"):
                 self.assertIn(essential, message)
@@ -85,6 +298,44 @@ class NotificationTests(TransactionTestCase):
         self.assertEqual((delivery.status, delivery.attempts), (Delivery.Status.SENT, 2))
         event.refresh_from_db()
         self.assertEqual(len(event.details["message"]), 20_000)
+
+    @patch.dict(os.environ, {"TEST_LARK_RELEASE_URL": "https://lark.example/hook/release-fixture"})
+    def test_lark_release_card_keeps_line_breaks_and_bounds_release_notes(self):
+        channel = WebhookChannel.objects.create(
+            name="Releases", kind=WebhookChannel.Kind.LARK, url_env="TEST_LARK_RELEASE_URL",
+        )
+        short = "# 更新\n- **修复**\n<at id=all>literal</at>"
+        long = "更新内容\n" + "🐦" * 256
+        cases = (
+            (UpdateEvent.Type.RELEASE_PUBLISHED, short, short),
+            (UpdateEvent.Type.RELEASE_PRERELEASED, long, long[:256] + "…"),
+            (UpdateEvent.Type.RELEASE_PUBLISHED, "\ud800bad UTF-8", "?bad UTF-8"),
+            (UpdateEvent.Type.RELEASE_PUBLISHED, " \n\t ", ""),
+            (UpdateEvent.Type.VERSION_CHANGED, "仅用于发布事件", ""),
+        )
+        expected = {}
+        for kind, notes, excerpt in cases:
+            event = self.event(kind)
+            event.details["release_notes"] = notes
+            event.save(update_fields=["details"])
+            self.queue(event, channel)
+            expected[str(event.pk)] = excerpt
+
+        def lark(request):
+            self.assertLessEqual(len(request.content), LARK_MAX_BYTES)
+            body = json.loads(request.content)
+            self.assertNotIn("sign", body)
+            self.assertNotIn("timestamp", body)
+            summary, *notes = self.lark_contents(body)
+            event_id = summary.splitlines()[0].removeprefix("事件 ID：")
+            excerpt = expected.pop(event_id)
+            self.assertEqual(notes, ["Release notes", excerpt] if excerpt else [])
+            self.assertIn("https://releases.example/v1.9", summary)
+            return httpx.Response(200, json={"code": 0})
+
+        self.assertEqual(self.tick(self.now, lark), len(cases))
+        self.assertEqual(expected, {})
+        self.assertEqual(Delivery.objects.filter(status=Delivery.Status.SENT).count(), len(cases))
 
     @patch.dict(os.environ, {"TEST_LARK_URL": "https://lark.example/hook/hidden-key"})
     def test_lark_business_failure_is_terminal_and_legacy_success_remains_valid(self):

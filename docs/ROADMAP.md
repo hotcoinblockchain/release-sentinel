@@ -6,6 +6,7 @@
 | 第二阶段 | 已验收 | GitLab.com 及自建 GitLab API 的 Commit、Release、Tag，通用 HTTPS／SSH Git 的 Commit、Tag，异步连接测试与第一阶段数据兼容。 |
 | 第三阶段 | 已验收 | 官网静态页面正则提取、HTTP 单页下载目录监控、Version 检测、条件缓存及异步提取预览。 |
 | 第四阶段 | 本地验收通过 | 飞书／Lark 和 Telegram、凭据引用、角色、运行故障和恢复告警、批量 JSON 配置及运行概览。 |
+| 镜像和包仓库数据源 | 本地和官方公开接口验证通过 | Docker Hub、PyPI、npm、Maven Central，复用任务代理、条件缓存、版本历史和通知队列。 |
 | 第五阶段 | 规划 | MySQL、安装包与正式部署交付。 |
 
 ## 验收与验证

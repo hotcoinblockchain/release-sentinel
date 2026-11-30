@@ -6,18 +6,20 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from .models import CredentialReference, Delivery, Detection, MonitorTask, UpdateEvent, WebhookChannel
+from .registry_config import DEFAULT_NPM_REGISTRY, REGISTRY_TARGET_FIELDS, normalize_registry_rules
 
 
 TASK_FIELDS = (
     "name", "software_group", "source", "owner", "repo", "enabled", "interval_minutes",
     "gitlab_api_url", "gitlab_project", "git_remote_url", "web_url", "git_auth", "git_username_env",
     "ssh_key_env", "token_env", "auth_scope", "token_credential", "git_username_credential",
-    "ssh_key_credential", "failure_alerts_enabled", "failure_threshold",
+    "ssh_key_credential", "failure_alerts_enabled", "failure_threshold", "proxy", *REGISTRY_TARGET_FIELDS,
 )
 ALERT_FIELDS = ("alert_failure_count", "first_failed_at", "incident_id")
 BASELINE_FIELDS = ("generation", "initialized_at", "last_value", "last_checked_at",
                    "last_success_at", "consecutive_failures", "error_category", "last_error",
                    "last_notice", *ALERT_FIELDS)
+GITHUB_RELEASE_NOTIFICATION_FIELDS = ("notify_release_title", "notify_release_notes")
 
 
 def task_status(enabled, detections):
@@ -66,6 +68,9 @@ def cancel_alert_deliveries(detection_ids):
 def source_scope(task):
     if task.is_web_source:
         return task.source, task.web_url
+    if task.is_registry_source:
+        registry = (task.registry_url or DEFAULT_NPM_REGISTRY) if task.source == MonitorTask.Source.NPM else ""
+        return task.source, task.repository, registry
     if task.source == MonitorTask.Source.GITHUB:
         return task.source, task.repository.casefold()
     if task.source == MonitorTask.Source.GITLAB:
@@ -74,6 +79,13 @@ def source_scope(task):
 
 
 def authentication_scope(task):
+    if task.is_registry_source:
+        if task.source not in (MonitorTask.Source.DOCKER, MonitorTask.Source.NPM):
+            return ()
+        if task.registry_auth == MonitorTask.RegistryAuth.TOKEN:
+            username = task.registry_username if task.source == MonitorTask.Source.DOCKER else ""
+            return task.registry_auth, username, task.registry_token_encrypted
+        return (task.registry_auth,)
     token = (task.token_credential_id, "" if task.token_credential_id else task.token_env)
     if task.source in (MonitorTask.Source.GITHUB, MonitorTask.Source.GITLAB):
         return token, task.auth_scope
@@ -91,12 +103,14 @@ def authentication_scope(task):
 
 @transaction.atomic
 def save_task_configuration(task, rules):
-    if task.is_web_source and set(rules) != {Detection.Kind.VERSION}:
-        raise ValueError("网页和目录任务必须配置版本检测项。")
-    if not task.is_web_source and Detection.Kind.VERSION in rules:
+    if task.uses_version_detection and set(rules) != {Detection.Kind.VERSION}:
+        raise ValueError("该数据源必须配置一个版本检测项。")
+    if not task.uses_version_detection and Detection.Kind.VERSION in rules:
         raise ValueError("仓库任务应使用对应的 Commit、Release 或 Tag 检测项。")
     if task.source == MonitorTask.Source.GIT and Detection.Kind.RELEASE in rules:
         raise ValueError("通用 Git 仅支持 Commit 和 Tag 检测。")
+    if task.is_registry_source:
+        rules = {Detection.Kind.VERSION: normalize_registry_rules(task.source, rules[Detection.Kind.VERSION])}
     if task.pk is None:
         task.status = task_status(task.enabled, [])
         task.save()
@@ -106,15 +120,16 @@ def save_task_configuration(task, rules):
         return
 
     current = MonitorTask.objects.get(pk=task.pk)
-    previous_web_source = current.is_web_source
+    previous_preview_source = current.uses_version_detection
     items = {item.kind: item for item in current.detections.all()}
     source_changed = source_scope(current) != source_scope(task)
     auth_changed = authentication_scope(current) != authentication_scope(task)
+    proxy_changed = current.proxy_id != task.proxy_id
     eligibility_changed = current.enabled != task.enabled
     alert_toggle = current.failure_alerts_enabled != task.failure_alerts_enabled
     alert_change = alert_toggle or current.failure_threshold != task.failure_threshold
-    reschedule = source_changed or auth_changed or eligibility_changed or current.interval_minutes != task.interval_minutes
-    connection_changed = source_changed or auth_changed
+    connection_changed = source_changed or auth_changed or proxy_changed
+    reschedule = connection_changed or eligibility_changed or current.interval_minutes != task.interval_minutes
     canceled_ids = []
     for kind in Detection.Kind:
         item = items.get(kind)
@@ -126,9 +141,20 @@ def save_task_configuration(task, rules):
             continue
 
         rule_changed = enabled and item.rules != rules[kind]
-        reset = source_changed or rule_changed
+        scope_changed = rule_changed
+        if rule_changed and task.source == MonitorTask.Source.GITHUB and kind == Detection.Kind.RELEASE:
+            previous_scope = item.rules.keys() - GITHUB_RELEASE_NOTIFICATION_FIELDS
+            next_scope = rules[kind].keys() - GITHUB_RELEASE_NOTIFICATION_FIELDS
+            scope_changed = (
+                {key: item.rules[key] for key in previous_scope}
+                != {key: rules[kind][key] for key in next_scope}
+            )
+        reset = source_changed or scope_changed
         toggle = item.enabled != enabled
-        if not (reset or auth_changed or eligibility_changed or toggle or alert_change):
+        if not (reset or auth_changed or proxy_changed or eligibility_changed or toggle or alert_change):
+            if rule_changed:
+                item.rules = rules[kind]
+                item.save(update_fields=["rules"])
             continue
         item.enabled = enabled
         if enabled:
@@ -159,7 +185,7 @@ def save_task_configuration(task, rules):
         fields.extend(("schedule_revision", "next_check_at"))
     if connection_changed:
         status = MonitorTask.ConnectionStatus
-        expired = previous_web_source and current.is_web_source and (
+        expired = previous_preview_source and current.uses_version_detection and (
             current.connection_checked_at is not None or current.connection_status == status.STALE
         )
         current.connection_status = status.STALE if expired else status.UNTESTED
@@ -224,10 +250,16 @@ def rebaseline_detections(detection_ids):
 
 def channel_target(channel):
     if channel.kind == WebhookChannel.Kind.TELEGRAM:
-        reference = channel.bot_token_credential.env_name if channel.bot_token_credential_id else channel.bot_token_env
+        if channel.encrypted_bot_token:
+            reference = ("stored", channel.encrypted_bot_token)
+        else:
+            name = channel.bot_token_credential.env_name if channel.bot_token_credential_id else channel.bot_token_env
+            reference = ("environment", name)
         return channel.kind, reference, channel.chat_id, channel.message_thread_id
+    if channel.encrypted_webhook_url or channel.direct_webhook_config:
+        return channel.kind, "stored", channel.encrypted_webhook_url
     reference = channel.url_credential.env_name if channel.url_credential_id else channel.url_env
-    return channel.kind, reference
+    return channel.kind, "environment", reference
 
 
 def unfinished_for(channels):
@@ -241,11 +273,33 @@ def validate_channel_target_change(existing, new):
 
 @transaction.atomic
 def save_channel_configuration(channel):
+    was_default = False
     if channel.pk is not None:
         existing = WebhookChannel.objects.get(pk=channel.pk)
         validate_channel_target_change(existing, channel)
         channel.target_revision = existing.target_revision + int(channel_target(existing) != channel_target(channel))
+        was_default = existing.is_default
+    channel.is_default = was_default and channel.enabled
     channel.save()
+    return was_default and not channel.enabled
+
+
+@transaction.atomic
+def set_default_channel(channel_id):
+    selected = WebhookChannel.objects.filter(pk=channel_id, enabled=True).only("is_default").first()
+    if selected is None:
+        raise ValidationError("只能将已启用的通知通道设为全局默认。")
+    if selected.is_default:
+        return
+    now = timezone.now()
+    WebhookChannel.objects.filter(is_default=True).update(is_default=False, updated_at=now)
+    WebhookChannel.objects.filter(pk=channel_id).update(is_default=True, updated_at=now)
+
+
+def clear_default_channels(channel_ids):
+    return WebhookChannel.objects.filter(pk__in=channel_ids, is_default=True).update(
+        is_default=False, updated_at=timezone.now(),
+    )
 
 
 def tasks_using_reference(ref_id):
@@ -256,9 +310,17 @@ def tasks_using_reference(ref_id):
 
 def targets_using_reference(ref_id):
     return WebhookChannel.objects.filter(
-        Q(kind=WebhookChannel.Kind.TELEGRAM, bot_token_credential_id=ref_id)
-        | Q(kind__in=(WebhookChannel.Kind.WEBHOOK, WebhookChannel.Kind.LARK), url_credential_id=ref_id)
+        Q(kind=WebhookChannel.Kind.TELEGRAM, bot_token_credential_id=ref_id, encrypted_bot_token="")
+        | Q(
+            kind__in=(WebhookChannel.Kind.WEBHOOK, WebhookChannel.Kind.LARK), url_credential_id=ref_id,
+            encrypted_webhook_url="",
+            direct_webhook_config=False,
+        )
     )
+
+
+def credential_material(reference):
+    return reference.env_name, reference.encrypted_data
 
 
 def validate_credential_change(existing, new):
@@ -268,18 +330,23 @@ def validate_credential_change(existing, new):
             Q(url_credential=existing) | Q(bot_token_credential=existing) | Q(signing_credential=existing)
         ).exists()
     ):
-        raise ValidationError("先解除该凭据的绑定，再修改用途。")
+        raise ValidationError("先解除该凭据的绑定，再修改类型。")
     if existing.env_name != new.env_name and unfinished_for(targets_using_reference(existing.pk)).exists():
         raise ValidationError("引用此目标凭据的通道有待投递或重试记录，处理完成后才能修改环境变量名。")
 
 
 @transaction.atomic
-def save_credential_configuration(reference):
+def save_credential_configuration(reference, *, preserve_material=False):
     if reference.pk is not None:
         existing = CredentialReference.objects.get(pk=reference.pk)
+        if preserve_material:
+            reference.kind = existing.kind
+            reference.env_name = existing.env_name
+            reference.encrypted_data = existing.encrypted_data
         validate_credential_change(existing, reference)
         if existing.env_name != reference.env_name:
             targets_using_reference(reference.pk).update(target_revision=F("target_revision") + 1)
+        if credential_material(existing) != credential_material(reference):
             tasks = tasks_using_reference(reference.pk)
             Detection.objects.filter(task__in=tasks).update(revision=F("revision") + 1)
             tasks.update(

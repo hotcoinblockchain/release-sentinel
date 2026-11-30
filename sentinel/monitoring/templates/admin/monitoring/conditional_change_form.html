@@ -1,0 +1,48 @@
+{% extends "admin/change_form.html" %}
+
+{% block admin_change_form_document_ready %}
+  {{ block.super }}
+  {{ conditional_fields|json_script:"monitoring-conditional-fields" }}
+  <script>
+    (() => {
+      const config = JSON.parse(document.getElementById("monitoring-conditional-fields").textContent);
+      const form = document.getElementById(config.form);
+      const fieldsets = [...form.querySelectorAll("fieldset")].map(fieldset => ({
+        fieldset,
+        groups: [...fieldset.classList]
+          .filter(name => name.startsWith(config.prefix))
+          .map(name => name.slice(config.prefix.length)),
+      })).filter(({ groups }) => groups.length);
+
+      const control = selection => form.elements.namedItem(selection.name);
+      const value = selection => control(selection)?.value || selection.fallback;
+
+      function update() {
+        const primary = value(config.primary);
+        const active = [primary];
+        if (config.secondary) active.push(`${primary}-${value(config.secondary)}`);
+
+        for (const { fieldset, groups } of fieldsets) {
+          const hidden = !groups.some(group => active.includes(group));
+          fieldset.classList.toggle("hidden", hidden);
+          fieldset.disabled = hidden;
+        }
+
+        for (const [name, choices] of Object.entries(config.choices)) {
+          for (const input of form.querySelectorAll(`input[name="${name}"]`)) {
+            const groups = choices[input.value];
+            if (!groups) continue;
+            const hidden = !groups.includes(primary);
+            input.closest("label").parentElement.classList.toggle("hidden", hidden);
+            input.disabled = hidden;
+          }
+        }
+      }
+
+      control(config.primary)?.addEventListener("change", update);
+      if (config.secondary) control(config.secondary)?.addEventListener("change", update);
+      window.addEventListener("pageshow", update);
+      update();
+    })();
+  </script>
+{% endblock %}

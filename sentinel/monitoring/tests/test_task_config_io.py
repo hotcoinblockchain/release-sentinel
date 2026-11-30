@@ -13,7 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from ..admin import MonitorTaskForm
-from ..configuration import save_task_configuration
+from ..configuration import save_task_configuration, set_default_channel
 from ..models import CredentialReference, Delivery, Detection, MonitorTask, UpdateEvent, WebhookChannel
 from ..task_config_io import TaskConfigError, apply_task_configs, export_task_configs, parse_task_configs, prepare_task_configs
 
@@ -50,12 +50,18 @@ class TaskConfigTests(TestCase):
                    detections={"version": {"pattern": r"current (?P<version>\d+\.\d+)", "strategy": "single"}}),
             config("directory", target={"web_url": "https://downloads.example.test/packages/"},
                    detections={"version": {"pattern": r"^pkg-(?P<version>\d+\.\d+)", "strategy": "all", "entry_type": "file"}}),
+            config("docker", target={"registry_target": "nginx"}, detections={"version": {"mode": "digest", "tag": "latest"}}),
+            config("pypi", target={"registry_target": "Example_Code"}, detections={"version": {"include_yanked": True}}),
+            config("npm", target={"registry_target": "@example/pkg", "registry_url": "https://registry.example.test/npm",
+                                  "registry_auth": "token"}, detections={"version": {"mode": "dist_tag", "tag": "beta"}}),
+            config("maven", target={"maven_group": "org.example", "registry_target": "package"},
+                   detections={"version": {"exclude": "*-beta*"}}),
         ]
         raw = json.dumps({"format_version": 1, "tasks": [document["tasks"][0] for document in documents]})
-        self.assertEqual(len(prepare_task_configs(raw, MonitorTaskForm)), 5)
+        self.assertEqual(len(prepare_task_configs(raw, MonitorTaskForm)), len(documents))
         self.assertFalse(MonitorTask.objects.exists())
         self.assertFalse(Detection.objects.exists())
-        self.assertEqual(apply_task_configs(raw, MonitorTaskForm), 5)
+        self.assertEqual(apply_task_configs(raw, MonitorTaskForm), len(documents))
         self.assertFalse(MonitorTask.objects.exclude(enabled=False, status=MonitorTask.Status.PAUSED).exists())
         self.assertFalse(Detection.objects.filter(initialized_at__isnull=False).exists())
 
@@ -78,6 +84,12 @@ class TaskConfigTests(TestCase):
         self.assertEqual(rows["gitlab"]["target"]["gitlab_api_url"], "https://git.example.test/prefix/api/v4")
         self.assertEqual(rows["git"]["target"]["ssh_key_env"], "LEGACY_SSH_KEY")
         self.assertEqual(rows["directory"]["detections"]["version"]["entry_type"], "file")
+        self.assertEqual(rows["docker"]["target"]["registry_target"], "library/nginx")
+        self.assertEqual(rows["pypi"]["target"]["registry_target"], "example-code")
+        self.assertEqual(rows["npm"]["target"]["registry_url"], "https://registry.example.test/npm/")
+        self.assertEqual(rows["npm"]["target"]["registry_auth"], "token")
+        self.assertEqual(rows["npm"]["detections"]["version"], {"mode": "dist_tag", "tag": "beta"})
+        self.assertEqual(rows["maven"]["target"]["maven_group"], "org.example")
         self.assertEqual(UUID(rows["github"]["config_id"]), task.config_id)
         for excluded in ("fixture-secret-123", "secret-456", "OLD_ENV_WITH_ALIAS", '"initialized_at"',
                          '"last_value"', '"check_requested_at"', '"enabled"', '"id"'):
@@ -114,6 +126,25 @@ class TaskConfigTests(TestCase):
         with self.assertRaisesMessage(TaskConfigError, "config_id 已存在"):
             apply_task_configs(raw, MonitorTaskForm)
         self.assertEqual(MonitorTask.objects.count(), 1)
+
+    def test_notification_aliases_are_portable_and_never_pick_up_the_destination_default(self):
+        set_default_channel(self.hook.pk)
+        named = WebhookChannel.objects.create(name="Selected channel", alias="selected", url_env="IMPORT_SELECTED")
+        paused = WebhookChannel.objects.create(
+            name="Paused channel", alias="paused-channel", url_env="IMPORT_PAUSED", enabled=False,
+        )
+        explicit = config(label="Explicit", channels=[named.alias, paused.alias])["tasks"][0]
+        empty = config(label="Empty")["tasks"][0]
+        legacy = config(label="Missing field")["tasks"][0]
+        del legacy["channels"]
+        raw = json.dumps({"format_version": 1, "tasks": [explicit, empty, legacy]})
+
+        self.assertEqual(apply_task_configs(raw, MonitorTaskForm), 3)
+        rows = parse_task_configs(export_task_configs(MonitorTask.objects.all()))
+        self.assertEqual(
+            {row["name"]: row["channels"] for row in rows},
+            {"Explicit": [paused.alias, named.alias], "Empty": [], "Missing field": []},
+        )
 
     def test_transaction_rolls_back_after_later_save_conflict(self):
         documents = [config(label="First"), config(label="Second")]
@@ -181,3 +212,22 @@ class TaskConfigAdminTests(TestCase):
         export = self.client.post(self.list_route, {"action": "export_task_configs", "_selected_action": [existing.pk]})
         self.assertFalse(export.has_header("Content-Disposition"))
         self.assertEqual(MonitorTask.objects.count(), 1)
+
+    def test_import_token_auth_requires_manual_value_and_never_copies_a_secret(self):
+        self.client.force_login(self.superuser)
+        doc = config("docker", target={"registry_target": "nginx", "registry_auth": "token", "registry_username": "demo"},
+                     detections={"version": {"mode": "digest"}})
+        preview = self.client.post(self.route, {"stage": "preview", "document": json.dumps(doc)})
+        self.assertContains(preview, "启用前请打开此任务并填写访问令牌")
+        self.assertFalse(MonitorTask.objects.exists())
+        self.client.post(self.route, {"stage": "confirm", "confirmation": preview.context["confirmation"]})
+        task = MonitorTask.objects.get()
+        self.assertFalse(task.enabled)
+        self.assertEqual(task.registry_auth, "token")
+        self.assertEqual(task.registry_username, "demo")
+        self.assertEqual(task.registry_token_encrypted, "")
+        self.assertIsNone(task.detections.get().initialized_at)
+        doc["tasks"][0]["target"]["registry_token"] = "fixture-no-plaintext-import"
+        blocked = self.client.post(self.route, {"stage": "preview", "document": json.dumps(doc)})
+        self.assertContains(blocked, "target 含当前来源不支持的字段")
+        self.assertNotContains(blocked, "fixture-no-plaintext-import")

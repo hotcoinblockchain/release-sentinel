@@ -3,6 +3,8 @@ from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
 
+from .presentation_time import load_system_timezone
+
 
 def positive_setting(name, default, convert, *, allow_zero=False):
     try:
@@ -20,20 +22,23 @@ if not SECRET_KEY:
     if not DEBUG:
         raise ImproperlyConfigured("SENTINEL_SECRET_KEY is required when SENTINEL_DEBUG=0")
     SECRET_KEY = "django-insecure-release-sentinel-local-development"
+CREDENTIAL_KEY = os.environ.get("SENTINEL_CREDENTIAL_KEY", "")
 
 ALLOWED_HOSTS = os.environ.get("SENTINEL_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]").split(",")
 ALLOWED_HOSTS = [host.strip() for host in ALLOWED_HOSTS if host.strip()]
 INSTALLED_APPS = [
-    "django.contrib.admin",
+    "sentinel.admin_site.ReleaseSentinelAdminConfig",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "sentinel.monitoring",
+    "sentinel.system_settings",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "sentinel.presentation_time.SystemTimeZoneMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -73,7 +78,10 @@ AUTH_PASSWORD_VALIDATORS = [
     )
 ]
 LANGUAGE_CODE = "zh-hans"
-TIME_ZONE = "UTC"
+SYSTEM_TIME_ZONE = load_system_timezone()
+# Django requires a named zone. The display middleware also handles copied, unnamed system zones.
+_system_timezone_name = getattr(SYSTEM_TIME_ZONE, "key", None)
+TIME_ZONE = "UTC" if _system_timezone_name in (None, "local") else _system_timezone_name
 USE_I18N = True
 USE_TZ = True
 STATIC_URL = "/static/"
@@ -95,6 +103,9 @@ WEB_MAX_REDIRECTS = positive_setting("SENTINEL_WEB_MAX_REDIRECTS", 5, int, allow
 WEB_MAX_CANDIDATES = positive_setting("SENTINEL_WEB_MAX_CANDIDATES", 5000, int)
 WEB_MAX_MATCHES = positive_setting("SENTINEL_WEB_MAX_MATCHES", 5000, int)
 WEB_REGEX_TIMEOUT = positive_setting("SENTINEL_WEB_REGEX_TIMEOUT", 0.5, float)
+REGISTRY_TIMEOUT = positive_setting("SENTINEL_REGISTRY_TIMEOUT", 15.0, float)
+REGISTRY_MAX_BYTES = positive_setting("SENTINEL_REGISTRY_MAX_BYTES", 32 * 1024 * 1024, int)
+REGISTRY_MAX_PAGES = positive_setting("SENTINEL_REGISTRY_MAX_PAGES", 100, int)
 WEBHOOK_TIMEOUT = positive_setting("SENTINEL_WEBHOOK_TIMEOUT", 10.0, float)
 WORKER_POLL_INTERVAL = positive_setting("SENTINEL_WORKER_POLL_INTERVAL", 5.0, float)
 WORKER_STALE_AFTER = positive_setting("SENTINEL_WORKER_STALE_AFTER", 300.0, float)
@@ -104,7 +115,12 @@ DELIVERY_BATCH_SIZE = positive_setting("SENTINEL_DELIVERY_BATCH_SIZE", 20, int)
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    "formatters": {"sentinel": {"format": "%(asctime)s %(levelname)s %(message)s"}},
+    "formatters": {
+        "sentinel": {
+            "()": "sentinel.presentation_time.SystemTimeFormatter",
+            "format": "%(asctime)s %(levelname)s %(message)s",
+        },
+    },
     "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "sentinel"}},
     "loggers": {
         "sentinel": {"handlers": ["console"], "level": "INFO", "propagate": False},

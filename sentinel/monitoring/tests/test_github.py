@@ -6,6 +6,7 @@ import httpx
 from django.test import TestCase, override_settings
 
 from ..github import ACCEPT, API_VERSION, GitHubClient, GitHubError, rate_limit_until
+from ..http_cache import cache_key
 from ..models import Detection, MonitorTask, RequestCache
 
 
@@ -115,6 +116,31 @@ class GitHubClientTests(TestCase):
             with self.assertRaisesMessage(GitHubError, "more than 1 pages"):
                 github.scan(self.task, self.release)
         self.assertEqual(len(calls), 7)
+
+    def test_release_notes_refresh_legacy_cache_and_survive_304(self):
+        url = "https://api.github.com/repos/team/project/releases?per_page=100"
+        legacy_identity = cache_key(["", "", ""])
+        RequestCache.objects.create(
+            key=cache_key([url, ACCEPT, API_VERSION, legacy_identity]), etag='"legacy"',
+            payload=[{
+                "id": 5, "tag": "v5", "title": "", "url": "", "draft": False,
+                "prerelease": False, "upstream_at": None,
+            }],
+        )
+        notes = "修复" * 130
+        github, calls = self.make_client(httpx.Response(
+            200, json=[
+                {**release(5), "body": notes}, {**release(6), "body": None},
+                {**release(7), "body": {"invalid": True}}, release(8),
+            ], headers={"ETag": '"with-notes"'},
+        ))
+        result = github.scan(self.task, self.release)
+        self.assertNotIn("If-None-Match", calls[0].headers)
+        self.assertEqual([record["release_notes"] for record in result], [f"{notes[:256]}…", "", "", ""])
+
+        restarted, calls = self.make_client(httpx.Response(304))
+        self.assertEqual(restarted.scan(self.task, self.release), result)
+        self.assertEqual(calls[0].headers["If-None-Match"], '"with-notes"')
 
     def test_cache_isolated_when_token_or_scope_changes(self):
         self.task.token_env = "TEST_SENTINEL_GITHUB_TOKEN"

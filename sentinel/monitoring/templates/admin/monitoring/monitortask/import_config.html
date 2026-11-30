@@ -11,7 +11,7 @@
   {% if confirmation %}
     <p>{{ plans|length }} 个新增任务通过校验。导入后全部暂停。</p>
     <table>
-      <thead><tr><th>名称</th><th>数据源</th><th>监控目标</th><th>检测项</th><th>间隔（分钟）</th><th>通道别名</th></tr></thead>
+      <thead><tr><th>名称</th><th>数据源</th><th>监控目标</th><th>检测项</th><th>间隔（分钟）</th><th>通道别名</th><th>导入后操作</th></tr></thead>
       <tbody>
         {% for plan in plans %}
           <tr>
@@ -21,6 +21,7 @@
             <td>{{ plan.rules.keys|join:", " }}</td>
             <td>{{ plan.task.interval_minutes }}</td>
             <td>{% for channel in plan.channels %}{{ channel.alias }}{% if not forloop.last %}、{% endif %}{% empty %}—{% endfor %}</td>
+            <td>{% if plan.requires_registry_token %}启用前请打开此任务并填写访问令牌。{% else %}—{% endif %}</td>
           </tr>
         {% endfor %}
       </tbody>
@@ -36,6 +37,7 @@
     {% csrf_token %}
     <input type="hidden" name="stage" value="preview">
     <p>上传 UTF-8 文件或粘贴 JSON。格式版本 {{ format_version }}，每批最多 {{ max_tasks }} 个任务及 {{ max_size_kib }} KiB。</p>
+    <p>Docker Hub 和 npm 的认证方式随任务配置传输。选择令牌认证的任务导入后需填写访问令牌。</p>
     <p><label for="configuration-file">配置文件</label>
       <input type="file" accept=".json,application/json" name="configuration_file" id="configuration-file"></p>
     <p><label for="configuration-document">JSON 配置</label><br>

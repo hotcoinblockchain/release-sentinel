@@ -5,7 +5,8 @@ from unittest.mock import patch
 import httpx
 from django.test import TestCase, override_settings
 
-from ..gitlab import GitLabClient
+from ..gitlab import ACCEPT, GitLabClient
+from ..http_cache import cache_key
 from ..models import Detection, GitLabThrottle, MonitorTask, RequestCache
 from ..source_errors import SourceError
 
@@ -122,6 +123,29 @@ class GitLabClientTests(TestCase):
         self.assertEqual(gitlab.scan(self.task, self.release)[0]["id"], "v2")
         self.assertEqual(requests[1].headers["If-Modified-Since"], modified)
         self.assertNotIn("If-Modified-Since", requests[2].headers)
+
+    def test_scheduled_release_notes_refresh_legacy_cache_and_survive_304(self):
+        legacy_identity = cache_key(["", "", ""])
+        RequestCache.objects.create(
+            key=cache_key(["gitlab-v4", f"{RELEASES}?per_page=100", ACCEPT, legacy_identity]), etag='"legacy"',
+            payload=[{
+                "id": "v2", "tag": "v2", "title": "Release v2", "url": "https://example.test/releases/v2",
+                "upstream_at": "2026-11-25T08:00:00+00:00",
+            }],
+        )
+        scheduled = datetime(2026, 11, 25, 7, 59, tzinfo=UTC)
+        notes = "Scheduled release\nSecond line"
+        gitlab, requests = self.make_client(
+            httpx.Response(200, json=[{**release("v2", upcoming=True), "description": notes}],
+                           headers={"ETag": '"with-notes"'}),
+            httpx.Response(304),
+            now=lambda: scheduled,
+        )
+        result = gitlab.scan(self.task, self.release)
+        self.assertNotIn("If-None-Match", requests[0].headers)
+        self.assertEqual(result[0]["release_notes"], notes)
+        self.assertEqual(gitlab.scan(self.task, self.release), result)
+        self.assertEqual(requests[1].headers["If-None-Match"], '"with-notes"')
 
     def test_pagination_middle_failure_limit_and_credential_scope(self):
         gitlab, requests = self.make_client(

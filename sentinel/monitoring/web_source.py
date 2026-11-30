@@ -12,6 +12,7 @@ from .http_utils import retry_after_at
 from .models import RequestCache
 from .source_config import normalize_web_url
 from .source_errors import SourceError
+from .source_http import PROXY_AUTHENTICATION_ERROR, PROXY_CONNECTION_ERROR, SOCKS_DEPENDENCY_ERROR, source_http_options
 from .web_versions import extract_versions
 
 
@@ -101,8 +102,9 @@ def _nonempty_strings(values):
 
 
 class WebSourceClient:
-    def __init__(self, *, transport=None):
+    def __init__(self, *, transport=None, http_options=None):
         self.transport = transport
+        self.http_options = http_options
 
     def scan(self, task, detection):
         url = self._url(task.web_url)
@@ -163,8 +165,9 @@ class WebSourceClient:
         if remaining <= 0:
             raise _error("timeout", "Web request exceeded the total HTTP deadline")
         try:
+            options = source_http_options() if self.http_options is None else self.http_options
             async with asyncio.timeout(remaining), httpx.AsyncClient(
-                timeout=settings.WEB_TIMEOUT, transport=self.transport, follow_redirects=False,
+                timeout=settings.WEB_TIMEOUT, transport=self.transport, **options,
             ) as client:
                 for redirect in range(settings.WEB_MAX_REDIRECTS + 1):
                     client.cookies.clear()
@@ -177,6 +180,10 @@ class WebSourceClient:
                             url = self._redirect_url(response)
                             continue
                         return await self._read_page(response)
+        except ImportError:
+            raise _error("configuration", SOCKS_DEPENDENCY_ERROR, url=final_url) from None
+        except httpx.ProxyError:
+            raise _error("proxy", PROXY_CONNECTION_ERROR, url=final_url) from None
         except (TimeoutError, httpx.TimeoutException) as exc:
             raise _error("timeout", "Web request timed out", url=final_url, request_ok=request_ok) from exc
         except (httpx.RequestError, httpx.InvalidURL) as exc:
@@ -197,6 +204,8 @@ class WebSourceClient:
         status, url = response.status_code, str(response.url)
         if status == 304:
             return Page(status, url, response.headers)
+        if status == 407:
+            raise _error("proxy", PROXY_AUTHENTICATION_ERROR, url=url)
         if status == 429:
             retry_at = retry_after_at(response.headers.get("Retry-After"), timezone.now())
             raise _error("rate_limit", "Web source rate limited the request (HTTP 429)", url=url, retry_at=retry_at)

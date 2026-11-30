@@ -1,0 +1,143 @@
+{% extends "admin/change_form.html" %}
+
+{% block extrastyle %}
+  {{ block.super }}
+  <style>
+    {% for field in inactive_task_fields %}
+      #monitortask_form:not([data-configuration-ready]) .form-row.field-{{ field }} { display: none; }
+    {% endfor %}
+    {% if "git" in task_configuration.state %}
+      #monitortask_form:not([data-configuration-ready]) .field-checks label:has(input[value="release"]) { display: none; }
+    {% endif %}
+  </style>
+{% endblock %}
+
+{% block form_top %}
+  {{ block.super }}
+  <input type="hidden" name="{{ release_notification_marker }}" value="1">
+{% endblock %}
+
+{% block admin_change_form_document_ready %}
+  {{ block.super }}
+  {{ task_configuration|json_script:"task-configuration" }}
+  <script>
+    (() => {
+      const config = JSON.parse(document.getElementById("task-configuration").textContent);
+      const form = document.getElementById("monitortask_form");
+      const control = name => form.elements.namedItem(name);
+      if (!control("source")) return;
+
+      const gitAuth = control("git_auth");
+      const gitRemote = control("git_remote_url");
+      const gitAuthModes = {https: ["anonymous", "https_token"], ssh: ["ssh_agent", "ssh_key"]};
+      const checks = [...form.querySelectorAll('input[name="checks"]')];
+      const rows = Object.entries(config.conditions).map(([name, conditions]) => ({
+        row: form.querySelector(`.form-row.field-${name}`), conditions,
+      }));
+      const registryFields = Object.keys(config.conditions)
+        .filter(name => name.startsWith("registry_") || name === "maven_group")
+        .map(control);
+      const registryDrafts = new Map();
+      const registryDefaults = {registry_auth: "anonymous", registry_mode: "new", registry_tag: "latest"};
+      let previousSource = control("source").value;
+      let previousTransport;
+
+      function gitTransport() {
+        const remote = gitRemote.value.trim();
+        if (/^https:\/\//i.test(remote)) return "https";
+        if (/^ssh:\/\//i.test(remote) || /^[^@\s/]+@(?:\[[^\]]+\]|[^:/@\s]+):/.test(remote)) return "ssh";
+        return "";
+      }
+
+      function updateGitAuth() {
+        const transport = gitTransport();
+        const modes = gitAuthModes[transport];
+        if (modes && previousTransport !== undefined && previousTransport !== transport && !modes.includes(gitAuth.value)) {
+          gitAuth.value = modes[0];
+        }
+        previousTransport = transport;
+        for (const option of gitAuth.options) {
+          const hidden = Boolean(modes && !modes.includes(option.value) && !option.selected);
+          option.hidden = option.disabled = hidden;
+        }
+        return gitAuth.value;
+      }
+
+      function restoreRegistryDraft(source) {
+        if (source === previousSource) return;
+        if (Object.hasOwn(config.registries, previousSource)) {
+          registryDrafts.set(previousSource, Object.fromEntries(registryFields.map(input => [
+            input.name, input.type === "checkbox" ? input.checked : input.value,
+          ])));
+        }
+        const values = registryDrafts.get(source) || registryDefaults;
+        for (const input of registryFields) {
+          if (input.type === "checkbox") input.checked = Boolean(values[input.name]);
+          else input.value = values[input.name] || "";
+        }
+        previousSource = source;
+      }
+
+      function updateRegistry(source, active) {
+        const labels = config.registries[source];
+        if (!labels) return;
+        for (const [field, text] of Object.entries({
+          registry_target: labels.target, registry_tag: labels.tag, registry_token: labels.token,
+          registry_include_prereleases: labels.prereleases,
+        })) {
+          if (text) form.querySelector(`[for="id_${field}"]`).textContent = text + "：";
+        }
+        const mode = control("registry_mode");
+        const auth = control("registry_auth");
+        const supported = source === "docker" ? "digest" : source === "npm" ? "dist_tag" : "";
+        for (const option of mode.options) {
+          option.hidden = option.disabled = option.value !== "new" && option.value !== supported;
+          if (option.value === "new" && labels.mode) option.textContent = labels.mode;
+        }
+        if (mode.value !== "new" && mode.value !== supported) mode.value = "new";
+        if (labels.auth) auth.querySelector('option[value="token"]').textContent = labels.auth;
+        if (labels.mode_help) form.querySelector(".field-registry_mode .help > div").textContent = labels.mode_help;
+        if (auth.value === "token") active.add("registry-token");
+        active.add(mode.value || "new");
+      }
+
+      function update() {
+        const source = control("source").value;
+        const active = new Set([source]);
+        restoreRegistryDraft(source);
+        updateRegistry(source, active);
+        if (source === "git") active.add(updateGitAuth());
+        if (source === "github" || source === "gitlab") active.add(control("api_access").value);
+        if (control("failure_alerts_enabled").checked) active.add("failure-alerts");
+
+        const repository = ["github", "gitlab", "git"].includes(source);
+        for (const input of checks) {
+          const supported = input.value !== "release" || source !== "git";
+          input.closest("label").parentElement.classList.toggle("hidden", !supported);
+          input.disabled = !repository || !supported;
+          if (repository && supported && input.checked) active.add(input.value);
+        }
+        for (const {row, conditions} of rows) {
+          if (!row) continue;
+          const hidden = !conditions.some(group => group.every(value => active.has(value)));
+          row.classList.toggle("hidden", hidden);
+          for (const input of row.querySelectorAll("input, textarea, select")) {
+            if (input.name !== "checks") input.disabled = hidden;
+            if (input.name === "failure_threshold") input.required = !hidden;
+          }
+        }
+
+        const directory = source === "directory";
+        form.querySelector('[for="id_web_url"]').textContent = directory ? "目录索引 URL：" : "页面 URL：";
+        form.querySelector('[for="id_version_pattern"]').textContent = directory ? "文件名／目录名的版本提取正则：" : "版本提取正则：";
+        control("version_strategy").options[0].textContent = directory ? "all · 默认" : "single · 默认";
+        form.dataset.configurationReady = "";
+      }
+
+      form.addEventListener("change", update);
+      gitRemote.addEventListener("input", update);
+      window.addEventListener("pageshow", update);
+      update();
+    })();
+  </script>
+{% endblock %}

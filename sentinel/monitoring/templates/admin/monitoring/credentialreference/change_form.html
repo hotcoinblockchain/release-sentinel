@@ -1,0 +1,29 @@
+{% extends "admin/change_form.html" %}
+
+{% block form_top %}
+  {{ block.super }}
+  {% if credential_material_error %}
+    <p class="errornote">{{ credential_material_error }}</p>
+  {% endif %}
+{% endblock %}
+
+{% block admin_change_form_document_ready %}
+  {{ block.super }}
+  <script>
+    (() => {
+      const kind = document.getElementById("id_kind");
+      if (!kind) return;
+
+      const inputs = document.querySelectorAll("[data-credential-kind]");
+      function showFields() {
+        for (const input of inputs) {
+          const matching = input.dataset.credentialKind.split(" ").includes(kind.value);
+          input.disabled = !matching;
+          input.closest(".form-row").style.display = matching ? "" : "none";
+        }
+      }
+      kind.addEventListener("change", showFields);
+      showFields();
+    })();
+  </script>
+{% endblock %}

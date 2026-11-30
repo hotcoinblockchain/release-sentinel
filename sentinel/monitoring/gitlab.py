@@ -8,10 +8,11 @@ from django.utils import timezone
 
 from .credentials import credential_environment_name, resolve_environment
 from .http_cache import cache_key, fetch_cached
-from .http_utils import date_field, object_payload, retry_after_at, text_field, unix_timestamp
+from .http_utils import date_field, object_payload, release_notes_excerpt, retry_after_at, text_field, unix_timestamp
 from .models import CredentialReference, Detection, GitLabThrottle
 from .source_config import normalize_gitlab_api_url, normalize_gitlab_project
 from .source_errors import SourceError
+from .source_http import PROXY_AUTHENTICATION_ERROR, PROXY_CONNECTION_ERROR
 
 
 ACCEPT = "application/json"
@@ -21,10 +22,14 @@ PAGE_SIZE = 100
 
 def _credentials(task):
     credential = {"kind": CredentialReference.Kind.TOKEN, "purpose": "GitLab token"}
-    name = credential_environment_name(task.token_credential, task.token_env, **credential)
-    token = resolve_environment(None, name, required=False, **credential)
+    reference = task.token_credential
+    token = resolve_environment(reference, task.token_env, required=reference is not None, **credential)
     if not token.isascii() or any(not 33 <= ord(character) <= 126 for character in token):
-        raise SourceError("configuration", "GitLab token environment variable has an invalid value")
+        raise SourceError("configuration", "GitLab token has an invalid value")
+    name = (
+        ["managed", reference.pk] if reference is not None and reference.encrypted_data
+        else credential_environment_name(reference, task.token_env, **credential)
+    )
     return token, cache_key([name, token, task.auth_scope])
 
 
@@ -55,6 +60,7 @@ def _release_record(record, cached):
         "title": text_field(record.get("title" if cached else "name")),
         "url": text_field(url),
         "upstream_at": published,
+        "release_notes": release_notes_excerpt(record.get("release_notes" if cached else "description")),
     }
 
 
@@ -192,8 +198,11 @@ class GitLabClient:
 
     def _fetch(self, url, kind, token, identity, instance):
         paginated = kind != Detection.Kind.COMMIT
+        cache_identity = ["gitlab-v4", str(url), ACCEPT, identity]
+        if kind == Detection.Kind.RELEASE:
+            cache_identity.append("release-notes-v1")
         return fetch_cached(
-            url, cache_key(["gitlab-v4", str(url), ACCEPT, identity]),
+            url, cache_key(cache_identity),
             request=partial(self._request, url, token, instance),
             parse=partial(_parse_payload, kind),
             source="GitLab",
@@ -219,6 +228,8 @@ class GitLabClient:
             headers["PRIVATE-TOKEN"] = token
         try:
             response = self.client.get(url, headers=headers, timeout=settings.GITLAB_TIMEOUT, follow_redirects=False)
+        except httpx.ProxyError:
+            raise SourceError("proxy", PROXY_CONNECTION_ERROR) from None
         except httpx.TimeoutException as exc:
             raise SourceError("network", "GitLab request timed out") from exc
         except httpx.RequestError as exc:
@@ -228,6 +239,8 @@ class GitLabClient:
 
     def _check_status(self, response, instance):
         status = response.status_code
+        if status == 407:
+            raise SourceError("proxy", PROXY_AUTHENTICATION_ERROR)
         headers = response.headers
         remaining = headers.get("ratelimit-remaining", headers.get("x-ratelimit-remaining"))
         if status == 429 or (status in (200, 304) and remaining == "0"):

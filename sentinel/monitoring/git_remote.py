@@ -1,16 +1,19 @@
+import json
 import os
 import re
 import signal
 import subprocess
+import sys
 from ipaddress import IPv6Address
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from urllib.parse import unquote, urlsplit, urlunsplit
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from django.conf import settings
 
-from .credentials import resolve_environment
+from .credentials import read_managed_credential, resolve_environment
 from .models import CredentialReference, Detection
+from .proxies import ProxyConfig
 from .source_errors import SourceError
 
 
@@ -22,8 +25,7 @@ SCP_ADDRESS = re.compile(
 OBJECT_ID = re.compile(rb"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 INHERITED_ENV = {
     "PATH", "HOME", "USER", "LOGNAME", "TMPDIR",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH",
-    "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "GIT_PROXY_SSL_CAINFO",
 }
 
 GIT_CREDENTIAL_HELPER = r"""#!/bin/sh
@@ -42,6 +44,9 @@ fi
 """
 
 SSH_WRAPPER = r"""#!/bin/sh
+if [ -n "$RELEASE_SENTINEL_SSH_PROXY_CONFIG" ]; then
+    set -- '-oProxyCommand="$RELEASE_SENTINEL_SSH_PROXY_PYTHON" "$RELEASE_SENTINEL_SSH_PROXY_SCRIPT"' "$@"
+fi
 if [ -n "$RELEASE_SENTINEL_SSH_KEY" ]; then
     exec ssh -F /dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes \
         -oIdentitiesOnly=yes -oIdentityAgent=none -i "$RELEASE_SENTINEL_SSH_KEY" "$@"
@@ -83,7 +88,7 @@ def normalize_git_remote(value):
     if url.scheme not in {"https", "ssh"} or not url.hostname or not url.path.strip("/"):
         raise ValueError("Git address must specify an HTTPS or SSH host and repository path")
     if url.password is not None or (url.scheme == "https" and url.username is not None):
-        raise ValueError("Supply Git credentials using environment references")
+        raise ValueError("Supply Git credentials in the task's credential settings")
     if re.search(r"%(?![0-9A-Fa-f]{2})", url.path):
         raise ValueError("Invalid Git repository path encoding")
     path = unquote(url.path, errors="strict")
@@ -116,9 +121,33 @@ def git_transport(value):
 
 def _required_environment(name, credential, *, reference=None, kind=None):
     value = resolve_environment(reference, name, kind=kind, purpose=credential)
-    if any(ord(character) < 32 or ord(character) == 127 for character in value):
-        raise SourceError("configuration", f"Invalid {credential} environment value")
+    return _validated_git_value(value, credential)
+
+
+def _validated_git_value(value, credential):
+    if not value.strip() or any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise SourceError("configuration", f"Invalid {credential} value")
     return value
+
+
+def _https_credentials(task):
+    reference = task.git_username_credential
+    if reference is not None and reference.kind == CredentialReference.Kind.ACCOUNT:
+        if not reference.encrypted_data:
+            raise SourceError("configuration", "Git account credential has no stored value")
+        values = read_managed_credential(reference)
+        return (
+            _validated_git_value(values["username"], "Git username"),
+            _validated_git_value(values["password"], "Git password"),
+        )
+    return (
+        _required_environment(
+            task.git_username_env, "Git username", reference=reference, kind=CredentialReference.Kind.USERNAME,
+        ),
+        _required_environment(
+            task.token_env, "Git token", reference=task.token_credential, kind=CredentialReference.Kind.TOKEN,
+        ),
+    )
 
 
 def _write_helper(directory, name, contents):
@@ -128,7 +157,16 @@ def _write_helper(directory, name, contents):
     return str(path)
 
 
-def _git_environment(task, remote, directory):
+def _git_proxy_url(proxy):
+    scheme = "socks5h" if proxy.scheme == "socks5" else proxy.scheme
+    host = _format_host(proxy.host)
+    auth = ""
+    if proxy.username or proxy.password:
+        auth = f"{quote(proxy.username, safe='')}:{quote(proxy.password, safe='')}@"
+    return f"{scheme}://{auth}{host}:{proxy.port}"
+
+
+def _git_environment(task, remote, directory, proxy):
     env = {name: value for name, value in os.environ.items() if name in INHERITED_ENV}
     transport = git_transport(remote)
     env.update({
@@ -142,24 +180,28 @@ def _git_environment(task, remote, directory):
     config = [("credential.helper", ""), ("http.followRedirects", "false"), ("http.sslVerify", "true")]
 
     if transport == "https":
+        config.append(("http.proxy", _git_proxy_url(proxy) if proxy is not None else ""))
+        if proxy is not None and proxy.scheme in ("http", "https") and proxy.username:
+            config.append(("http.proxyAuthMethod", "basic"))
+        if cert_file := env.get("SSL_CERT_FILE"):
+            env.setdefault("GIT_SSL_CAINFO", cert_file)
+            if proxy is not None and proxy.scheme == "https":
+                env.setdefault("GIT_PROXY_SSL_CAINFO", cert_file)
+        if cert_dir := env.get("SSL_CERT_DIR"):
+            env.setdefault("GIT_SSL_CAPATH", cert_dir)
         if task.git_auth == "https_token":
+            username, password = _https_credentials(task)
             env.update({
                 "RELEASE_SENTINEL_GIT_HOST": urlsplit(remote).netloc,
-                "RELEASE_SENTINEL_GIT_USER": _required_environment(
-                    task.git_username_env, "Git username", reference=task.git_username_credential,
-                    kind=CredentialReference.Kind.USERNAME,
-                ),
-                "RELEASE_SENTINEL_GIT_TOKEN": _required_environment(
-                    task.token_env, "Git token", reference=task.token_credential,
-                    kind=CredentialReference.Kind.TOKEN,
-                ),
+                "RELEASE_SENTINEL_GIT_USER": username,
+                "RELEASE_SENTINEL_GIT_TOKEN": password,
                 "RELEASE_SENTINEL_GIT_HELPER": _write_helper(directory, "git-credential", GIT_CREDENTIAL_HELPER),
             })
             config.append(("credential.helper", '!exec "$RELEASE_SENTINEL_GIT_HELPER"'))
         elif task.git_auth != "anonymous":
             raise SourceError("configuration", "HTTPS Git requires anonymous or username/token authentication")
     else:
-        _configure_ssh(task, env, directory)
+        _configure_ssh(task, remote, env, directory, proxy)
 
     env["GIT_CONFIG_COUNT"] = str(len(config))
     for index, (key, value) in enumerate(config):
@@ -168,20 +210,11 @@ def _git_environment(task, remote, directory):
     return env
 
 
-def _configure_ssh(task, env, directory):
+def _configure_ssh(task, remote, env, directory, proxy):
     if task.git_auth == "ssh_agent":
         env["SSH_AUTH_SOCK"] = _required_environment("SSH_AUTH_SOCK", "SSH agent socket")
     elif task.git_auth == "ssh_key":
-        value = _required_environment(
-            task.ssh_key_env, "SSH key path", reference=task.ssh_key_credential, kind=CredentialReference.Kind.SSH_KEY,
-        )
-        try:
-            path = Path(value).expanduser().resolve()
-            if not path.is_file() or not os.access(path, os.R_OK):
-                raise ValueError
-        except (OSError, ValueError, RuntimeError):
-            raise SourceError("configuration", "Configured SSH key file is not readable") from None
-        env["RELEASE_SENTINEL_SSH_KEY"] = str(path)
+        env["RELEASE_SENTINEL_SSH_KEY"] = _ssh_key_path(task, directory)
     else:
         raise SourceError("configuration", "SSH Git requires an SSH agent or key file")
 
@@ -191,6 +224,48 @@ def _configure_ssh(task, env, directory):
         "GIT_SSH_VARIANT": "ssh",
         "SSH_ASKPASS_REQUIRE": "never",
     })
+    if proxy is not None:
+        if remote.startswith("ssh://"):
+            url = urlsplit(remote)
+            host, port = url.hostname, url.port or 22
+        else:
+            host, port = SCP_ADDRESS.fullmatch(remote)["host"].removeprefix("[").removesuffix("]"), 22
+        env.update({
+            "RELEASE_SENTINEL_SSH_PROXY_PYTHON": sys.executable,
+            "RELEASE_SENTINEL_SSH_PROXY_SCRIPT": str(Path(__file__).with_name("ssh_proxy.py").resolve()),
+            "RELEASE_SENTINEL_SSH_PROXY_CONFIG": json.dumps({
+                "scheme": proxy.scheme, "host": proxy.host, "port": proxy.port,
+                "username": proxy.username, "password": proxy.password,
+                "target_host": host, "target_port": port, "timeout": settings.GIT_TIMEOUT,
+            }),
+        })
+
+
+def _ssh_key_path(task, directory):
+    reference = task.ssh_key_credential
+    if reference is not None and reference.encrypted_data:
+        if reference.kind != CredentialReference.Kind.SSH_KEY:
+            raise SourceError("configuration", "Invalid credential type for SSH private key")
+        private_key = read_managed_credential(reference)["private_key"].replace("\r\n", "\n")
+        if not private_key.isascii() or "\x00" in private_key or not private_key.strip():
+            raise SourceError("configuration", "Stored SSH private key has an invalid value")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, prefix="ssh-key-", delete=False) as key:
+            os.fchmod(key.fileno(), 0o600)
+            key.write(private_key)
+            if not private_key.endswith("\n"):
+                key.write("\n")
+            return key.name
+
+    value = _required_environment(
+        task.ssh_key_env, "SSH key path", reference=reference, kind=CredentialReference.Kind.SSH_KEY,
+    )
+    try:
+        path = Path(value).expanduser().resolve()
+        if not path.is_file() or not os.access(path, os.R_OK):
+            raise ValueError
+    except (OSError, ValueError, RuntimeError):
+        raise SourceError("configuration", "Configured SSH key file is not readable") from None
+    return str(path)
 
 
 def _stop_process(process):
@@ -201,10 +276,27 @@ def _stop_process(process):
     process.communicate()
 
 
-def _command_error(status, stderr):
+def _command_error(status, stderr, *, proxied):
     text = stderr.lower()
     if b"host key verification failed" in text or b"remote host identification has changed" in text:
         return SourceError("host_key", "SSH host key verification failed")
+    if proxied:
+        if any(marker in text for marker in (
+            b"proxy: authentication", b"response 407", b"proxy authentication", b"rejected by the socks5",
+            b"no authentication method was acceptable",
+        )):
+            return SourceError("proxy", "Git proxy authentication failed")
+        if any(marker in text for marker in (b"unsupported proxy", b"https-proxy support", b"proxy: unsupported")):
+            return SourceError("proxy", "System Git cannot use the configured proxy protocol")
+        if b"proxy: connection timed out" in text:
+            return SourceError("timeout", "Git proxy connection timed out")
+        if b"proxy: tls verification failed" in text:
+            return SourceError("proxy", "SSH proxy TLS certificate verification failed")
+        if any(marker in text for marker in (
+            b"release-sentinel ssh proxy:", b"could not resolve proxy", b"connect tunnel failed", b"socks5 connection",
+            b"failed to connect",
+        )):
+            return SourceError("proxy", "Git proxy connection failed")
     if any(marker in text for marker in (
         b"authentication failed", b"permission denied", b"access denied", b"could not read username",
         b"could not read password", b"returned error: 401", b"returned error: 403",
@@ -266,6 +358,9 @@ def _parse_tags(stdout):
 
 
 class GitRemoteClient:
+    def __init__(self, proxy: ProxyConfig | None = None):
+        self.proxy = proxy
+
     def scan(self, task, detection):
         kind = detection.kind
         if kind not in (Detection.Kind.COMMIT, Detection.Kind.TAG):
@@ -290,7 +385,7 @@ class GitRemoteClient:
 
         try:
             with TemporaryDirectory(prefix="release-sentinel-git-") as directory:
-                env = _git_environment(task, remote, directory)
+                env = _git_environment(task, remote, directory, self.proxy)
                 stdout, stderr, status = self._run(args, env, directory)
         except OSError:
             raise SourceError("command", "Unable to prepare Git execution") from None
@@ -298,7 +393,7 @@ class GitRemoteClient:
         if status:
             if branch_ref and status == 2 and not stdout:
                 raise SourceError("branch_missing", "The specified Git branch does not exist")
-            raise _command_error(status, stderr)
+            raise _command_error(status, stderr, proxied=self.proxy is not None)
         if branch_ref:
             oid = _parse_refs(stdout, "refs/heads/").get(branch_ref)
             if oid is None:

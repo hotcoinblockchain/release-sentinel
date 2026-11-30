@@ -21,10 +21,9 @@ class Command(BaseCommand):
         try:
             with (
                 executor_lock(),
-                httpx.Client(timeout=settings.GITHUB_TIMEOUT, follow_redirects=False) as source_http,
                 httpx.Client(timeout=settings.WEBHOOK_TIMEOUT, follow_redirects=False) as webhook_http,
             ):
-                collector = SourceClient(source_http)
+                collector = SourceClient()
                 self.stdout.write("Release Sentinel worker started.")
                 previous_handler = signal.signal(signal.SIGTERM, _stop_worker)
                 try:

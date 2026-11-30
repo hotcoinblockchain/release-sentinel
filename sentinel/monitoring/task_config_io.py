@@ -4,8 +4,10 @@ from uuid import UUID
 
 from django.db import IntegrityError, transaction
 
-from .configuration import save_task_configuration
+from .configuration import GITHUB_RELEASE_NOTIFICATION_FIELDS, save_task_configuration
 from .models import CredentialReference, Detection, MonitorTask, WebhookChannel
+from .proxies import proxy_for_alias
+from .registry_config import REGISTRY_SOURCES, normalize_registry_rules
 
 
 FORMAT_VERSION = 1
@@ -24,10 +26,14 @@ TARGET_FIELDS = {
     ),
     Source.WEB: ("web_url",),
     Source.DIRECTORY: ("web_url",),
+    Source.DOCKER: ("registry_target", "registry_auth", "registry_username"),
+    Source.PYPI: ("registry_target",),
+    Source.NPM: ("registry_target", "registry_url", "registry_auth"),
+    Source.MAVEN: ("maven_group", "registry_target"),
 }
 TASK_FIELDS = {
     "config_id", "name", "software_group", "source", "interval_minutes", "failure_alerts_enabled",
-    "failure_threshold", "target", "detections", "channels",
+    "failure_threshold", "target", "detections", "channels", "proxy",
 }
 CREDENTIAL_FIELDS = {
     "token_credential": "token_env",
@@ -40,10 +46,16 @@ VERSION_RULES = {
     "pattern": ("version_pattern", str), "strategy": ("version_strategy", str),
     "strip_v": ("version_strip_v", bool), "include": ("version_include", str), "exclude": ("version_exclude", str),
 }
+REGISTRY_VERSION_RULES = {key: (f"registry_{key}", str) for key in ("mode", "include", "exclude")}
+REGISTRY_PRERELEASE_RULE = {"include_prereleases": ("registry_include_prereleases", bool)}
+REGISTRY_TAG_RULE = {"tag": ("registry_tag", str)}
 DETECTION_RULES = {
     Source.GITHUB: {
         Kind.COMMIT: COMMIT_RULES,
-        Kind.RELEASE: {"include_prereleases": ("include_prereleases", bool)},
+        Kind.RELEASE: {
+            "include_prereleases": ("include_prereleases", bool),
+            **{key: (key, bool) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS},
+        },
         Kind.TAG: TAG_RULES,
     },
     Source.GITLAB: {
@@ -57,6 +69,12 @@ DETECTION_RULES = {
         **VERSION_RULES,
         "entry_type": ("entry_type", str), "entry_include": ("entry_include", str), "entry_exclude": ("entry_exclude", str),
     }},
+    Source.DOCKER: {Kind.VERSION: {**REGISTRY_VERSION_RULES, **REGISTRY_TAG_RULE}},
+    Source.PYPI: {Kind.VERSION: {
+        **REGISTRY_VERSION_RULES, **REGISTRY_PRERELEASE_RULE, "include_yanked": ("registry_include_yanked", bool),
+    }},
+    Source.NPM: {Kind.VERSION: {**REGISTRY_VERSION_RULES, **REGISTRY_PRERELEASE_RULE, **REGISTRY_TAG_RULE}},
+    Source.MAVEN: {Kind.VERSION: REGISTRY_VERSION_RULES},
 }
 
 
@@ -70,6 +88,10 @@ class NewTask:
     rules: dict
     channels: tuple
 
+    @property
+    def requires_registry_token(self):
+        return self.task.is_registry_source and self.task.registry_auth == MonitorTask.RegistryAuth.TOKEN
+
 
 def _source_fields(task):
     fields = TARGET_FIELDS[task.source]
@@ -80,6 +102,8 @@ def _source_fields(task):
         if task.git_auth == MonitorTask.GitAuth.SSH_KEY:
             return (*base, "ssh_key_env", "ssh_key_credential")
         return base
+    if task.source == Source.DOCKER and task.registry_auth != MonitorTask.RegistryAuth.TOKEN:
+        return tuple(field for field in fields if field != "registry_username")
     return fields
 
 
@@ -109,13 +133,16 @@ def _export_task(task):
     return {
         "config_id": str(task.config_id), "name": task.name, "software_group": task.software_group,
         "source": task.source, "interval_minutes": task.interval_minutes, "target": target,
-        "detections": rules, "channels": aliases,
+        "detections": rules, "channels": aliases, "proxy": task.proxy.alias if task.proxy_id else None,
         "failure_alerts_enabled": task.failure_alerts_enabled, "failure_threshold": task.failure_threshold,
     }
 
 
 def export_task_configs(queryset):
-    tasks = list(queryset.select_related(*CREDENTIAL_FIELDS).prefetch_related("detections", "channels")[:MAX_TASKS + 1])
+    tasks = list(
+        queryset.select_related(*CREDENTIAL_FIELDS, "proxy")
+        .prefetch_related("detections", "channels")[:MAX_TASKS + 1]
+    )
     if not tasks:
         raise TaskConfigError("请选择要导出的任务。")
     if len(tasks) > MAX_TASKS:
@@ -187,6 +214,10 @@ def _target_data(target, source):
     values = dict(target)
     if "git_auth" in values and values["git_auth"] not in MonitorTask.GitAuth.values:
         raise TaskConfigError("Git 认证方式无效。")
+    if "registry_auth" in values and values["registry_auth"] not in MonitorTask.RegistryAuth.values:
+        raise TaskConfigError("仓库认证方式无效。")
+    if values.get("registry_username") and values.get("registry_auth") != MonitorTask.RegistryAuth.TOKEN:
+        raise TaskConfigError("Docker Hub 用户名仅适用于令牌认证。")
     for field, env_field in CREDENTIAL_FIELDS.items():
         if field in values:
             if values[field] and values.get(env_field):
@@ -199,8 +230,8 @@ def _detection_data(detections, source):
     allowed = DETECTION_RULES[source]
     if not isinstance(detections, dict) or not set(detections).issubset(allowed):
         raise TaskConfigError("detections 含当前来源不支持的检测项，或格式不正确。")
-    if source in (Source.WEB, Source.DIRECTORY) and set(detections) != {Kind.VERSION}:
-        raise TaskConfigError("网页或目录必须配置 Version 检测项。")
+    if (source in (Source.WEB, Source.DIRECTORY) or source in REGISTRY_SOURCES) and set(detections) != {Kind.VERSION}:
+        raise TaskConfigError("当前来源必须配置 Version 检测项。")
     values = {"checks": [kind for kind in detections if kind != Kind.VERSION]}
     for kind, rule in detections.items():
         fields = allowed[kind]
@@ -211,6 +242,13 @@ def _detection_data(detections, source):
             if type(value) is not expected_type:
                 raise TaskConfigError(f"检测规则字段 {key} 类型不正确。")
             values[field] = value
+        if source in REGISTRY_SOURCES:
+            try:
+                normalized = normalize_registry_rules(source, rule)
+            except ValueError as error:
+                raise TaskConfigError(str(error)) from None
+            if not rule.keys() <= normalized.keys():
+                raise TaskConfigError("检测规则包含当前监控模式不适用的字段。")
     return values
 
 
@@ -250,12 +288,22 @@ def _prepare_task(row, form_class):
     values.update(_target_data(row.get("target"), source))
     values.update(_detection_data(row.get("detections"), source))
     channels = _channels(row.get("channels", []))
-    form = form_class(data={**values, "channels": [channel.pk for channel in channels]}, allow_empty_checks=True)
+    try:
+        proxy = proxy_for_alias(row.get("proxy"))
+    except ValueError as error:
+        raise TaskConfigError(str(error)) from None
+    form = form_class(
+        data={**values, "channels": [channel.pk for channel in channels]},
+        allow_empty_checks=True,
+        allow_disabled_channel_bindings=True,
+        allow_missing_registry_token=True,
+    )
     if not form.is_valid():
         fields = [(form.fields[key].label or key) if key in form.fields else "任务" for key in form.errors]
         raise TaskConfigError(f"字段校验失败（{'、'.join(fields)}）。")
     task = form.save(commit=False)
     task.config_id = identity
+    task.proxy = proxy
     return NewTask(task, form.detection_rules(), channels)
 
 

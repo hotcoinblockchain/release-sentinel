@@ -1,5 +1,3 @@
-import httpx
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from ...checking import check_task
@@ -23,7 +21,6 @@ class Command(BaseCommand):
                     raise CommandError(f"Monitor task {task_id} does not exist.")
                 if not task.enabled:
                     raise CommandError(f"Monitor task {task_id} is paused.")
-                with httpx.Client(timeout=settings.GITHUB_TIMEOUT, follow_redirects=False) as client:
-                    check_task(task_id, SourceClient(client))
+                check_task(task_id, SourceClient())
         except ExecutorLockError as error:
             raise CommandError(str(error)) from None

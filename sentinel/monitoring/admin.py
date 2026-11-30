@@ -1,21 +1,46 @@
+from urllib.parse import urlsplit
+
 from django import forms
 from django.contrib import admin, messages
-from django.core.exceptions import ValidationError
+from django.contrib.admin.actions import delete_selected as django_delete_selected
+from django.contrib.admin.utils import display_for_field, flatten
+from django.contrib.admin.views.autocomplete import AutocompleteJsonView
+from django.contrib.admin.widgets import AutocompleteSelectMultiple
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
+from django.db.models import Q, QuerySet
 from django.urls import path
+from django.utils import timezone
+from django.utils.decorators import method_decorator
 from django.utils.html import format_html, format_html_join
+from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
+
+from sentinel.presentation_time import local_timestamp
 
 from .configuration import (
+    GITHUB_RELEASE_NOTIFICATION_FIELDS,
+    clear_default_channels,
     queue_checks,
     queue_connection_tests,
     rebaseline_detections,
     save_channel_configuration,
     save_credential_configuration,
     save_task_configuration,
+    set_default_channel,
     set_tasks_enabled,
+    task_status,
     validate_channel_target_change,
     validate_credential_change,
 )
-from .delivery import enqueue_test, retry_failed
+from .credentials import (
+    MANAGED_FIELDS,
+    decrypt_secret,
+    encrypt_managed_credential,
+    encrypt_secret,
+    read_access_credential,
+    read_managed_credential,
+)
+from .delivery import ACTIVE_STATUSES, enqueue_test, retry_failed
 from .git_remote import git_transport, normalize_git_remote
 from .models import (
     CredentialReference,
@@ -27,34 +52,239 @@ from .models import (
     WebhookChannel,
     WorkerHeartbeat,
 )
-from .notifiers import normalize_telegram_chat_id
+from .notifiers import (
+    channel_bot_token,
+    channel_signing_secret,
+    channel_webhook_address,
+    normalize_telegram_bot_token,
+    normalize_telegram_chat_id,
+    normalize_webhook_url,
+)
 from .ops_overview import can_view_overview, monitoring_overview
+from .registry_config import (
+    DEFAULT_NPM_REGISTRY,
+    normalize_docker_repository,
+    normalize_docker_username,
+    normalize_maven_coordinate,
+    normalize_npm_name,
+    normalize_npm_registry,
+    normalize_pypi_name,
+    normalize_registry_rules,
+    normalize_registry_token,
+)
 from .source_config import GITLAB_COM_API, normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url
+from .source_errors import SourceError
 from .task_config_admin import TaskConfigAdminMixin
 from .web_versions import MAX_PATTERN_LENGTH, validate_version_rules
 
 
 WEB_SOURCES = {MonitorTask.Source.WEB, MonitorTask.Source.DIRECTORY}
+CONDITIONAL_PREFIX = "show-for-"
+API_SOURCES = ("github", "gitlab")
+REPOSITORY_SOURCES = (*API_SOURCES, "git")
+TASK_WEB_GROUP = ("web",), ("directory",)
+RELEASE_NOTIFICATION_MARKER = "release_notification_fields_present"
+REGISTRY_LABELS = {
+    "docker": {"target": "Docker Hub 镜像仓库", "mode": "新 Tag", "tag": "目标 Tag",
+               "auth": "用户名 + Personal Access Token", "token": "Personal Access Token",
+               "mode_help": "新 Tag 模式只记录新名称。跟踪已有 Tag 的镜像内容变化请选择指定 Tag。"},
+    "pypi": {"target": "Python 包名", "prereleases": "包含预发布和开发版"},
+    "npm": {"target": "npm 包名", "mode": "新版本", "tag": "dist-tag 名称",
+            "auth": "Bearer Token", "token": "Bearer Token", "prereleases": "包含预发布版本",
+            "mode_help": "新版本模式发现新增版本。要跟踪标签当前指向的版本，请选择 dist-tag。"},
+    "maven": {"target": "artifactId"},
+}
+REGISTRY_SOURCE_GROUPS = tuple((source,) for source in REGISTRY_LABELS)
+REGISTRY_AUTH_GROUPS = (("docker",), ("npm",))
+REGISTRY_MODE_CHOICES = (("new", "新版本"), ("digest", "指定 Tag 的镜像更新"), ("dist_tag", "dist-tag 指向变化"))
+
+TASK_FIELDSETS = (
+    ("基本信息", {"fields": ("name", "source", "enabled")}),
+    ("来源连接", {"fields": (
+        "github_url", "gitlab_api_url", "gitlab_project", "api_access", "git_remote_url", "git_auth",
+        "git_username_credential", "token_credential", "ssh_key_credential", "web_url",
+        "maven_group", "registry_target", "registry_url", "registry_auth", "registry_username", "registry_token",
+    )}),
+    ("监控内容", {"fields": (
+        "checks", "commit_branch", "include_prereleases", *GITHUB_RELEASE_NOTIFICATION_FIELDS,
+        "release_include", "release_exclude", "tag_include", "tag_exclude",
+        "entry_type", "version_pattern", "entry_include", "entry_exclude", "version_strategy", "version_strip_v",
+        "version_include", "version_exclude", "registry_mode", "registry_tag", "registry_include", "registry_exclude",
+        "registry_include_prereleases", "registry_include_yanked", "extraction_preview",
+    )}),
+    ("执行设置", {"fields": ("interval_minutes", "proxy", "auth_scope")}),
+    ("通知设置", {"fields": ("channels", "failure_alerts_enabled", "failure_threshold")}),
+)
+TASK_FIELD_CONDITIONS = {
+    "github_url": (("github",),),
+    "gitlab_api_url": (("gitlab",),),
+    "gitlab_project": (("gitlab",),),
+    "api_access": (("github",), ("gitlab",)),
+    "git_remote_url": (("git",),),
+    "git_auth": (("git",),),
+    "git_username_credential": (("git", "https_token"),),
+    "token_credential": (("github", "token"), ("gitlab", "token"), ("git", "https_token")),
+    "ssh_key_credential": (("git", "ssh_key"),),
+    "checks": tuple((source,) for source in REPOSITORY_SOURCES),
+    "commit_branch": (("commit",),),
+    "include_prereleases": (("github", "release"),),
+    **dict.fromkeys(GITHUB_RELEASE_NOTIFICATION_FIELDS, (("github", "release"),)),
+    "release_include": (("gitlab", "release"),),
+    "release_exclude": (("gitlab", "release"),),
+    "tag_include": (("tag",),),
+    "tag_exclude": (("tag",),),
+    **dict.fromkeys(("entry_type", "entry_include", "entry_exclude"), (("directory",),)),
+    **dict.fromkeys((
+        "web_url", "version_pattern", "version_strategy", "version_strip_v", "version_include", "version_exclude",
+    ), TASK_WEB_GROUP),
+    "registry_target": REGISTRY_SOURCE_GROUPS,
+    "maven_group": (("maven",),),
+    "registry_url": (("npm",),),
+    "registry_auth": REGISTRY_AUTH_GROUPS,
+    "registry_username": (("docker", "registry-token"),),
+    "registry_token": (("docker", "registry-token"), ("npm", "registry-token")),
+    "registry_mode": REGISTRY_AUTH_GROUPS,
+    "registry_tag": (("docker", "digest"), ("npm", "dist_tag")),
+    **dict.fromkeys(("registry_include", "registry_exclude"), tuple((source, "new") for source in REGISTRY_LABELS)),
+    "registry_include_prereleases": (("pypi", "new"), ("npm", "new")),
+    "registry_include_yanked": (("pypi", "new"),),
+    "extraction_preview": (*TASK_WEB_GROUP, *REGISTRY_SOURCE_GROUPS),
+    "auth_scope": (("github", "token"), ("gitlab", "token"), ("github", "legacy"), ("gitlab", "legacy")),
+    "failure_threshold": (("failure-alerts",),),
+}
+
+
+def inactive_configuration_fields(fieldsets, *active_groups):
+    active_classes = {f"{CONDITIONAL_PREFIX}{group}" for group in active_groups}
+    for _, options in fieldsets:
+        conditions = {name for name in options.get("classes", ()) if name.startswith(CONDITIONAL_PREFIX)}
+        if conditions and not conditions & active_classes:
+            yield from flatten(options["fields"])
+
+
+def preserve_hidden_fields(form, fieldsets, *active_groups):
+    preserve_omitted_fields(form, inactive_configuration_fields(fieldsets, *active_groups))
+
+
+def preserve_omitted_fields(form, fields):
+    if form.instance.pk is None:
+        return
+    model_fields = {field.name for field in form.instance._meta.concrete_fields}
+    for field in fields:
+        if field in model_fields and field in form.cleaned_data and form.add_prefix(field) not in form.data:
+            form.cleaned_data[field] = getattr(form.instance, field)
+
+
+class ConditionalFieldsAdminMixin:
+    change_form_template = "admin/monitoring/conditional_change_form.html"
+    conditional_primary = None
+    conditional_secondary = None
+    conditional_choices = {}
+
+    def render_change_form(self, request, context, add=False, change=False, form_url="", obj=None):
+        form = context["adminform"].form
+
+        def selection(name):
+            return {"name": name, "fallback": getattr(form.instance, name)}
+
+        context["conditional_fields"] = {
+            "form": f"{self.model._meta.model_name}_form",
+            "prefix": CONDITIONAL_PREFIX,
+            "primary": selection(self.conditional_primary),
+            "secondary": selection(self.conditional_secondary) if self.conditional_secondary else None,
+            "choices": self.conditional_choices,
+        }
+        return super().render_change_form(request, context, add=add, change=change, form_url=form_url, obj=obj)
+
+
+class ConfigurationDeletionAdminMixin:
+    @admin.action(permissions=["delete"], description=django_delete_selected.short_description)
+    def delete_selected(self, request, queryset):
+        with transaction.atomic(using=queryset.db):
+            return django_delete_selected(self, request, queryset)
 
 
 def filter_credential_choices(form, **fields):
-    for field, kind in fields.items():
+    for field, kinds in fields.items():
         if field in form.fields:
-            form.fields[field].queryset = CredentialReference.objects.filter(kind=kind)
+            if isinstance(kinds, str):
+                kinds = (kinds,)
+            form.fields[field].queryset = CredentialReference.objects.filter(kind__in=kinds).order_by("name", "alias")
+
+
+def notification_channel_label(channel):
+    state = "已启用" if channel.enabled else "已停用"
+    default = " · 全局默认" if channel.is_default else ""
+    return f"{channel.name} · {channel.get_kind_display()} · {state}{default}"
+
+
+class NotificationChannelAutocomplete(AutocompleteSelectMultiple):
+    url_name = "%s:monitoring_notification_channel_choices"
+
+    def build_attrs(self, base_attrs, extra_attrs=None):
+        attrs = super().build_attrs(base_attrs, extra_attrs=extra_attrs)
+        attrs["data-placeholder"] = "不发送通知"
+        return attrs
+
+    def optgroups(self, name, value, attrs=None):
+        # An invalid selected ID can reach the widget when the form is re-rendered with errors.
+        pks = []
+        for raw in value:
+            try:
+                pk = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if 0 < pk < 2**63:
+                pks.append(str(pk))
+        return super().optgroups(name, pks, attrs)
+
+
+class NotificationChannelAutocompleteView(AutocompleteJsonView):
+    def process_request(self, request):
+        term, model_admin, source_field, to_field_name = super().process_request(request)
+        if source_field is not MonitorTask._meta.get_field("channels"):
+            raise PermissionDenied
+        return term, model_admin, source_field, to_field_name
+
+    def has_perm(self, request):
+        task_admin = self.admin_site.get_model_admin(MonitorTask)
+        return super().has_perm(request) and (
+            task_admin.has_add_permission(request) or task_admin.has_change_permission(request)
+        )
+
+    def get_queryset(self):
+        return super().get_queryset().filter(enabled=True)
+
+    def serialize_result(self, obj, to_field_name):
+        result = super().serialize_result(obj, to_field_name)
+        result["text"] = notification_channel_label(obj)
+        return result
 
 
 class MonitorTaskForm(forms.ModelForm):
+    legacy_references = {
+        "token_credential": "token_env", "git_username_credential": "git_username_env", "ssh_key_credential": "ssh_key_env",
+    }
+    github_url = forms.CharField(
+        label="Github 仓库链接", max_length=2048, required=False,
+        widget=forms.TextInput(attrs={"inputmode": "url", "placeholder": "https://github.com/owner/repo"}),
+        help_text="粘贴仓库首页或 HTTPS 克隆链接，格式为 https://github.com/owner/repository。",
+    )
+    api_access = forms.ChoiceField(label="访问方式", required=False, choices=(
+        ("anonymous", "匿名访问"), ("token", "使用 API Token"),
+    ))
     checks = forms.MultipleChoiceField(
         label="仓库检测项", choices=[(kind, label) for kind, label in Detection.Kind.choices
                                    if kind != Detection.Kind.VERSION],
         widget=forms.CheckboxSelectMultiple, required=False,
-        help_text="通用 Git 支持 Commit 和 Tag。网页及目录自动使用 Version 检测。",
     )
     commit_branch = forms.CharField(
         label="Commit 分支", max_length=255, required=False, strip=False,
         help_text="启用 Commit 时请填写分支名，例如 release/1.x。修改分支后，Commit 将建立新基线。",
     )
     include_prereleases = forms.BooleanField(label="GitHub 包含预发布", required=False)
+    notify_release_title = forms.BooleanField(label="通知中显示 Release 标题", required=False, initial=True)
+    notify_release_notes = forms.BooleanField(label="通知中显示 Release notes", required=False, initial=True)
     release_include = forms.CharField(
         label="GitLab Release 包含模式", max_length=255, required=False,
         help_text="匹配 Release 的标签名，区分大小写。留空可包含所有标签。",
@@ -100,6 +330,19 @@ class MonitorTaskForm(forms.ModelForm):
         help_text="对解码后的条目名称使用区分大小写的 glob，不含路径和末尾斜杠。",
     )
     entry_exclude = forms.CharField(label="目录条目排除模式", max_length=255, required=False)
+    registry_mode = forms.ChoiceField(
+        label="监控模式", choices=REGISTRY_MODE_CHOICES, initial="new", required=False,
+        help_text="按集合新增或标签指向变化选择监控模式。",
+    )
+    registry_tag = forms.CharField(label="标签", max_length=255, initial="latest", required=False)
+    registry_include = forms.CharField(label="名称包含模式", max_length=255, required=False, help_text="区分大小写的 glob。留空匹配全部。")
+    registry_exclude = forms.CharField(label="名称排除模式", max_length=255, required=False, help_text="区分大小写的 glob，排除规则优先。")
+    registry_include_prereleases = forms.BooleanField(label="包含预发布版本", required=False)
+    registry_include_yanked = forms.BooleanField(label="包含已撤回版本", required=False)
+    registry_token = forms.CharField(
+        label="访问令牌", max_length=4096, required=False, strip=False,
+        widget=forms.TextInput(attrs={"autocomplete": "off", "spellcheck": "false", "autocapitalize": "off"}),
+    )
 
     class Meta:
         model = MonitorTask
@@ -107,31 +350,142 @@ class MonitorTaskForm(forms.ModelForm):
             "name", "software_group", "source", "owner", "repo", "gitlab_api_url", "gitlab_project",
             "git_remote_url", "git_auth", "git_username_env", "ssh_key_env", "web_url", "enabled", "interval_minutes",
             "token_env", "auth_scope", "channels", "token_credential", "git_username_credential", "ssh_key_credential",
-            "failure_alerts_enabled", "failure_threshold",
+            "failure_alerts_enabled", "failure_threshold", "proxy", "registry_target", "maven_group", "registry_url",
+            "registry_auth", "registry_username",
         )
         help_texts = {
-            "gitlab_api_url": "留空使用 GitLab.com。自建实例可填写 https://gitlab.example.org/team/api/v4。",
+            "channels": "新建任务会预选默认通道，可增加、取消或清空。清空后仍执行监控并保存历史，但不为后续事件生成通知投递。",
+            "gitlab_api_url": "留空使用 GitLab.com。自建实例可填写 https://gitlab.example.org/team。",
             "gitlab_project": "填写数字项目 ID 或完整项目路径，例如 group/subgroup/project。",
             "git_remote_url": "支持 HTTPS、ssh:// 和 git@host:group/project.git 形式。",
-            "git_username_env": "未选择用户名凭据时，使用此环境变量名。",
-            "ssh_key_env": "未选择 SSH 密钥凭据时，使用此环境变量名。值是 worker 可读的密钥路径。",
             "web_url": "填写静态网页或下载目录索引的 HTTP 或 HTTPS URL。",
-            "token_env": "未选择 Token 凭据时，使用此环境变量名。GitHub 和 GitLab API 两项皆空时匿名访问。",
-            "auth_scope": "同一 API Token 的访问权限改变时，更新此标记以使用新的请求缓存。",
+            "token_credential": "通用Git 使用账号密码凭据时可留空。",
+            "auth_scope": "高级设置。同一 API Token 的访问权限改变时，可更新此标记以使用新的请求缓存。",
+            "proxy": "仅用于此任务访问数据源，覆盖正式检查、连接测试和提取预览。",
+            "registry_url": f"留空使用 {DEFAULT_NPM_REGISTRY}。支持兼容 Registry 的地址与路径前缀。",
+        }
+        labels = {
+            "gitlab_api_url": "Gitlab 实例地址", "token_credential": "API Token 凭据",
+            "git_username_credential": "通用账号密码或用户名凭据", "ssh_key_credential": "SSH 密钥凭据",
         }
 
-    def __init__(self, *args, allow_empty_checks=False, **kwargs):
+    def __init__(self, *args, allow_empty_checks=False, allow_disabled_channel_bindings=False,
+                 allow_missing_registry_token=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.allow_empty_checks = allow_empty_checks
-        for field in ("source", "git_auth", "failure_threshold"):
+        self.allow_disabled_channel_bindings = allow_disabled_channel_bindings
+        self.allow_missing_registry_token = allow_missing_registry_token
+        self.admin_configuration = "token_env" not in self.fields
+        self.setup_api_access()
+        for field, old_field in self.legacy_references.items():
+            if (
+                field in self.fields and old_field not in self.fields
+                and getattr(self.instance, old_field) and not getattr(self.instance, f"{field}_id")
+            ):
+                self.fields[field].help_text = "该任务仍使用旧版认证配置。选择已录入实际值的访问凭据可完成转换。"
+        for field in ("source", "git_auth", "failure_threshold", "registry_auth"):
             if field in self.fields:
                 self.fields[field].required = False
         kind = CredentialReference.Kind
         filter_credential_choices(
-            self, token_credential=kind.TOKEN, git_username_credential=kind.USERNAME, ssh_key_credential=kind.SSH_KEY,
+            self, token_credential=kind.TOKEN, git_username_credential=(kind.ACCOUNT, kind.USERNAME),
+            ssh_key_credential=kind.SSH_KEY,
         )
+        if git_auth := self.fields.get("git_auth"):
+            git_auth.choices = [
+                (value, {"https_token": "HTTPS 账号密码或 Token", "ssh_key": "SSH 密钥"}.get(value, label))
+                for value, label in git_auth.choices
+            ]
+        if proxy := self.fields.get("proxy"):
+            proxy.empty_label = "不使用代理（直连）"
+            proxy.queryset = proxy.queryset.filter(Q(enabled=True) | Q(pk=self.instance.proxy_id))
+            proxy.error_messages["invalid_choice"] = "请选择已启用的代理，或保留当前绑定的已停用代理。"
+        if channel_field := self.fields.get("channels"):
+            channel_field.label_from_instance = notification_channel_label
+            if self.instance.pk is None and not self.is_bound and "channels" not in self.initial:
+                channel_id = WebhookChannel.objects.filter(is_default=True, enabled=True).values_list("pk", flat=True).first()
+                if channel_id is not None:
+                    self.initial["channels"] = [channel_id]
+        self.setup_detection_initials()
+        self.setup_registry_token_initial()
+        state = self.task_configuration_state()
+        self.inactive_task_fields = [name for name, groups in TASK_FIELD_CONDITIONS.items()
+                                     if not any(state.issuperset(group) for group in groups)]
+        self.update_source_labels(state)
+        if self.admin_configuration and "failure_threshold" in self.fields:
+            self.fields["failure_threshold"].required = "failure-alerts" in state
+        if self.is_bound and self.admin_configuration:
+            self.data = self.data.copy()
+            for field in self.inactive_task_fields:
+                self.data.pop(self.add_prefix(field), None)
+            if self.add_prefix("proxy") not in self.data and self.instance.proxy_id is not None:
+                self.data[self.add_prefix("proxy")] = str(self.instance.proxy_id)
+
+    def setup_api_access(self):
+        has_legacy_token = bool(self.instance.token_env and not self.instance.token_credential_id)
+        mode = "legacy" if has_legacy_token else "token" if self.instance.token_credential_id else "anonymous"
+        self.initial.setdefault("api_access", mode)
+        field = self.fields.get("api_access")
+        if field is not None and has_legacy_token:
+            field.choices = [*field.choices, ("legacy", "沿用旧版认证配置")]
+        if self.is_bound and self.admin_configuration and field is not None and self.add_prefix("api_access") not in self.data:
+            self.data = self.data.copy()
+            mode = "token" if self.data.get(self.add_prefix("token_credential")) else "legacy" if has_legacy_token else "anonymous"
+            self.data[self.add_prefix("api_access")] = mode
+
+    def task_value(self, field, default=None):
+        value = self[field].value() if field in self.fields else self.initial.get(field)
+        return default if value in (None, "") else value
+
+    def task_configuration_state(self):
+        source = self.task_value("source", self.instance.source)
+        state = {source}
+        if source in REPOSITORY_SOURCES:
+            state.update(self.task_value("checks", []))
+        if source in API_SOURCES:
+            state.add(self.task_value("api_access", "anonymous"))
+        elif source == "git":
+            state.add(self.task_value("git_auth", self.instance.git_auth))
+        elif source in REGISTRY_LABELS:
+            state.add(self.task_value("registry_mode", "new") if source in ("docker", "npm") else "new")
+            if self.task_value("registry_auth", "anonymous") == "token":
+                state.add("registry-token")
+        if self.task_value("failure_alerts_enabled", self.instance.failure_alerts_enabled):
+            state.add("failure-alerts")
+        return state
+
+    def update_source_labels(self, state):
+        directory = "directory" in state
+        if field := self.fields.get("web_url"):
+            field.label = "目录索引 URL" if directory else "页面 URL"
+        if field := self.fields.get("version_pattern"):
+            field.label = "文件名／目录名的版本提取正则" if directory else "版本提取正则"
+        if field := self.fields.get("version_strategy"):
+            field.choices = [("", "all · 默认" if directory else "single · 默认"), *list(field.choices)[1:]]
+        source = next((source for source in REGISTRY_LABELS if source in state), None)
+        labels = REGISTRY_LABELS.get(source, {})
+        if field := self.fields.get("registry_target"):
+            field.label = labels.get("target", "包或镜像名称")
+        if field := self.fields.get("registry_tag"):
+            field.label = labels.get("tag", "标签")
+        if field := self.fields.get("registry_token"):
+            field.label = labels.get("token", "访问令牌")
+        if field := self.fields.get("registry_auth"):
+            field.choices = [(value, labels.get("auth", label) if value == "token" else label)
+                             for value, label in field.choices]
+        if field := self.fields.get("registry_mode"):
+            field.choices = [(value, labels.get("mode", label) if value == "new" else label)
+                             for value, label in field.choices]
+            field.help_text = labels.get("mode_help", field.help_text)
+        if field := self.fields.get("registry_include_prereleases"):
+            field.label = labels.get("prereleases", field.label)
+
+    def setup_detection_initials(self):
+        self.saved_release_notification_settings = {}
         if self.instance.pk is None:
             return
+        if "github_url" in self.fields:
+            self.initial.setdefault("github_url", self.instance.github_repository_url)
         existing = {item.kind: item for item in self.instance.detections.all()}
         self.initial.setdefault("checks", [kind for kind, item in existing.items()
                                           if item.enabled and kind != Detection.Kind.VERSION])
@@ -139,6 +493,10 @@ class MonitorTaskForm(forms.ModelForm):
             self.initial.setdefault("commit_branch", commit.rules.get("branch", ""))
         if release := existing.get(Detection.Kind.RELEASE):
             self.initial.setdefault("include_prereleases", release.rules.get("include_prereleases", False))
+            for option in GITHUB_RELEASE_NOTIFICATION_FIELDS:
+                if option in release.rules:
+                    self.saved_release_notification_settings[option] = release.rules[option]
+                    self.initial.setdefault(option, release.rules[option])
             self.initial.setdefault("release_include", release.rules.get("include", ""))
             self.initial.setdefault("release_exclude", release.rules.get("exclude", ""))
         if tag := existing.get(Detection.Kind.TAG):
@@ -149,7 +507,38 @@ class MonitorTaskForm(forms.ModelForm):
                 self.initial.setdefault(f"version_{rule}", version.rules.get(rule))
             for rule in ("entry_type", "entry_include", "entry_exclude"):
                 self.initial.setdefault(rule, version.rules.get(rule))
+            if self.instance.is_registry_source:
+                for rule in ("mode", "tag", "include", "exclude", "include_prereleases", "include_yanked"):
+                    if rule in version.rules:
+                        self.initial.setdefault(f"registry_{rule}", version.rules[rule])
 
+    @sensitive_variables()
+    def setup_registry_token_initial(self):
+        self.initial.pop("registry_token", None)
+        if (not self.admin_configuration or self.is_bound or "registry_token" not in self.fields
+                or self.instance.source not in ("docker", "npm") or self.instance.registry_auth != "token"):
+            return
+        field = self.fields["registry_token"]
+        if not self.instance.registry_token_encrypted:
+            field.help_text = "此任务尚缺访问令牌，请填写后再执行监控。"
+            return
+        try:
+            self.initial["registry_token"] = decrypt_secret(self.instance.registry_token_encrypted)
+        except SourceError:
+            field.help_text = "已保存的访问令牌无法读取，请重新填写。"
+
+    def clean_channels(self):
+        channels = self.cleaned_data["channels"]
+        if self.allow_disabled_channel_bindings:
+            return channels
+        disabled = channels.filter(enabled=False)
+        if self.instance.pk is not None:
+            disabled = disabled.exclude(pk__in=self.instance.channels.values("pk"))
+        if disabled.exists():
+            raise ValidationError("不能新增绑定已停用的通知通道。请先启用该通道，或将其从选择中移除。")
+        return channels
+
+    @sensitive_variables("cleaned")
     def clean(self):
         cleaned = super().clean()
         if "source" not in cleaned:
@@ -158,8 +547,33 @@ class MonitorTaskForm(forms.ModelForm):
         cleaned["source"] = source
         if "git_auth" in cleaned:
             cleaned["git_auth"] = cleaned["git_auth"] or self.instance.git_auth
+        if self.admin_configuration:
+            inactive = set(self.inactive_task_fields)
+            access = cleaned.get("api_access")
+            clear_token = source in API_SOURCES and access == "anonymous"
+            preserve_omitted_fields(self, inactive - {"token_credential"} if clear_token else inactive)
+            if clear_token:
+                self.instance.token_env = ""
+            elif source in API_SOURCES and access == "token":
+                self.require_field("token_credential", "请选择 API Token 凭据，或改为匿名访问。")
+            for field, old_field in self.legacy_references.items():
+                if field not in inactive and cleaned.get(field):
+                    setattr(self.instance, old_field, "")
+            account = cleaned.get("git_username_credential")
+            if source == MonitorTask.Source.GIT and cleaned.get("git_auth") == MonitorTask.GitAuth.HTTPS_TOKEN:
+                if account is not None and account.kind == CredentialReference.Kind.ACCOUNT:
+                    self.instance.token_env = ""
         if "failure_threshold" in cleaned and cleaned["failure_threshold"] is None:
             cleaned["failure_threshold"] = self.instance.failure_threshold
+        if source in REGISTRY_LABELS:
+            self.clean_registry_configuration(source)
+            return cleaned
+        if self.instance.is_registry_source and self.admin_configuration:
+            cleaned["registry_auth"] = "anonymous"
+            cleaned["registry_username"] = ""
+            self.instance.registry_token_encrypted = ""
+        elif "registry_auth" in cleaned and not cleaned["registry_auth"]:
+            cleaned["registry_auth"] = "anonymous"
         if source in WEB_SOURCES:
             self.normalize_field("web_url", normalize_web_url, "请填写有效的 HTTP 或 HTTPS 页面地址。")
             if "version_pattern" in cleaned:
@@ -179,8 +593,7 @@ class MonitorTaskForm(forms.ModelForm):
             elif not is_branch_name(branch):
                 self.add_error("commit_branch", "请填写有效的 Git 分支名称。")
         if source == MonitorTask.Source.GITHUB:
-            self.require_field("owner", "GitHub 任务必须填写 Owner。")
-            self.require_field("repo", "GitHub 任务必须填写仓库名。")
+            self.clean_github_configuration()
         elif source == MonitorTask.Source.GITLAB:
             self.normalize_field(
                 "gitlab_api_url", normalize_gitlab_api_url, "请填写有效的 GitLab HTTPS 实例或 API v4 地址。",
@@ -193,13 +606,123 @@ class MonitorTaskForm(forms.ModelForm):
             self.validate_git_configuration()
         return cleaned
 
+    @sensitive_variables()
+    def clean_registry_configuration(self, source):
+        cleaned = self.cleaned_data
+        normalize = {
+            "docker": normalize_docker_repository, "pypi": normalize_pypi_name, "npm": normalize_npm_name,
+        }.get(source)
+        if normalize:
+            self.normalize_field("registry_target", normalize, "请填写该来源的有效包名或镜像仓库名称。")
+        elif {"maven_group", "registry_target"} <= cleaned.keys():
+            try:
+                cleaned["maven_group"], cleaned["registry_target"] = normalize_maven_coordinate(
+                    cleaned["maven_group"], cleaned["registry_target"],
+                )
+            except ValueError as error:
+                self.add_error(None, str(error))
+        if source == "npm":
+            self.normalize_field("registry_url", normalize_npm_registry, "请输入有效的 npm Registry 地址。",
+                                 default=DEFAULT_NPM_REGISTRY)
+        if source != "maven":
+            cleaned["maven_group"] = ""
+        if source != "npm":
+            cleaned["registry_url"] = ""
+        self.clean_registry_rules(source)
+        self.clean_registry_material(source)
+
+    def clean_registry_rules(self, source):
+        cleaned = self.cleaned_data
+        mode = cleaned.get("registry_mode") or "new"
+        supported = {"docker": ("new", "digest"), "npm": ("new", "dist_tag")}.get(source, ("new",))
+        if mode not in supported:
+            self.add_error("registry_mode", "所选监控模式不适用于当前数据源。")
+            return
+        rules = {"mode": mode}
+        if mode == "new":
+            rules.update(include=cleaned.get("registry_include", ""), exclude=cleaned.get("registry_exclude", ""))
+            if source in ("pypi", "npm"):
+                rules["include_prereleases"] = cleaned.get("registry_include_prereleases", False)
+            if source == "pypi":
+                rules["include_yanked"] = cleaned.get("registry_include_yanked", False)
+        else:
+            rules["tag"] = cleaned.get("registry_tag") or "latest"
+        try:
+            self.registry_rules = normalize_registry_rules(source, rules)
+        except ValueError as error:
+            self.add_error("registry_tag" if mode != "new" else None, str(error))
+
+    @sensitive_variables()
+    def clean_registry_material(self, source):
+        cleaned = self.cleaned_data
+        if "registry_auth" not in cleaned:
+            return
+        auth = (cleaned["registry_auth"] or "anonymous") if source in ("docker", "npm") else "anonymous"
+        cleaned["registry_auth"] = auth
+        if auth != "token" or source != "docker":
+            cleaned["registry_username"] = ""
+        if auth != "token":
+            self.instance.registry_token_encrypted = ""
+            return
+        if source == "docker":
+            self.normalize_field("registry_username", normalize_docker_username, "请输入有效的 Docker Hub 用户名。")
+        if "registry_token" not in cleaned:
+            return
+        value = cleaned.pop("registry_token")
+        if not value and self.allow_missing_registry_token:
+            return
+        try:
+            token = normalize_registry_token(value)
+        except ValueError as error:
+            self.add_error("registry_token", str(error))
+            return
+        if not self.errors:
+            try:
+                self.instance.registry_token_encrypted = replace_encrypted_value(token, self.instance.registry_token_encrypted)
+            except SourceError as error:
+                self.add_error("registry_token", str(error))
+
+    def clean_github_configuration(self):
+        if "owner" in self.fields:
+            self.require_field("owner", "GitHub 任务必须填写 Owner。")
+            self.require_field("repo", "GitHub 任务必须填写仓库名。")
+            return
+        if "github_url" not in self.cleaned_data:
+            return
+        url = self.cleaned_data["github_url"]
+        if not url:
+            self.add_error("github_url", "请填写 GitHub 仓库链接。")
+            return
+
+        try:
+            parsed = urlsplit(url)
+            if (
+                parsed.scheme not in ("http", "https") or parsed.netloc.lower() != "github.com"
+                or "\\" in url or any(char.isspace() or not char.isprintable() for char in url)
+            ):
+                raise ValueError
+            owner, repo = parsed.path.removeprefix("/").removesuffix("/").split("/")
+            repo = repo.removesuffix(".git")
+            if not owner or not repo:
+                raise ValueError
+            owner = MonitorTask._meta.get_field("owner").clean(owner, self.instance)
+            repo = MonitorTask._meta.get_field("repo").clean(repo, self.instance)
+        except (ValueError, ValidationError):
+            self.add_error("github_url", "请输入形如 https://github.com/owner/repo 的 GitHub 仓库链接。")
+            return
+        self.instance.owner = owner
+        self.instance.repo = repo
+
     def require_field(self, field, error):
         if field in self.cleaned_data and not self.cleaned_data[field]:
             self.add_error(field, error)
 
     def require_reference(self, credential_field, env_field, error):
         if credential_field in self.cleaned_data and not self.cleaned_data[credential_field]:
-            self.require_field(env_field, error)
+            if env_field in self.fields:
+                self.require_field(env_field, error)
+            elif not getattr(self.instance, env_field):
+                self.add_error(credential_field, error)
 
     def normalize_field(self, field, normalize, error, *, default=""):
         if field not in self.cleaned_data:
@@ -220,12 +743,15 @@ class MonitorTaskForm(forms.ModelForm):
         kinds = MonitorTask.GitAuth
         if git_transport(remote) == "https":
             if auth == kinds.HTTPS_TOKEN:
-                self.require_reference("git_username_credential", "git_username_env", "请选择用户名凭据或填写环境变量名。")
-                self.require_reference("token_credential", "token_env", "请选择 Token 凭据或填写环境变量名。")
+                account = self.cleaned_data.get("git_username_credential")
+                if account is not None and account.kind == CredentialReference.Kind.ACCOUNT:
+                    return
+                self.require_reference("git_username_credential", "git_username_env", "请选择通用账号密码凭据或已有的用户名凭据。")
+                self.require_reference("token_credential", "token_env", "使用单独的用户名时，请同时选择 Token 凭据。")
             elif auth != kinds.ANONYMOUS:
                 self.add_error("git_auth", "HTTPS 仓库请选择匿名或 HTTPS Token 认证。")
         elif auth == kinds.SSH_KEY:
-            self.require_reference("ssh_key_credential", "ssh_key_env", "请选择 SSH 密钥凭据或填写环境变量名。")
+            self.require_reference("ssh_key_credential", "ssh_key_env", "请选择 SSH 密钥凭据。")
         elif auth != kinds.SSH_AGENT:
             self.add_error("git_auth", "SSH 仓库请选择 SSH agent 或 SSH 密钥文件认证。")
 
@@ -251,8 +777,16 @@ class MonitorTaskForm(forms.ModelForm):
         cleaned = self.cleaned_data
         if cleaned["source"] in WEB_SOURCES:
             return {Detection.Kind.VERSION: self.version_rules()}
+        if cleaned["source"] in REGISTRY_LABELS:
+            return {Detection.Kind.VERSION: self.registry_rules}
         release_rules = {"include_prereleases": cleaned["include_prereleases"]}
-        if cleaned["source"] == MonitorTask.Source.GITLAB:
+        if cleaned["source"] == MonitorTask.Source.GITHUB and Detection.Kind.RELEASE in cleaned["checks"]:
+            release_rules.update(self.saved_release_notification_settings)
+            use_checkboxes = self.add_prefix(RELEASE_NOTIFICATION_MARKER) in self.data
+            for name in GITHUB_RELEASE_NOTIFICATION_FIELDS:
+                if use_checkboxes or self.add_prefix(name) in self.data:
+                    release_rules[name] = cleaned[name]
+        elif cleaned["source"] == MonitorTask.Source.GITLAB:
             release_rules = {"include": cleaned["release_include"], "exclude": cleaned["release_exclude"]}
         rules = {
             Detection.Kind.COMMIT: {"branch": cleaned["commit_branch"]},
@@ -288,46 +822,47 @@ class DetectionInline(admin.TabularInline):
 
 
 @admin.register(MonitorTask)
-class MonitorTaskAdmin(TaskConfigAdminMixin, admin.ModelAdmin):
+class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, admin.ModelAdmin):
     form = MonitorTaskForm
+    change_form_template = "admin/monitoring/monitortask/change_form.html"
     inlines = (DetectionInline,)
     list_display = (
-        "name", "source", "repository_name", "software_group", "enabled", "active_checks", "status",
-        "queue_status", "last_checked_at", "next_check_at", "connection_test_status",
+        "name", "source", "repository_name", "task_group", "enabled", "active_checks", "status",
+        "queue_status", "last_checked_at", "next_check_at", "connection_test_status", "notification_channels",
     )
     list_filter = ("source", "enabled", "status")
-    search_fields = ("name", "software_group", "owner", "repo", "gitlab_project", "git_remote_url", "web_url")
-    filter_horizontal = ("channels",)
-    actions = ("enable_tasks", "pause_tasks", "request_checks", "request_connection_tests", "export_task_configs")
+    search_fields = (
+        "name", "software_group", "owner", "repo", "gitlab_project", "git_remote_url", "web_url",
+        "registry_target", "maven_group", "registry_url",
+    )
+    autocomplete_fields = ("channels",)
+    actions = (
+        "enable_tasks", "pause_tasks", "request_checks", "request_connection_tests", "export_task_configs", "delete_selected",
+    )
     runtime_fields = ("status", "queue_status", "check_requested_at", "last_checked_at", "next_check_at")
     connection_fields = ("connection_test_status", "connection_checked_at", "connection_error")
-    readonly_fields = (*runtime_fields, *connection_fields, "extraction_preview", "config_id")
-    fieldsets = (
-        (None, {"fields": ("name", "software_group", "source", "enabled", "interval_minutes", "config_id")}),
-        ("GitHub", {"fields": (("owner", "repo"),)}),
-        ("GitLab API", {"fields": ("gitlab_api_url", "gitlab_project")}),
-        ("通用 Git", {"fields": ("git_remote_url", "git_auth", "git_username_credential", "git_username_env",
-                                "ssh_key_credential", "ssh_key_env")}),
-        ("网页与下载目录", {"fields": ("web_url", "version_pattern", "version_strategy", "version_strip_v",
-                               "version_include", "version_exclude", "entry_type", "entry_include", "entry_exclude")}),
-        ("API 或 HTTPS Token", {"fields": ("token_credential", "token_env", "auth_scope")}),
-        ("检测规则", {"fields": (
-            "checks", "commit_branch", "include_prereleases", "release_include", "release_exclude",
-            "tag_include", "tag_exclude",
-        )}),
-        ("通知", {"fields": ("channels",)}),
-        ("运行故障告警", {"fields": ("failure_alerts_enabled", "failure_threshold")}),
-        ("运行状态", {"fields": runtime_fields}),
-        ("连接测试", {"fields": connection_fields}),
+    readonly_fields = (
+        *runtime_fields, *connection_fields, "extraction_preview", "config_id", "software_group", "notification_channels",
     )
+    fieldsets = TASK_FIELDSETS
 
     def get_queryset(self, request):
-        return super().get_queryset(request).prefetch_related("detections")
+        return super().get_queryset(request).prefetch_related("detections", "channels")
 
     def get_urls(self):
         return [
             path("overview/", self.admin_site.admin_view(self.overview), name="monitoring_overview"),
+            path(
+                "channel-choices/",
+                self.admin_site.admin_view(NotificationChannelAutocompleteView.as_view(admin_site=self.admin_site)),
+                name="monitoring_notification_channel_choices",
+            ),
         ] + super().get_urls()
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        if db_field.name == "channels":
+            kwargs.setdefault("widget", NotificationChannelAutocomplete(db_field, self.admin_site, using=kwargs.get("using")))
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
 
     def changelist_view(self, request, extra_context=None):
         return super().changelist_view(request, extra_context={
@@ -342,15 +877,56 @@ class MonitorTaskAdmin(TaskConfigAdminMixin, admin.ModelAdmin):
 
     def get_fieldsets(self, request, obj=None):
         fields = super().get_fieldsets(request, obj)
-        if obj is not None and obj.source in WEB_SOURCES:
-            return (*fields, ("提取预览", {"fields": ("extraction_preview",)}))
+        if obj is not None and not self.has_change_permission(request, obj):
+            fields = tuple(
+                (title, {"fields": ("notification_channels", "failure_alerts_enabled", "failure_threshold")})
+                if title == "通知设置" else (title, {
+                    **options, "fields": tuple(name for name in options["fields"] if name != "registry_token"),
+                }) for title, options in fields
+            )
+        if obj is not None:
+            return (
+                *fields,
+                ("运行信息", {"fields": (*self.runtime_fields, *self.connection_fields, "software_group", "config_id")}),
+            )
         return fields
 
-    @admin.display(description="监控目标")
-    def repository_name(self, obj):
-        return obj.repository
+    @method_decorator(sensitive_post_parameters("registry_token", "registry_username"))
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        return super().changeform_view(request, object_id, form_url, extra_context)
 
-    @admin.display(description="启用的检测项", empty_value="—")
+    def render_change_form(self, request, context, add=False, change=False, form_url="", obj=None):
+        form = context["adminform"].form
+        context.update(
+            inactive_task_fields=form.inactive_task_fields,
+            task_configuration={
+                "conditions": TASK_FIELD_CONDITIONS, "state": sorted(form.task_configuration_state()),
+                "registries": REGISTRY_LABELS,
+            },
+            release_notification_marker=form.add_prefix(RELEASE_NOTIFICATION_MARKER),
+        )
+        return super().render_change_form(request, context, add=add, change=change, form_url=form_url, obj=obj)
+
+    @admin.display(description="目标")
+    def repository_name(self, obj):
+        target = obj.repository
+        return format_html('<span class="task-list-target" title="{}">{}</span>', target, target)
+
+    @admin.display(description="分组", ordering="software_group")
+    def task_group(self, obj):
+        return obj.software_group
+
+    @admin.display(description="Github 仓库链接", empty_value="—")
+    def github_url(self, obj):
+        if url := obj.github_repository_url:
+            return format_html('<a href="{}">{}</a>', url, url)
+        return None
+
+    @admin.display(description="通知通道")
+    def notification_channels(self, obj):
+        return "、".join(notification_channel_label(channel) for channel in obj.channels.all()) or "不发送通知"
+
+    @admin.display(description="检测项", empty_value="—")
     def active_checks(self, obj):
         return ", ".join(item.get_kind_display() for item in obj.detections.all() if item.enabled) or None
 
@@ -368,9 +944,11 @@ class MonitorTaskAdmin(TaskConfigAdminMixin, admin.ModelAdmin):
 
     @admin.display(description="最近提取预览", empty_value="—")
     def extraction_preview(self, obj):
-        preview = obj.connection_preview or {}
+        preview = obj.connection_preview if obj else None
         if not preview:
-            return None
+            return "保存任务后，在任务列表执行「测试连接／提取预览（加入队列）」。"
+        if obj.is_registry_source:
+            return self.display_registry_preview(obj.source, preview)
         counts = format_html_join(
             "、", "{} {}", ((label, preview.get(key, "—")) for label, key in (
                 ("原始匹配", "matches"), ("有效版本", "valid"), ("筛选后", "eligible"), ("归并后", "merged"),
@@ -399,11 +977,44 @@ class MonitorTaskAdmin(TaskConfigAdminMixin, admin.ModelAdmin):
             preview.get("selected_count", 0), selected, "。".join(notices),
         )
 
+    def display_registry_preview(self, source, preview):
+        labels = {
+            "invalid_version": "无法解析的版本", "unrecognized_file": "无法识别的发行文件",
+            "no_files": "缺少发行文件", "yanked": "已撤回", "prerelease": "预发布或开发版",
+            "name_filter": "名称筛选", "snapshot": "SNAPSHOT 版本",
+        }
+        reasons = format_html_join(
+            "、", "{} {}", ((labels.get(key, key), count) for key, count in preview.get("excluded", {}).items()),
+        )
+        samples = format_html_join("", "<li>{}</li>", ((value,) for value in preview.get("samples", [])))
+        mode = preview.get("mode", "new")
+        mode_label = REGISTRY_LABELS[source].get("mode", "新版本") if mode == "new" else dict(REGISTRY_MODE_CHOICES).get(mode, mode)
+        current = ""
+        if preview.get("tag"):
+            current = format_html("<p>当前标签 {}：{}</p>", preview["tag"], preview.get("current") or "—")
+        status = "请求成功" if preview.get("request_ok") else "请求失败"
+        flags = (
+            "完整读取" if preview.get("complete") else "读取未完成",
+            "使用缓存" if preview.get("cached") else "未使用缓存",
+            "受到限流" if preview.get("rate_limited") else "未触发限流",
+        )
+        return format_html(
+            "<p>{} · {}<br>监控目标 {}<br>监控模式 {}<br>网络路线 {}</p>"
+            "<p>获取 {} · 符合条件 {}<br>跳过或排除 {}</p>{}<p>样例</p><ul>{}</ul>",
+            status, " · ".join(flags), preview.get("target", "—"), mode_label, preview.get("network", "—"),
+            preview.get("received", 0), preview.get("eligible", 0), reasons or "—", current, samples,
+        )
+
     def save_model(self, request, obj, form, change):
         save_task_configuration(obj, form.detection_rules())
 
-    def has_delete_permission(self, request, obj=None):
-        return False
+    def get_deleted_objects(self, objs, request):
+        deleted, counts, permissions, protected = super().get_deleted_objects(objs, request)
+        # These records are task-owned and can only be deleted as part of deleting their task.
+        permissions.difference_update((Detection._meta.verbose_name, ObservedObject._meta.verbose_name))
+        if protected:
+            permissions.discard(UpdateEvent._meta.verbose_name)
+        return deleted, counts, permissions, protected
 
     def has_operate_permission(self, request):
         return self.has_change_permission(request) or request.user.has_perm("monitoring.operate_monitortask")
@@ -433,9 +1044,29 @@ class MonitorTaskAdmin(TaskConfigAdminMixin, admin.ModelAdmin):
             self.message_user(request, f"{count} 个任务的连接测试已排队。", messages.SUCCESS)
 
 
+def localize_json_timestamps(value, *keys):
+    if not isinstance(value, dict):
+        return value
+    result = value.copy()
+    for key in keys:
+        if (local := local_timestamp(value.get(key))) is not None:
+            result[key] = local.isoformat()
+    return result
+
+
 class ReadOnlyAdmin(admin.ModelAdmin):
+    readonly_display_fields = {}
+
+    def get_fields(self, request, obj=None):
+        return self.fields or self.get_readonly_fields(request, obj)
+
     def get_readonly_fields(self, request, obj=None):
-        return tuple(field.name for field in self.model._meta.concrete_fields)
+        return tuple(
+            self.readonly_display_fields.get(field.name, field.name) for field in self.model._meta.concrete_fields
+        )
+
+    def display_json(self, field_name, value):
+        return display_for_field(value, self.model._meta.get_field(field_name), self.get_empty_value_display())
 
     def has_add_permission(self, request):
         return False
@@ -447,8 +1078,23 @@ class ReadOnlyAdmin(admin.ModelAdmin):
         return False
 
 
+class DeletableReadOnlyAdmin(ConfigurationDeletionAdminMixin, ReadOnlyAdmin):
+    actions = ("delete_selected",)
+    has_delete_permission = admin.ModelAdmin.has_delete_permission
+
+    def selected_for_deletion(self, objs):
+        if isinstance(objs, QuerySet):
+            return objs
+        return self.model.objects.filter(pk__in=[obj.pk for obj in objs])
+
+
+def incident_is_active(event):
+    return event is not None and event.incident_id is not None and event.incident_id == event.detection.incident_id
+
+
 @admin.register(Detection)
-class DetectionAdmin(ReadOnlyAdmin):
+class DetectionAdmin(DeletableReadOnlyAdmin):
+    readonly_display_fields = {"last_value": "display_last_value"}
     list_display = (
         "task", "kind", "enabled", "initialized_at", "last_checked_at", "last_success_at",
         "consecutive_failures", "incident_id", "last_notice", "error_category", "last_error",
@@ -456,7 +1102,53 @@ class DetectionAdmin(ReadOnlyAdmin):
     list_select_related = ("task",)
     list_filter = ("kind", "enabled", "error_category")
     search_fields = ("task__name", "task__owner", "task__repo")
-    actions = ("rebaseline",)
+    actions = ("rebaseline", "delete_selected")
+
+    @admin.display(description=Detection._meta.get_field("last_value").verbose_name)
+    def display_last_value(self, obj):
+        value = obj.last_value
+        if obj.kind == Detection.Kind.COMMIT:
+            value = localize_json_timestamps(value, "upstream_at")
+        return self.display_json("last_value", value)
+
+    def get_deleted_objects(self, objs, request):
+        deleted, counts, permissions, protected = super().get_deleted_objects(objs, request)
+        # Observation rows belong to the detection and can be deleted with it.
+        permissions.discard(ObservedObject._meta.verbose_name)
+        if protected:
+            permissions.discard(UpdateEvent._meta.verbose_name)
+        return deleted, counts, permissions, protected
+
+    def delete_model(self, request, obj):
+        queryset = Detection.objects.using(obj._state.db).filter(pk=obj.pk)
+        self.delete_queryset(request, queryset)
+
+    def delete_queryset(self, request, queryset):
+        removed = list(queryset.values_list("task_id", "enabled"))
+        super().delete_queryset(request, queryset)
+        task_ids = {task_id for task_id, _ in removed}
+        changed_scope = {task_id for task_id, enabled in removed if enabled}
+        tasks = MonitorTask.objects.using(queryset.db).filter(pk__in=task_ids).prefetch_related("detections")
+        now = timezone.now()
+        for task in tasks:
+            task.status = task_status(task.enabled, task.detections.all())
+            fields = ["status", "updated_at"]
+            if task.pk in changed_scope:
+                task.schedule_revision += 1
+                task.next_check_at = now
+                status = MonitorTask.ConnectionStatus
+                expired = task.uses_version_detection and (
+                    task.connection_checked_at is not None or task.connection_status == status.STALE
+                )
+                task.connection_status = status.STALE if expired else status.UNTESTED
+                task.connection_checked_at = None
+                task.connection_error = ""
+                task.connection_preview = {}
+                fields.extend((
+                    "schedule_revision", "next_check_at", "connection_status", "connection_checked_at",
+                    "connection_error", "connection_preview",
+                ))
+            task.save(update_fields=fields)
 
     def has_rebaseline_permission(self, request):
         return request.user.has_perm("monitoring.change_monitortask")
@@ -477,7 +1169,8 @@ class ObservedObjectAdmin(ReadOnlyAdmin):
 
 
 @admin.register(UpdateEvent)
-class UpdateEventAdmin(ReadOnlyAdmin):
+class UpdateEventAdmin(DeletableReadOnlyAdmin):
+    readonly_display_fields = {"details": "display_details"}
     list_display = (
         "task_name", "source", "repository", "kind", "event_type", "incident_id", "old_value", "new_value",
         "discovered_at", "upstream_at",
@@ -486,19 +1179,62 @@ class UpdateEventAdmin(ReadOnlyAdmin):
     search_fields = ("task_name", "repository", "old_value", "new_value")
     ordering = ("-discovered_at",)
 
+    @admin.display(description=UpdateEvent._meta.get_field("details").verbose_name)
+    def display_details(self, obj):
+        return self.display_json("details", localize_json_timestamps(obj.details, "first_failed_at"))
+
+    def get_deleted_objects(self, objs, request):
+        deleted, counts, permissions, protected = super().get_deleted_objects(objs, request)
+        if protected:
+            permissions.discard(Delivery._meta.verbose_name)
+        events = self.selected_for_deletion(objs).filter(incident_id__isnull=False)
+        events = events.select_related("detection")
+        protected.extend(f"{event}（故障周期仍在进行）" for event in events if incident_is_active(event))
+        return deleted, counts, permissions, protected
+
+
+CHANNEL_FIELDSETS = (
+    (None, {"fields": ("name", "alias", "kind", "enabled", "is_default")}),
+    ("通用 Webhook 与飞书／Lark", {
+        "fields": ("webhook_url",),
+        "classes": ("show-for-webhook", "show-for-lark"),
+    }),
+    ("飞书／Lark", {
+        "fields": ("signing_secret", "message_prefix"),
+        "classes": ("show-for-lark",),
+    }),
+    ("Telegram", {
+        "fields": ("bot_token", "chat_id", "message_thread_id"),
+        "classes": ("show-for-telegram",),
+    }),
+)
+
 
 class WebhookChannelForm(forms.ModelForm):
+    load_channel_values = True
+    webhook_url = forms.CharField(
+        label="Webhook URL", required=False, max_length=4096,
+        widget=forms.TextInput(attrs={"autocomplete": "off"}),
+        help_text="填写完整的 HTTP 或 HTTPS 地址。",
+    )
+    signing_secret = forms.CharField(
+        label="签名密钥", required=False, strip=False, max_length=4096,
+        widget=forms.TextInput(attrs={"autocomplete": "off"}),
+        help_text="飞书／Lark 开启签名时填写。留空停用签名。",
+    )
+    bot_token = forms.CharField(
+        label="Bot Token", required=False, max_length=256,
+        widget=forms.TextInput(attrs={"autocomplete": "off"}),
+    )
+
     class Meta:
         model = WebhookChannel
         fields = (
-            "name", "alias", "kind", "enabled", "url_credential", "url_env", "signing_credential", "signing_secret_env",
-            "bot_token_credential", "bot_token_env", "chat_id", "message_thread_id", "message_prefix",
+            "name", "alias", "kind", "enabled", "webhook_url", "signing_secret",
+            "bot_token", "chat_id", "message_thread_id", "message_prefix",
         )
         help_texts = {
             "alias": "用于任务配置的导入和导出。",
-            "url_env": "未选择地址凭据时，使用此环境变量名。",
-            "signing_secret_env": "飞书／Lark 可选。未选择签名密钥凭据时，使用此环境变量名。",
-            "bot_token_env": "Telegram 未选择 Bot Token 凭据时，使用此环境变量名。",
             "chat_id": "填写数字聊天 ID 或 @username。群组数字 ID 可为负数。",
             "message_thread_id": "填写正整数话题 ID，留空使用默认话题。",
             "message_prefix": "飞书／Lark 可选。机器人配置关键词时，可将关键词作为文本前缀。",
@@ -509,10 +1245,46 @@ class WebhookChannelForm(forms.ModelForm):
         for field in ("alias", "kind"):
             if field in self.fields:
                 self.fields[field].required = False
-        kind = CredentialReference.Kind
-        filter_credential_choices(
-            self, url_credential=kind.WEBHOOK, signing_credential=kind.SIGNING_SECRET, bot_token_credential=kind.BOT_TOKEN,
+        for field in ("webhook_url", "signing_secret", "bot_token"):
+            self.initial.pop(field, None)
+        if self.is_bound:
+            self.discard_inactive_inputs()
+        elif self.load_channel_values and self.instance.pk is not None:
+            self.populate_channel_values()
+
+    def discard_inactive_inputs(self):
+        kind = self.data.get(self.add_prefix("kind")) or self.instance.kind
+        active = f"{CONDITIONAL_PREFIX}{kind}"
+        inactive_keys = [
+            self.add_prefix(name)
+            for _, options in CHANNEL_FIELDSETS
+            if options.get("classes") and active not in options["classes"]
+            for name in options["fields"]
+            if self.add_prefix(name) in self.data
+        ]
+        if inactive_keys:
+            self.data = self.data.copy()
+            for key in inactive_keys:
+                self.data.pop(key)
+
+    @sensitive_variables()
+    def populate_channel_values(self):
+        channel = self.instance
+        fields = (
+            ("webhook_url", channel.encrypted_webhook_url, lambda: channel_webhook_address(channel, required=False)),
+            ("signing_secret", channel.encrypted_signing_secret, lambda: channel_signing_secret(channel)),
+            ("bot_token", channel.encrypted_bot_token, lambda: channel_bot_token(channel, required=False)),
         )
+        for name, ciphertext, load in fields:
+            if name not in self.fields:
+                continue
+            try:
+                self.initial[name] = load()
+            except SourceError:
+                message = "已保存的值无法读取，请填写实际值。" if ciphertext else "旧配置无法读取，请填写实际值。"
+                if name == "signing_secret":
+                    message += "如无需签名，可留空。"
+                self.fields[name].help_text = message
 
     def clean(self):
         cleaned = super().clean()
@@ -522,19 +1294,73 @@ class WebhookChannelForm(forms.ModelForm):
             return cleaned
         kind = cleaned["kind"] or self.instance.kind
         cleaned["kind"] = kind
+        preserve_hidden_fields(self, CHANNEL_FIELDSETS, kind)
         if kind == WebhookChannel.Kind.TELEGRAM:
-            if "chat_id" in cleaned:
-                try:
-                    cleaned["chat_id"] = normalize_telegram_chat_id(cleaned["chat_id"])
-                except ValueError as error:
-                    self.add_error("chat_id", str(error))
-            if "bot_token_credential" in cleaned and "bot_token_env" in cleaned:
-                if not (cleaned["bot_token_credential"] or cleaned["bot_token_env"]):
-                    self.add_error("bot_token_env", "请选择 Bot Token 凭据或填写环境变量名。")
-        elif "url_credential" in cleaned and "url_env" in cleaned:
-            if not (cleaned["url_credential"] or cleaned["url_env"]):
-                self.add_error("url_env", "请选择地址凭据或填写环境变量名。")
+            self.clean_telegram_material()
+        else:
+            self.clean_webhook_material(kind)
         return cleaned
+
+    @sensitive_variables()
+    def clean_telegram_material(self):
+        cleaned = self.cleaned_data
+        if "chat_id" in cleaned:
+            try:
+                cleaned["chat_id"] = normalize_telegram_chat_id(cleaned["chat_id"])
+            except ValueError as error:
+                self.add_error("chat_id", str(error))
+        if "bot_token" in cleaned:
+            if cleaned["bot_token"]:
+                try:
+                    cleaned["bot_token"] = normalize_telegram_bot_token(cleaned["bot_token"])
+                except ValueError as error:
+                    self.add_error("bot_token", str(error))
+            else:
+                self.add_error("bot_token", "请输入 Bot Token。")
+        if self.errors:
+            return
+        try:
+            self.instance.encrypted_bot_token = replace_encrypted_value(
+                cleaned["bot_token"], self.instance.encrypted_bot_token,
+            )
+        except SourceError as error:
+            self.add_error(None, str(error))
+        else:
+            self.instance.bot_token_credential = None
+            self.instance.bot_token_env = ""
+
+    @sensitive_variables()
+    def clean_webhook_material(self, kind):
+        cleaned = self.cleaned_data
+        url = cleaned.get("webhook_url")
+        if url:
+            try:
+                url = str(normalize_webhook_url(url))
+            except ValueError:
+                self.add_error("webhook_url", "请输入有效的 HTTP 或 HTTPS Webhook URL。")
+        elif url == "":
+            self.add_error("webhook_url", "请输入 Webhook URL。")
+
+        lark = kind == WebhookChannel.Kind.LARK
+        secret = cleaned.get("signing_secret") if lark else ""
+        if secret and not secret.strip():
+            self.add_error("signing_secret", "签名密钥不能只包含空白字符。")
+        if self.errors:
+            return
+
+        try:
+            self.instance.encrypted_webhook_url = replace_encrypted_value(url, self.instance.encrypted_webhook_url)
+            self.instance.url_credential = None
+            self.instance.url_env = ""
+            if lark:
+                self.instance.encrypted_signing_secret = (
+                    replace_encrypted_value(secret, self.instance.encrypted_signing_secret) if secret else ""
+                )
+                self.instance.signing_credential = None
+                self.instance.signing_secret_env = ""
+                self.instance.direct_webhook_config = True
+        except SourceError as error:
+            self.add_error(None, str(error))
 
     def _post_clean(self):
         super()._post_clean()
@@ -546,25 +1372,69 @@ class WebhookChannelForm(forms.ModelForm):
                 self.add_error(None, error)
 
 
+@sensitive_variables()
+def replace_encrypted_value(value, ciphertext):
+    if ciphertext:
+        try:
+            if decrypt_secret(ciphertext) == value:
+                return ciphertext
+        except SourceError:
+            # A complete replacement can repair material encrypted with an unavailable key.
+            pass
+    return encrypt_secret(value)
+
+
 @admin.register(WebhookChannel)
-class WebhookChannelAdmin(admin.ModelAdmin):
+class WebhookChannelAdmin(ConditionalFieldsAdminMixin, ConfigurationDeletionAdminMixin, admin.ModelAdmin):
     form = WebhookChannelForm
-    list_display = ("name", "alias", "kind", "enabled", "updated_at")
-    list_filter = ("kind", "enabled")
-    search_fields = ("name", "alias")
-    actions = ("queue_test_messages",)
-    fieldsets = (
-        (None, {"fields": ("name", "alias", "kind", "enabled")}),
-        ("通用 Webhook 与飞书／Lark", {"fields": ("url_credential", "url_env")}),
-        ("飞书／Lark", {"fields": ("signing_credential", "signing_secret_env", "message_prefix")}),
-        ("Telegram", {"fields": ("bot_token_credential", "bot_token_env", "chat_id", "message_thread_id")}),
-    )
+    conditional_primary = "kind"
+    list_display = ("name", "alias", "kind", "enabled", "is_default", "updated_at")
+    list_filter = ("kind", "enabled", "is_default")
+    search_fields = ("name", "alias", "kind")
+    actions = ("set_channel_default", "clear_channel_default", "queue_test_messages", "delete_selected")
+    readonly_fields = ("is_default",)
+    fieldsets = CHANNEL_FIELDSETS
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        form = super().get_form(request, obj, change=change, **kwargs)
+        form.load_channel_values = obj is not None and self.has_change_permission(request, obj)
+        return form
+
+    @method_decorator(sensitive_post_parameters("webhook_url", "signing_secret", "bot_token"))
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        return super().changeform_view(request, object_id, form_url, extra_context)
 
     def save_model(self, request, obj, form, change):
-        save_channel_configuration(obj)
+        if save_channel_configuration(obj):
+            self.message_user(request, "已停用原默认通道，当前没有默认通知通道。", messages.WARNING)
 
-    def has_delete_permission(self, request, obj=None):
-        return False
+    def get_deleted_objects(self, objs, request):
+        deleted, counts, permissions, protected = super().get_deleted_objects(objs, request)
+        task_names = MonitorTask.objects.filter(channels__in=objs).order_by("name").values_list("name", flat=True).distinct()
+        protected.extend(f"绑定的监控任务 {name}" for name in task_names)
+        if protected:
+            permissions.discard(Delivery._meta.verbose_name)
+        return deleted, counts, permissions, protected
+
+    @admin.action(description="设为全局默认通知通道", permissions=["change"])
+    def set_channel_default(self, request, queryset):
+        channel_ids = list(queryset.values_list("pk", flat=True)[:2])
+        if len(channel_ids) != 1:
+            self.message_user(request, "请只选择一个通道设为全局默认。", messages.WARNING)
+            return
+        try:
+            set_default_channel(channel_ids[0])
+        except ValidationError as error:
+            self.message_user(request, " ".join(error.messages), messages.ERROR)
+        else:
+            self.message_user(request, "已设置全局默认通知通道。", messages.SUCCESS)
+
+    @admin.action(description="取消所选通道的默认设置", permissions=["change"])
+    def clear_channel_default(self, request, queryset):
+        if clear_default_channels(queryset.values_list("pk", flat=True)):
+            self.message_user(request, "已取消全局默认通知通道。", messages.SUCCESS)
+        else:
+            self.message_user(request, "所选通道中没有全局默认通知通道。", messages.WARNING)
 
     @admin.action(description="发送测试通知（加入队列）", permissions=["change"])
     def queue_test_messages(self, request, queryset):
@@ -578,11 +1448,111 @@ class WebhookChannelAdmin(admin.ModelAdmin):
             self.message_user(request, "没有可发送测试通知的通道。", messages.WARNING)
 
 
+CREDENTIAL_MATERIAL_LABELS = {
+    "token": "Token",
+    "private_key": "私钥",
+    "username": "用户名",
+    "password": "密码或 Token",
+}
+SECRET_INPUT_ATTRS = {"autocomplete": "off", "autocapitalize": "none", "spellcheck": "false"}
+
+
 class CredentialReferenceForm(forms.ModelForm):
+    token = forms.CharField(
+        label=CREDENTIAL_MATERIAL_LABELS["token"], required=False, strip=False,
+        widget=forms.TextInput(attrs=SECRET_INPUT_ATTRS),
+    )
+    private_key = forms.CharField(
+        label=CREDENTIAL_MATERIAL_LABELS["private_key"], required=False, strip=False,
+        widget=forms.Textarea(attrs={**SECRET_INPUT_ATTRS, "rows": 8}),
+        help_text="填写完整私钥。带口令的密钥请使用 SSH agent。",
+    )
+    username = forms.CharField(
+        label=CREDENTIAL_MATERIAL_LABELS["username"], required=False, strip=False,
+        widget=forms.TextInput(attrs=SECRET_INPUT_ATTRS),
+    )
+    password = forms.CharField(
+        label=CREDENTIAL_MATERIAL_LABELS["password"], required=False, strip=False,
+        widget=forms.TextInput(attrs=SECRET_INPUT_ATTRS),
+    )
+
     class Meta:
         model = CredentialReference
-        fields = ("alias", "kind", "env_name", "description")
-        help_texts = {"env_name": "只填写 worker 环境中的变量名。实际值由 worker 在执行时读取。"}
+        fields = ("name", "kind", "token", "private_key", "username", "password", "description")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.replaces_material = False
+        for name in CREDENTIAL_MATERIAL_LABELS:
+            self.initial.pop(name, None)
+        if "name" in self.fields:
+            self.fields["name"].required = True
+            if self.instance.pk is not None and not self.initial.get("name"):
+                self.initial["name"] = self.instance.alias
+        if "kind" not in self.fields:
+            return
+        kind_type = CredentialReference.Kind
+        new_kinds = (kind_type.TOKEN, kind_type.SSH_KEY, kind_type.ACCOUNT)
+        choices = [(kind, kind.label) for kind in new_kinds]
+        if self.instance.pk is not None and self.instance.kind not in new_kinds:
+            current_choice = (self.instance.kind, self.instance.get_kind_display())
+            choices = choices + [current_choice] if self.instance.kind in MANAGED_FIELDS else [current_choice]
+        self.fields["kind"].choices = choices
+        if not self.initial.get("kind") and not self.is_bound:
+            self.initial["kind"] = kind_type.TOKEN
+
+        submitted_kind = self.data.get(self.add_prefix("kind"))
+        for name in CREDENTIAL_MATERIAL_LABELS:
+            if field := self.fields.get(name):
+                kinds = [kind for kind, _ in choices if name in MANAGED_FIELDS.get(kind, ())]
+                field.widget.attrs["data-credential-kind"] = " ".join(kinds)
+                field.disabled = self.is_bound and submitted_kind not in kinds
+
+    @sensitive_variables()
+    def clean(self):
+        cleaned = super().clean()
+        kind = cleaned.get("kind")
+        fields = MANAGED_FIELDS.get(kind)
+        if not fields or not fields <= cleaned.keys():
+            return cleaned
+        values = {name: cleaned[name] for name in fields}
+        missing = [name for name, value in values.items() if not value.strip()]
+        if missing:
+            for name in missing:
+                self.add_error(name, "请输入此字段。")
+            return cleaned
+        if kind == CredentialReference.Kind.TOKEN:
+            token = values["token"].strip()
+            if any(not 33 <= ord(character) <= 126 for character in token):
+                self.add_error("token", "Token 只能包含不含空白的可打印 ASCII 字符。")
+                return cleaned
+            values["token"] = token
+        elif kind == CredentialReference.Kind.SSH_KEY:
+            values["private_key"] = values["private_key"].replace("\r\n", "\n")
+        else:
+            for name, value in values.items():
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                    self.add_error(name, "不能包含换行或控制字符。")
+        if self.errors:
+            return cleaned
+        if self.instance.pk is not None and kind == self.instance.kind and self.instance.encrypted_data:
+            try:
+                stored = read_managed_credential(self.instance)
+                if kind == CredentialReference.Kind.SSH_KEY:
+                    stored["private_key"] = stored["private_key"].replace("\r\n", "\n")
+                if values == stored:
+                    return cleaned
+            except SourceError:
+                # Reentering the values can replace material encrypted with an unavailable key.
+                pass
+        try:
+            self.instance.encrypted_data = encrypt_managed_credential(values)
+        except SourceError as error:
+            self.add_error(None, str(error))
+        else:
+            self.instance.env_name = ""
+            self.replaces_material = True
+        return cleaned
 
     def _post_clean(self):
         super()._post_clean()
@@ -597,16 +1567,42 @@ class CredentialReferenceForm(forms.ModelForm):
 @admin.register(CredentialReference)
 class CredentialReferenceAdmin(admin.ModelAdmin):
     form = CredentialReferenceForm
-    list_display = ("alias", "kind", "env_name", "description")
+    change_form_template = "admin/monitoring/credentialreference/change_form.html"
+    list_display = ("name", "kind", "material_status", "description")
     list_filter = ("kind",)
-    search_fields = ("alias", "env_name")
+    search_fields = ("name", "alias")
+
+    @admin.display(description="存储方式")
+    def material_status(self, obj):
+        return "加密保存" if obj.encrypted_data else "旧版引用"
+
+    def get_fields(self, request, obj=None):
+        if obj is not None and not self.has_change_permission(request, obj):
+            return ("name", "kind", "description")
+        return self.form.Meta.fields
+
+    @method_decorator(sensitive_post_parameters(*CREDENTIAL_MATERIAL_LABELS))
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        return super().changeform_view(request, object_id, form_url, extra_context)
+
+    @sensitive_variables()
+    def render_change_form(self, request, context, add=False, change=False, form_url="", obj=None):
+        form = context["adminform"].form
+        if (obj is not None and obj.kind in MANAGED_FIELDS and not form.is_bound
+                and self.has_change_permission(request, obj) and request.user.has_perm("monitoring.view_credentialreference")):
+            try:
+                form.initial.update(read_access_credential(obj))
+            except SourceError as error:
+                context["credential_material_error"] = str(error)
+        return super().render_change_form(request, context, add=add, change=change, form_url=form_url, obj=obj)
 
     def save_model(self, request, obj, form, change):
-        save_credential_configuration(obj)
+        save_credential_configuration(obj, preserve_material=not form.replaces_material)
 
 
 @admin.register(Delivery)
-class DeliveryAdmin(ReadOnlyAdmin):
+class DeliveryAdmin(DeletableReadOnlyAdmin):
+    readonly_display_fields = {"payload": "display_payload"}
     list_display = (
         "id", "event", "channel", "status", "attempts", "manual_retries", "next_attempt_at",
         "response_status", "last_error", "updated_at",
@@ -614,7 +1610,24 @@ class DeliveryAdmin(ReadOnlyAdmin):
     list_filter = ("status", "channel")
     list_select_related = ("event", "channel")
     ordering = ("-created_at",)
-    actions = ("queue_failed_deliveries",)
+    actions = ("queue_failed_deliveries", "delete_selected")
+
+    @admin.display(description=Delivery._meta.get_field("payload").verbose_name)
+    def display_payload(self, obj):
+        payload = localize_json_timestamps(obj.payload, "discovered_at", "upstream_at")
+        if isinstance(payload, dict) and "details" in payload:
+            payload["details"] = localize_json_timestamps(payload["details"], "first_failed_at")
+        return self.display_json("payload", payload)
+
+    def get_deleted_objects(self, objs, request):
+        deleted, counts, permissions, protected = super().get_deleted_objects(objs, request)
+        deliveries = self.selected_for_deletion(objs).select_related("channel", "event__detection")
+        for delivery in deliveries:
+            if delivery.status in ACTIVE_STATUSES:
+                protected.append(f"{delivery}（投递仍待处理或重试）")
+            elif incident_is_active(delivery.event):
+                protected.append(f"{delivery}（故障周期仍在进行）")
+        return deleted, counts, permissions, protected
 
     def has_retry_permission(self, request):
         return request.user.has_perm("monitoring.retry_delivery") or request.user.has_perm("monitoring.change_delivery")

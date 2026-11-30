@@ -11,8 +11,10 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from .configuration import ALERT_FIELDS, reset_alert, task_status
+from .http_utils import release_notes_excerpt
 from .models import Delivery, Detection, MonitorTask, ObservedObject, UpdateEvent
 from .source_errors import SourceError
+from .sources import task_source
 
 
 logger = logging.getLogger(__name__)
@@ -84,8 +86,10 @@ def release_change(item, now, record, previous):
     if phase not in seen:
         if phase != "scheduled" and item.initialized_at is not None and "published" not in seen:
             kind = UpdateEvent.Type.RELEASE_PRERELEASED if phase == "prerelease" else UpdateEvent.Type.RELEASE_PUBLISHED
+            notes = release_notes_excerpt(record.get("release_notes"))
+            event_details = {**details, "release_notes": notes} if notes else details
             change = event(
-                item, now, kind, record["tag"], details=details,
+                item, now, kind, record["tag"], details=event_details,
                 url=record["url"], upstream_at=upstream_at,
             )
         seen.append(phase)
@@ -183,6 +187,35 @@ def store_versions(item, result, now):
     return {"version": next(iter(records)), "final_url": final_url}, events
 
 
+def store_registry_versions(item, result, now):
+    mode = result["mode"]
+    collection = mode == "new"
+    records = {record["key"] if collection else record["value"]: record for record in result["records"]}
+    tag = item.rules.get("tag", "")
+
+    def observe(item, now, record, previous):
+        value, url = record["value"], record["url"]
+        upstream_at = parse_datetime(record["upstream_at"]) if record.get("upstream_at") else None
+        details = {"mode": mode, "url": url}
+        if tag:
+            details["tag"] = tag
+        change = None
+        if item.initialized_at is not None:
+            if collection and previous is None:
+                kind = UpdateEvent.Type.TAG_CREATED if item.task.source == MonitorTask.Source.DOCKER else UpdateEvent.Type.VERSION_DISCOVERED
+                change = event(item, now, kind, value, details=details, url=url, upstream_at=upstream_at)
+            elif not collection and (old := item.last_value["current"]) != value:
+                kind = UpdateEvent.Type.IMAGE_DIGEST_CHANGED if mode == "digest" else UpdateEvent.Type.DIST_TAG_CHANGED
+                change = event(item, now, kind, value, old_value=old, details=details, url=url, upstream_at=upstream_at)
+        return value, details, upstream_at, change
+
+    events = store_observed(item, records, now, observe)
+    item.last_notice = "" if records else "无符合条件版本"
+    if collection:
+        return {"count": len(records), "sample": [record["value"] for record in islice(records.values(), 5)]}, events
+    return {"current": next(iter(records)), "tag": tag}, events
+
+
 def alert_event(item, now, event_type):
     return event(
         item, now, event_type, incident_id=item.incident_id,
@@ -210,6 +243,20 @@ def record_failure(item, now, error):
     return [alert_event(item, now, UpdateEvent.Type.SOURCE_FAILED)]
 
 
+def notification_payload(update, rules):
+    payload = update.webhook_payload()
+    if update.source == MonitorTask.Source.GITHUB and update.event_type in (
+        UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED,
+    ):
+        details = dict(payload["details"])
+        if not rules.get("notify_release_title", True):
+            details.pop("title", None)
+        if not rules.get("notify_release_notes", True):
+            details.pop("release_notes", None)
+        payload["details"] = details
+    return payload
+
+
 def persist_events(item, events):
     if not events:
         return
@@ -218,7 +265,7 @@ def persist_events(item, events):
     channels = list(bound.filter(enabled=True).values_list("pk", "target_revision"))
     deliveries = []
     for update in events:
-        payload = update.webhook_payload()
+        payload = notification_payload(update, item.rules)
         targets = channels
         if update.event_type == UpdateEvent.Type.SOURCE_RECOVERED:
             targets = Delivery.objects.filter(
@@ -251,7 +298,11 @@ def save_result(snapshot, result=None, *, error=None):
         persist_events(item, events)
         return len(events)
 
-    if item.kind == Detection.Kind.VERSION:
+    if item.task.is_registry_source:
+        item.last_value, events = store_registry_versions(item, result, now)
+        item.initialized_at = item.initialized_at or now
+        fields.append("last_notice")
+    elif item.kind == Detection.Kind.VERSION:
         item.last_value, events = store_versions(item, result, now)
         if result["versions"] or result["strategy"] == "all":
             item.initialized_at = item.initialized_at or now
@@ -302,26 +353,27 @@ def check_task(task_id, collector):
 
     retry_at = None
     executed = False
-    for item in detections:
-        try:
-            result = collector.scan(task, item)
-        except SourceError as error:
-            if error.retry_at is not None:
-                retry_at = max(retry_at, error.retry_at) if retry_at else error.retry_at
-            if error.skipped:
-                logger.info("task=%s detection=%s result=skipped category=%s", task.pk, item.kind, error.category)
-            elif save_result(item, error=error) is not None:
-                executed = True
-                logger.warning("task=%s detection=%s result=failed category=%s", task.pk, item.kind, error.category)
+    with task_source(collector, task) as source:
+        for item in detections:
+            try:
+                result = source.scan(task, item)
+            except SourceError as error:
+                if error.retry_at is not None:
+                    retry_at = max(retry_at, error.retry_at) if retry_at else error.retry_at
+                if error.skipped:
+                    logger.info("task=%s detection=%s result=skipped category=%s", task.pk, item.kind, error.category)
+                elif save_result(item, error=error) is not None:
+                    executed = True
+                    logger.warning("task=%s detection=%s result=failed category=%s", task.pk, item.kind, error.category)
+                else:
+                    logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
             else:
-                logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
-        else:
-            count = save_result(item, result)
-            if count is None:
-                logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
-            else:
-                executed = True
-                logger.info("task=%s detection=%s result=ok events=%s", task.pk, item.kind, count)
+                count = save_result(item, result)
+                if count is None:
+                    logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
+                else:
+                    executed = True
+                    logger.info("task=%s detection=%s result=ok events=%s", task.pk, item.kind, count)
 
     finish_check(task, retry_at, executed=executed)
 
@@ -347,33 +399,61 @@ def connection_preview(result):
     return preview
 
 
+def registry_preview(task, item, result=None, *, error=None):
+    result = result or (error.preview if error and error.preview else {})
+    records = result.get("records", [])
+    preview = {
+        "request_ok": error is None,
+        "target": task.repository,
+        "mode": result.get("mode", item.rules.get("mode", "new") if item else "new"),
+        "network": task.proxy.name if task.proxy_id else "直连",
+        "received": result.get("received", 0),
+        "eligible": len(records),
+        "excluded": result.get("excluded", {}),
+        "samples": [record["value"] for record in records[:10]],
+        "cached": result.get("cached", False),
+        "complete": result.get("complete", False),
+        "rate_limited": error is not None and error.category == "rate_limit",
+    }
+    if preview["mode"] != "new" and item:
+        preview["tag"] = item.rules.get("tag", "latest")
+        if records:
+            preview["current"] = records[0]["value"]
+    return preview
+
+
 def check_connection(task_id, collector):
     with transaction.atomic():
-        task = MonitorTask.objects.filter(pk=task_id, connection_requested_at__isnull=False).first()
+        task = MonitorTask.objects.select_related("proxy").filter(pk=task_id, connection_requested_at__isnull=False).first()
         if task is None:
             return
         items = list(task.detections.filter(enabled=True).order_by("pk"))
 
     errors = []
     preview = {}
-    if task.is_web_source:
-        item = next((item for item in items if item.kind == Detection.Kind.VERSION), None)
-        if item is None:
-            errors.append("任务缺少版本检测配置")
+    with task_source(collector, task) as source:
+        if task.uses_version_detection:
+            item = next((item for item in items if item.kind == Detection.Kind.VERSION), None)
+            if item is None:
+                errors.append("任务缺少版本检测配置")
+            else:
+                try:
+                    result = source.preview(task, item)
+                    preview = registry_preview(task, item, result) if task.is_registry_source else connection_preview(result)
+                except SourceError as error:
+                    preview = (
+                        registry_preview(task, item, error=error) if task.is_registry_source
+                        else connection_preview(error.preview or {"request_ok": False})
+                    )
+                    errors.append(f"[{error.category}] {error}")
         else:
-            try:
-                preview = connection_preview(collector.preview(task, item))
-            except SourceError as error:
-                preview = connection_preview(error.preview or {"request_ok": False})
-                errors.append(f"[{error.category}] {error}")
-    else:
-        for item in items or [Detection(kind=Detection.Kind.TAG)]:
-            try:
-                collector.scan(task, item)
-            except SourceError as error:
-                errors.append(f"{item.get_kind_display()} [{error.category}] {error}")
-                if error.retry_at is not None:
-                    break
+            for item in items or [Detection(kind=Detection.Kind.TAG)]:
+                try:
+                    source.scan(task, item)
+                except SourceError as error:
+                    errors.append(f"{item.get_kind_display()} [{error.category}] {error}")
+                    if error.retry_at is not None:
+                        break
     status = MonitorTask.ConnectionStatus
     changed = MonitorTask.objects.filter(
         pk=task_id,

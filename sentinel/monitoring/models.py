@@ -18,27 +18,34 @@ def channel_alias():
     return f"channel-{uuid.uuid4().hex[:16]}"
 
 
+def credential_alias():
+    return f"credential-{uuid.uuid4().hex}"
+
+
 class CredentialReference(models.Model):
     class Kind(models.TextChoices):
-        TOKEN = "token", "数据源 Token"
-        USERNAME = "username", "Git 用户名"
-        SSH_KEY = "ssh_key", "SSH 密钥路径"
+        TOKEN = "token", "API Token"
+        SSH_KEY = "ssh_key", "SSH密钥"
+        ACCOUNT = "account", "通用账号密码"
+        USERNAME = "username", "Git 用户名（旧版）"
         WEBHOOK = "webhook", "Webhook 地址"
         SIGNING_SECRET = "signing_secret", "飞书／Lark 签名密钥"
         BOT_TOKEN = "bot_token", "Telegram Bot Token"
 
-    alias = models.SlugField("别名", max_length=80, unique=True)
-    kind = models.CharField("用途", max_length=20, choices=Kind)
-    env_name = models.CharField("环境变量名", max_length=128, validators=[env_name])
+    name = models.CharField("名称", max_length=150, blank=True)
+    alias = models.SlugField("别名", max_length=80, unique=True, default=credential_alias, editable=False)
+    kind = models.CharField("类型", max_length=20, choices=Kind)
+    env_name = models.CharField("环境变量名", max_length=128, blank=True, editable=False, validators=[env_name])
+    encrypted_data = models.TextField(blank=True, editable=False)
     description = models.TextField("说明", blank=True)
 
     class Meta:
-        verbose_name = "凭据引用"
-        verbose_name_plural = "凭据引用"
+        verbose_name = "凭据"
+        verbose_name_plural = "凭据"
         ordering = ["alias"]
 
     def __str__(self):
-        return self.alias
+        return self.name or self.alias
 
 
 class WebhookChannel(models.Model):
@@ -50,6 +57,10 @@ class WebhookChannel(models.Model):
     name = models.CharField("名称", max_length=150)
     alias = models.SlugField("通道别名", max_length=80, unique=True, default=channel_alias)
     kind = models.CharField("通知类型", max_length=10, choices=Kind, default=Kind.WEBHOOK)
+    encrypted_webhook_url = models.TextField(blank=True, editable=False)
+    encrypted_signing_secret = models.TextField(blank=True, editable=False)
+    encrypted_bot_token = models.TextField(blank=True, editable=False)
+    direct_webhook_config = models.BooleanField(default=False, editable=False)
     url_env = models.CharField("地址环境变量", max_length=128, blank=True, validators=[env_name])
     url_credential = models.ForeignKey(
         CredentialReference, verbose_name="地址凭据", null=True, blank=True, on_delete=models.PROTECT,
@@ -70,6 +81,7 @@ class WebhookChannel(models.Model):
     message_thread_id = models.PositiveIntegerField("Telegram 话题 ID", null=True, blank=True, validators=[MinValueValidator(1)])
     target_revision = models.PositiveIntegerField(default=0)
     enabled = models.BooleanField("启用", default=True)
+    is_default = models.BooleanField("全局默认通知通道", default=False, editable=False)
     created_at = models.DateTimeField("创建时间", auto_now_add=True)
     updated_at = models.DateTimeField("更新时间", auto_now=True)
 
@@ -77,6 +89,14 @@ class WebhookChannel(models.Model):
         verbose_name = "通知通道"
         verbose_name_plural = "通知通道"
         ordering = ["name", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["is_default"], condition=models.Q(is_default=True), name="monitor_unique_default_channel",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(is_default=False) | models.Q(enabled=True), name="monitor_default_channel_enabled",
+            ),
+        ]
 
     def __str__(self):
         return self.name
@@ -84,11 +104,19 @@ class WebhookChannel(models.Model):
 
 class MonitorTask(models.Model):
     class Source(models.TextChoices):
-        GITHUB = "github", "GitHub API"
-        GITLAB = "gitlab", "GitLab API"
-        GIT = "git", "通用 Git"
+        GITHUB = "github", "Github"
+        GITLAB = "gitlab", "Gitlab"
+        GIT = "git", "通用Git"
         WEB = "web", "官网页面正则"
-        DIRECTORY = "directory", "HTTP 下载目录"
+        DIRECTORY = "directory", "HTTP下载目录"
+        DOCKER = "docker", "Docker Hub"
+        PYPI = "pypi", "PyPI"
+        NPM = "npm", "npm"
+        MAVEN = "maven", "Maven Central"
+
+    class RegistryAuth(models.TextChoices):
+        ANONYMOUS = "anonymous", "匿名访问"
+        TOKEN = "token", "令牌认证"
 
     class GitAuth(models.TextChoices):
         ANONYMOUS = "anonymous", "匿名 HTTPS"
@@ -119,6 +147,12 @@ class MonitorTask(models.Model):
     gitlab_project = models.CharField("GitLab 项目标识", max_length=512, blank=True)
     git_remote_url = models.CharField("Git 远程仓库地址", max_length=2048, blank=True)
     web_url = models.CharField("页面或目录 URL", max_length=2048, blank=True)
+    registry_target = models.CharField("包或镜像仓库", max_length=512, blank=True)
+    maven_group = models.CharField("groupId", max_length=512, blank=True)
+    registry_url = models.CharField("Registry 地址", max_length=2048, blank=True)
+    registry_auth = models.CharField("仓库认证方式", max_length=10, choices=RegistryAuth, default=RegistryAuth.ANONYMOUS)
+    registry_username = models.CharField("Docker Hub 用户名", max_length=128, blank=True)
+    registry_token_encrypted = models.TextField(blank=True, editable=False)
     git_auth = models.CharField("通用 Git 认证", max_length=12, choices=GitAuth, default=GitAuth.ANONYMOUS)
     git_username_env = models.CharField("Git 用户名环境变量", max_length=128, blank=True, validators=[env_name])
     ssh_key_env = models.CharField("SSH 密钥文件环境变量", max_length=128, blank=True, validators=[env_name])
@@ -127,6 +161,10 @@ class MonitorTask(models.Model):
         "检查间隔（分钟）",
         default=15,
         validators=[MinValueValidator(1), MaxValueValidator(525600)],
+    )
+    proxy = models.ForeignKey(
+        "system_settings.ProxyServer", verbose_name="代理", null=True, blank=True,
+        on_delete=models.PROTECT, related_name="tasks",
     )
     token_env = models.CharField("Token 环境变量", max_length=128, blank=True, validators=[env_name])
     token_credential = models.ForeignKey(
@@ -173,9 +211,23 @@ class MonitorTask(models.Model):
         return self.source in (self.Source.WEB, self.Source.DIRECTORY)
 
     @property
+    def is_registry_source(self):
+        return self.source in (self.Source.DOCKER, self.Source.PYPI, self.Source.NPM, self.Source.MAVEN)
+
+    @property
+    def uses_version_detection(self):
+        return self.is_web_source or self.is_registry_source
+
+    @property
+    def github_repository_url(self):
+        return f"https://github.com/{self.owner}/{self.repo}" if self.owner and self.repo else ""
+
+    @property
     def repository(self):
         if self.is_web_source:
             return self.web_url
+        if self.is_registry_source:
+            return f"{self.maven_group}:{self.registry_target}" if self.source == self.Source.MAVEN else self.registry_target
         if self.source == self.Source.GITLAB:
             return f"{self.gitlab_api_url}/projects/{quote(self.gitlab_project, safe='')}"
         if self.source == self.Source.GIT:
@@ -274,6 +326,8 @@ class UpdateEvent(models.Model):
         TAG_TARGET_CHANGED = "tag_target_changed", "标签目标变化"
         VERSION_CHANGED = "version_changed", "当前版本变化"
         VERSION_DISCOVERED = "version_discovered", "发现版本"
+        DIST_TAG_CHANGED = "dist_tag_changed", "npm dist-tag 指向变化"
+        IMAGE_DIGEST_CHANGED = "image_digest_changed", "镜像摘要变化"
         SOURCE_FAILED = "source_failed", "运行故障"
         SOURCE_RECOVERED = "source_recovered", "运行恢复"
 

@@ -1,5 +1,27 @@
 # 验证状态
 
+## 镜像和包仓库数据源
+
+2026-11-26 新增 Docker Hub、PyPI、npm 和 Maven Central。四种来源沿用 Version 检测项。Docker Hub 可以发现新 Tag 或比较指定 Tag 的顶层摘要。npm 可以发现新版本或比较 dist-tag 的实际指向。PyPI 和 Maven Central 按符合规则的版本集合检测新增。
+
+### 迁移和定向验证
+
+在隔离 SQLite 中从 `monitoring.0009_proxy_configuration` 升级到 `0010_registry_sources`。验证保留原任务、检测项、观测对象、基线、队列时间、连接预览、条件缓存、事件 UUID、通知绑定及已发送、待发和待重试投递。63 项定向用例和相关回归通过，Django 检查和迁移一致性检查通过。
+
+- Docker 适配测试覆盖认证挑战与令牌刷新、完整分页、失败时保留状态、条件请求、顶层摘要和限流。
+- PyPI、npm 和 Maven 适配测试覆盖 PyPI 同版发行文件归并、撤回和预发布、npm scoped 路径、SemVer 和 dist-tag、Maven 命名空间及 SNAPSHOT 过滤。
+- 流程与后台测试覆盖首次静默、空基线、指针回退、缓存和预览隔离、按来源校验及导入后暂停。普通任务 JSON 需补填 Docker PAT 或 npm Token，加密备份还原已保存的令牌。
+- Chromium 验证四种来源新增、编辑、模式与认证切换及错误回显。公共表单值保留，Docker 和 npm 测试令牌加密入库，授权编辑时显示原值。
+- wheel 和 sdist 均通过 `twine check`。在源码目录外安装 wheel，成功运行迁移、系统检查并打开包含四个来源的 Admin 新建页。
+
+### 综合冒烟和外部联调
+
+在临时 SQLite 上启动实际 Django Web 与 worker。六种检测配置经本地认证 HTTPS 代理访问受控仓库，其中 Docker Registry、令牌服务和后续分页均经过代理。六项首次检查静默建基线。通过后台排队预览，无正式状态或观测变动。更新样本后本地 Webhook 收到六条事件，重复检查未增加投递。随后 Docker 摘要和 npm dist-tag 回退，各追加一条投递。共收到八条本地 HTTP POST。
+
+使用真实 `check_monitor --task-id` 验证经代理静默建立 npm dist-tag 基线和检测后续变更。已选代理返回 407 或停用时，worker 报错、保留基线，仍可直连的受控 Registry 未收到新增请求。
+
+用生产采集入口执行匿名只读预览。Docker Hub `library/hello-world` Tag 和 `library/nginx:latest` 顶层摘要、PyPI `requests`、npm `lodash` 与 `@babel/core`、Maven Central `org.apache.commons:commons-lang3` 均成功。真实私有 Docker PAT、npm Token 和第三方兼容 Registry 尚未联调。认证和兼容 Registry 的代码路径使用本地样本验证。未下载发行文件，未调用真实通知通道。
+
 ## 第四阶段
 
 2026-11-25 完成第四阶段实现和本地验收。通用 Webhook、飞书／Lark 和 Telegram 共用投递队列。新增凭据别名、运维和只读角色、持久化故障周期、运行概览，以及仅新增的任务配置 JSON 导入导出。

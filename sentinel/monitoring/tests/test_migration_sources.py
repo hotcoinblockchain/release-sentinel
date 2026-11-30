@@ -22,7 +22,7 @@ def old_digest(parts):
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
 class ExistingGitHubMigrationTests(TransactionTestCase):
     before = ("monitoring", "0001_initial")
-    after = ("monitoring", "0004_operations")
+    after = ("monitoring", "0010_registry_sources")
 
     def test_upgrade_preserves_github_business_state_and_conditional_cache(self):
         self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))
@@ -114,11 +114,17 @@ class ExistingGitHubMigrationTests(TransactionTestCase):
 
         def github_response(request):
             conditionals.append(request.headers.get("If-None-Match"))
+            if request.url.path.endswith("/releases"):
+                # Release notes use the existing versioned cache key and refresh the legacy payload once.
+                return httpx.Response(200, json=[{
+                    "id": release["id"], "tag_name": release["tag"], "draft": False, "prerelease": False,
+                    "body": "Release notes",
+                }])
             return httpx.Response(304)
 
         with httpx.Client(transport=httpx.MockTransport(github_response)) as client:
             check_task(upgraded.pk, GitHubClient(client))
-        self.assertCountEqual(conditionals, ['"old-commit"', '"old-release"', '"old-tag"'])
+        self.assertCountEqual(conditionals, ['"old-commit"', None, '"old-tag"'])
         self.assertEqual(UpdateEvent.objects.count(), 1)
         self.assertEqual(set(ObservedObject.objects.values_list("pk", flat=True)),
                          {row[1] for row in original.values()})

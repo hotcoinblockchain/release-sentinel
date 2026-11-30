@@ -11,10 +11,11 @@ from .credentials import credential_environment_name, resolve_environment
 from .http_cache import cache_key, fetch_cached
 from .http_utils import date_field as _date
 from .http_utils import object_payload as _object
-from .http_utils import retry_after_at, unix_timestamp
+from .http_utils import release_notes_excerpt, retry_after_at, unix_timestamp
 from .http_utils import text_field as _text
 from .models import CredentialReference, Detection, GitHubThrottle
 from .source_errors import SourceError as GitHubError
+from .source_http import PROXY_AUTHENTICATION_ERROR, PROXY_CONNECTION_ERROR
 
 
 API_HOST = "api.github.com"
@@ -30,10 +31,14 @@ def rate_limit_until() -> datetime | None:
 
 def _credentials(task):
     credential = {"kind": CredentialReference.Kind.TOKEN, "purpose": "GitHub token"}
-    name = credential_environment_name(task.token_credential, task.token_env, **credential)
-    token = resolve_environment(None, name, required=False, **credential)
+    reference = task.token_credential
+    token = resolve_environment(reference, task.token_env, required=reference is not None, **credential)
     if not token.isascii() or any(not 33 <= ord(character) <= 126 for character in token):
-        raise GitHubError("configuration", "GitHub token environment variable has an invalid value")
+        raise GitHubError("configuration", "GitHub token has an invalid value")
+    name = (
+        ["managed", reference.pk] if reference is not None and reference.encrypted_data
+        else credential_environment_name(reference, task.token_env, **credential)
+    )
     identity = cache_key([name, token, task.auth_scope])
     return token, identity
 
@@ -67,6 +72,7 @@ def _release_record(record, cached):
         "draft": draft,
         "prerelease": prerelease,
         "upstream_at": _date(record.get("upstream_at" if cached else "published_at")),
+        "release_notes": release_notes_excerpt(record.get("release_notes" if cached else "body")),
     }
 
 
@@ -135,7 +141,8 @@ class GitHubClient:
         self.monotonic = monotonic
         self.last_started = None
 
-    def scan(self, task, detection):
+    def scan(self, task, detection, *, http=None):
+        http = self.client if http is None else http
         self._check_rate_limit(skipped=True)
         token, identity = _credentials(task)
         owner = quote(task.owner, safe="")
@@ -144,7 +151,7 @@ class GitHubClient:
         kind = detection.kind
         if kind == Detection.Kind.COMMIT:
             ref = quote(f"heads/{detection.rules['branch']}", safe="")
-            payload, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity)
+            payload, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity, http)
             return payload
 
         endpoint = "releases" if kind == Detection.Kind.RELEASE else "tags"
@@ -158,7 +165,7 @@ class GitHubClient:
                 raise GitHubError("pagination", "GitHub list scan incomplete: repeated page URL")
             visited_urls.add(url)
             try:
-                page, url = self._fetch(httpx.URL(url), kind, token, identity)
+                page, url = self._fetch(httpx.URL(url), kind, token, identity, http)
             except GitHubError as exc:
                 raise GitHubError(
                     exc.category,
@@ -176,11 +183,14 @@ class GitHubClient:
                 return records
         raise GitHubError("pagination", f"GitHub list scan incomplete: more than {settings.GITHUB_MAX_PAGES} pages")
 
-    def _fetch(self, url, kind, token, identity):
+    def _fetch(self, url, kind, token, identity, http):
         paginated = kind != Detection.Kind.COMMIT
+        cache_identity = [str(url), ACCEPT, API_VERSION, identity]
+        if kind == Detection.Kind.RELEASE:
+            cache_identity.append("release-notes-v1")
         return fetch_cached(
-            url, cache_key([str(url), ACCEPT, API_VERSION, identity]),
-            request=partial(self._request, url, token),
+            url, cache_key(cache_identity),
+            request=partial(self._request, http, url, token),
             parse=partial(_parse_payload, kind),
             source="GitHub",
             now=self.now,
@@ -194,7 +204,7 @@ class GitHubClient:
         if blocked_until and blocked_until > self.now():
             raise GitHubError("rate_limit", "GitHub requests are deferred by a rate limit", blocked_until, skipped=skipped)
 
-    def _request(self, url, token, conditional):
+    def _request(self, http, url, token, conditional):
         self._check_rate_limit()
         if self.last_started is not None:
             wait = settings.GITHUB_MIN_REQUEST_INTERVAL - (self.monotonic() - self.last_started)
@@ -205,7 +215,9 @@ class GitHubClient:
             headers["Authorization"] = f"Bearer {token}"
         self.last_started = self.monotonic()
         try:
-            response = self.client.get(url, headers=headers, timeout=settings.GITHUB_TIMEOUT, follow_redirects=False)
+            response = http.get(url, headers=headers, timeout=settings.GITHUB_TIMEOUT, follow_redirects=False)
+        except httpx.ProxyError:
+            raise GitHubError("proxy", PROXY_CONNECTION_ERROR) from None
         except httpx.TimeoutException as exc:
             raise GitHubError("network", "GitHub request timed out") from exc
         except httpx.RequestError as exc:
@@ -215,6 +227,8 @@ class GitHubClient:
 
     def _check_status(self, response):
         status = response.status_code
+        if status == 407:
+            raise GitHubError("proxy", PROXY_AUTHENTICATION_ERROR)
         remaining = response.headers.get("x-ratelimit-remaining")
         retry_after = response.headers.get("retry-after")
         limited = status == 429 or (

@@ -25,7 +25,7 @@ class MonitoringAdminTests(TestCase):
         }), add_url)
 
         task_data = {
-            "name": "Monitor project", "software_group": "Tools", "owner": "octocat", "repo": "project",
+            "name": "Monitor project", "software_group": "Tools", "github_url": "https://github.com/octocat/project",
             "enabled": "on", "interval_minutes": "15", "checks": ["commit", "release", "tag"],
             "include_prereleases": "on", "tag_include": "v*", "tag_exclude": "*-test",
             "channels": [self.channel.pk], "status": "ok",

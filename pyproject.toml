@@ -10,9 +10,11 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "Django>=5.2,<5.3",
-    "httpx>=0.28,<0.29",
+    "cryptography>=46",
+    "httpx[socks]>=0.28,<0.29",
     "packaging>=24.2,<27",
     "regex>=2024.11.6",
+    "tzlocal>=5,<6",
 ]
 
 [tool.setuptools.packages.find]
@@ -20,3 +22,4 @@ include = ["sentinel*"]
 
 [tool.setuptools.package-data]
 "sentinel.monitoring" = ["templates/**/*.html"]
+"sentinel.system_settings" = ["templates/**/*.html"]

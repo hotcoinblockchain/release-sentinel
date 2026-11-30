@@ -3,11 +3,12 @@ from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
 
+from cryptography.fernet import Fernet
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -109,14 +110,10 @@ class OperationsAdminTests(TestCase):
         self.assertEqual(self.detection.initialized_at, self.checked_at)
         self.assertEqual(Delivery.objects.count(), 1)
 
-    def test_admin_saves_credential_refs_without_environment_and_checks_types(self):
+    def test_admin_can_bind_legacy_credential_refs_and_checks_types(self):
         self.client.force_login(self.admin)
-        add_url = reverse("admin:monitoring_credentialreference_add")
-        list_url = reverse("admin:monitoring_credentialreference_changelist")
         token_env = "RELEASE_SENTINEL_UNSET_ADMIN_X_TEST"
-        data = {"alias": "project-token", "kind": "token", "env_name": token_env}
-        self.assertRedirects(self.client.post(add_url, data), list_url)
-        token = CredentialReference.objects.get(alias="project-token")
+        token = CredentialReference.objects.create(alias="project-token", kind="token", env_name=token_env)
         username = CredentialReference.objects.create(alias="project-user", kind="username", env_name="ADMIN_GIT_USER")
         task_add = reverse("admin:monitoring_monitortask_add")
         task = {
@@ -135,18 +132,36 @@ class OperationsAdminTests(TestCase):
         self.assertEqual(saved.failure_threshold, 4)
         with patch.dict("os.environ", {token_env: "server-only-test-secret"}):
             page = self.client.get(reverse("admin:monitoring_credentialreference_change", args=[token.pk]))
-            self.assertContains(page, token_env)
-            self.assertNotContains(page, "server-only-test-secret")
+            self.assertNotContains(page, token_env)
+            self.assertContains(page, "server-only-test-secret")
         self.client.post(reverse("admin:monitoring_credentialreference_delete", args=[token.pk]), {"post": "yes"})
         self.assertTrue(CredentialReference.objects.filter(pk=token.pk).exists())
 
+    def test_git_https_can_use_a_single_account_credential(self):
+        self.client.force_login(self.admin)
+        account = CredentialReference.objects.create(name="Git account", kind=CredentialReference.Kind.ACCOUNT)
+        data = {
+            "name": "Remote project", "source": "git", "git_auth": "https_token", "interval_minutes": 15,
+            "git_remote_url": "https://git.example.org/team/project.git", "checks": ["tag"],
+            "git_username_credential": account.pk,
+        }
+        self.assertRedirects(
+            self.client.post(reverse("admin:monitoring_monitortask_add"), data),
+            reverse("admin:monitoring_monitortask_changelist"),
+        )
+        saved = MonitorTask.objects.get(name="Remote project")
+        self.assertEqual(saved.git_username_credential, account)
+        self.assertIsNone(saved.token_credential)
+        self.assertEqual(saved.token_env, "")
+
+    @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
     def test_channel_validates_telegram_and_blocks_outstanding_target_edits(self):
         self.client.force_login(self.admin)
         token = CredentialReference.objects.create(alias="telegram-bot", kind="bot_token", env_name="UNSET_BOT_FOR_TEST")
         add_url = reverse("admin:monitoring_webhookchannel_add")
         list_url = reverse("admin:monitoring_webhookchannel_changelist")
         data = {
-            "name": "Telegram test", "alias": "telegram-test", "kind": "telegram", "bot_token_credential": token.pk,
+            "name": "Telegram test", "alias": "telegram-test", "kind": "telegram", "bot_token": "123456:fixture-bot-token",
             "chat_id": "-1001234567890", "message_thread_id": "8",
         }
         invalid = self.client.post(add_url, {**data, "chat_id": "invalid", "message_thread_id": "0"})
@@ -165,10 +180,9 @@ class OperationsAdminTests(TestCase):
         response = self.client.post(edit, {**data, "chat_id": "@different_room"})
         self.assertContains(response, "处理完成后才能修改通知类型或目标")
         edit_credential = reverse("admin:monitoring_credentialreference_change", args=[token.pk])
-        response = self.client.post(edit_credential, {
-            "alias": token.alias, "kind": token.kind, "env_name": "DIFFERENT_TELEGRAM_VAR",
+        self.client.post(edit_credential, {
+            "name": "Legacy Telegram", "kind": token.kind, "env_name": "DIFFERENT_TELEGRAM_VAR",
         })
-        self.assertContains(response, "处理完成后才能修改环境变量名")
         token.refresh_from_db()
         channel.refresh_from_db()
         self.assertEqual(token.env_name, "UNSET_BOT_FOR_TEST")

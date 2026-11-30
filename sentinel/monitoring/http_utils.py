@@ -5,6 +5,9 @@ from django.utils import timezone as django_timezone
 from django.utils.dateparse import parse_datetime
 
 
+RELEASE_NOTES_LIMIT = 256
+
+
 def object_payload(value):
     if not isinstance(value, dict):
         raise ValueError("Expected an object")
@@ -17,6 +20,16 @@ def text_field(value, *, required=False):
     if not isinstance(value, str) or (required and not value.strip()):
         raise ValueError("Invalid text field")
     return value
+
+
+def release_notes_excerpt(value):
+    if not isinstance(value, str):
+        return ""
+    notes = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(notes) > RELEASE_NOTES_LIMIT:
+        notes = f"{notes[:RELEASE_NOTES_LIMIT]}…"
+    # JSON can contain escaped lone surrogates, which the card cannot send as UTF-8.
+    return notes.encode("utf-8", errors="replace").decode("utf-8")
 
 
 def date_field(value):

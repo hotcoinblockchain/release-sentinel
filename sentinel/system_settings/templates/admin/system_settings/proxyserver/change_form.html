@@ -1,0 +1,22 @@
+{% extends "admin/change_form.html" %}
+
+{% block admin_change_form_document_ready %}
+  {{ block.super }}
+  <script>
+    (() => {
+      const auth = document.getElementById("id_auth");
+      const fields = document.querySelector(".proxy-auth-fields");
+      if (!auth || !fields) return;
+
+      function update() {
+        const show = auth.value === "password";
+        fields.classList.toggle("hidden", !show);
+        fields.disabled = !show;
+      }
+
+      auth.addEventListener("change", update);
+      window.addEventListener("pageshow", update);
+      update();
+    })();
+  </script>
+{% endblock %}

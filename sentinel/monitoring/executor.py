@@ -12,6 +12,7 @@ from django.utils import timezone
 from .checking import check_connection, check_task
 from .delivery import process_due
 from .github import rate_limit_until
+from .history_retention import cleanup_history
 from .models import GitLabThrottle, MonitorTask, WorkerHeartbeat
 
 
@@ -84,4 +85,5 @@ def run_cycle(collector, webhook: httpx.Client) -> None:
             WorkerHeartbeat.objects.filter(pk=1).update(last_check_at=timezone.now())
 
     process_due(webhook, settings.DELIVERY_BATCH_SIZE)
+    cleanup_history()
     WorkerHeartbeat.objects.filter(pk=1).update(last_seen_at=timezone.now())
