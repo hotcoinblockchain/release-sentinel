@@ -1,0 +1,36 @@
+x-sentinel: &sentinel
+  image: release-sentinel:local
+  init: true
+  restart: unless-stopped
+  environment:
+    SENTINEL_SECRET_KEY: "${SENTINEL_SECRET_KEY:?Set SENTINEL_SECRET_KEY in .env}"
+    SENTINEL_CREDENTIAL_KEY: "${SENTINEL_CREDENTIAL_KEY:?Set SENTINEL_CREDENTIAL_KEY in .env}"
+    TZ: "${TZ:-UTC}"
+  volumes:
+    - data:/data
+
+services:
+  web:
+    <<: *sentinel
+    build: .
+    pull_policy: build
+    ports:
+      - "127.0.0.1:${SENTINEL_PORT:-8080}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/admin/login/', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 20s
+
+  worker:
+    <<: *sentinel
+    pull_policy: never
+    command: ["python", "manage.py", "monitor_worker"]
+    depends_on:
+      web:
+        condition: service_healthy
+        restart: true
+
+volumes:
+  data:

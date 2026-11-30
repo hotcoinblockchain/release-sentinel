@@ -35,6 +35,36 @@ python manage.py check_monitor --task-id 1
 
 两个入口共用数据库旁的 `<数据库文件名>.executor.lock`。worker 已运行时，请使用后台排队检查。执行器退出时由操作系统释放文件锁。
 
+### 使用 Docker Compose
+
+Compose 在同一镜像上运行 Web 和 Worker。Web 启动时迁移数据库并初始化权限组，健康检查通过后 Worker 启动。SQLite 数据保存在两者共用的 `data` 命名卷中。首次在仓库根目录执行以下命令生成 `.env`。
+
+```bash
+(
+  umask 077
+  python3 - <<'PY'
+import base64
+import secrets
+
+with open(".env", "x", encoding="utf-8") as config:
+    config.write(f"SENTINEL_SECRET_KEY={secrets.token_urlsafe(48)}\n")
+    key = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
+    config.write(f"SENTINEL_CREDENTIAL_KEY={key}\n")
+PY
+)
+```
+
+后续启动使用同一份 `.env`，保留其中的密钥。可在文件中设置 `SENTINEL_PORT` 修改宿主机端口，或通过 `TZ=Asia/Singapore` 设置容器时区。
+
+```bash
+docker compose up -d --build --wait
+docker compose exec web python manage.py createsuperuser
+```
+
+用刚创建的账号登录。Compose 默认在宿主机的回环地址提供 Django 本地服务。[Docker 后台](http://127.0.0.1:8080/admin/)
+
+`docker compose logs -f web worker` 查看日志。使用 `docker compose down` 停止服务并保留数据库卷。
+
 ### 升级已有数据库
 
 先停止使用旧代码的 Web、worker 和正在执行的单次检查。在仓库根目录激活原虚拟环境，并设置与原进程相同的 `SENTINEL_DB_PATH`。备份 SQLite 数据库后，用新代码执行迁移，再启动新版 Web 和 worker。原有任务、基线、历史、排队记录及可用缓存随数据库保留。
