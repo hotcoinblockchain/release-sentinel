@@ -1,90 +1,158 @@
 {% extends "admin/base_site.html" %}
-
-{% block breadcrumbs %}
-<div class="breadcrumbs">
-  <a href="{% url 'admin:index' %}">首页</a> ›
-  <a href="{% url 'admin:monitoring_monitortask_changelist' %}">监控任务</a> › 运行概览
-</div>
-{% endblock %}
+{% load unfold %}
 
 {% block content %}
-<div id="content-main">
-  <div class="module">
-    <h2>任务与投递</h2>
-    <table>
-      <thead><tr><th scope="col">启用任务</th><th scope="col">暂停任务</th><th scope="col">尚未检查</th><th scope="col">待投递</th><th scope="col">等待重试</th><th scope="col">最终失败</th></tr></thead>
-      <tbody><tr><td>{{ task_counts.active_count }}</td><td>{{ task_counts.paused_count }}</td><td>{{ task_counts.never_checked }}</td><td>{{ delivery_counts.pending }}</td><td>{{ delivery_counts.retry }}</td><td>{{ delivery_counts.failed }}</td></tr></tbody>
-    </table>
-    <p><a href="{% url 'admin:monitoring_delivery_changelist' %}">查看投递记录</a></p>
+<div id="content-main" class="flex flex-col gap-6">
+  <h1 class="font-semibold text-2xl text-important">{{ title }}</h1>
+
+  <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+    {% for metric in overview_metrics %}
+      {% component "unfold/components/card.html" with href=metric.url size="md" %}
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <p class="text-sm font-medium text-subtle">{{ metric.label }}</p>
+            <p class="mt-1 font-semibold text-2xl text-important">{{ metric.value }}</p>
+          </div>
+          <span class="material-symbols-outlined {% if metric.value and metric.icon == 'error' %}text-red-600 dark:text-red-400{% elif metric.value and metric.icon == 'warning' %}text-orange-700 dark:text-orange-400{% else %}text-primary-600 dark:text-primary-400{% endif %}" aria-hidden="true">{{ metric.icon }}</span>
+        </div>
+      {% endcomponent %}
+    {% endfor %}
   </div>
 
-  <div class="module">
-    <h2>Worker 心跳</h2>
-    {% if heartbeat %}
-      <p>{% if heartbeat_stale %}心跳已过期{% else %}心跳有效{% endif %} · {{ heartbeat.last_seen_at|date:"Y-m-d H:i:s T" }}</p>
-    {% else %}
-      <p>尚未收到心跳</p>
-    {% endif %}
+  {% url 'admin:monitoring_workerheartbeat_changelist' as heartbeat_url %}
+  {% component "unfold/components/card.html" with href=heartbeat_url size="md" %}
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-3">
+        <h2 class="font-semibold text-important">Worker 心跳</h2>
+        {% if not heartbeat %}
+          {% component "unfold/helpers/label.html" with text="尚未收到心跳" %}{% endcomponent %}
+        {% elif heartbeat_stale %}
+          {% component "unfold/helpers/label.html" with text="心跳已过期" variant="warning" %}{% endcomponent %}
+        {% else %}
+          {% component "unfold/helpers/label.html" with text="心跳有效" variant="success" %}{% endcomponent %}
+        {% endif %}
+      </div>
+      {% if heartbeat %}
+        <p class="text-sm text-subtle">最近心跳 {{ heartbeat.last_seen_at|date:"Y-m-d H:i:s T" }}</p>
+      {% endif %}
+    </div>
+  {% endcomponent %}
+
+  <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+    {% url 'admin:monitoring_updateevent_changelist' as events_url %}
+    {% capture as events_action silent %}
+      {% component "unfold/components/button.html" with href=events_url variant="ghost" size="sm" %}事件记录{% endcomponent %}
+    {% endcapture %}
+    {% component "unfold/components/card.html" with title="最近事件" action=events_action %}
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm text-left">
+          <thead class="text-important">
+            <tr><th class="pb-2 pr-3" scope="col">任务</th><th class="pb-2 pr-3" scope="col">事件</th><th class="pb-2 whitespace-nowrap" scope="col">发现时间</th></tr>
+          </thead>
+          <tbody>
+            {% for event in latest_events %}
+              <tr class="border-t border-base-200 dark:border-base-800">
+                <td class="py-2 pr-3"><a class="font-medium text-primary-600 dark:text-primary-400" href="{% url 'admin:monitoring_updateevent_change' event.pk %}">{{ event.task_name }}</a></td>
+                <td class="py-2 pr-3">{{ event.get_event_type_display }}</td>
+                <td class="py-2 whitespace-nowrap">{{ event.discovered_at|date:"m-d H:i" }}</td>
+              </tr>
+            {% empty %}
+              <tr><td class="py-2 text-subtle" colspan="3">暂无事件</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endcomponent %}
+
+    {% capture as attention_action silent %}
+      {% component "unfold/components/button.html" with href=exception_tasks_url variant="ghost" size="sm" %}异常任务{% endcomponent %}
+    {% endcapture %}
+    {% component "unfold/components/card.html" with title="需要关注的异常" action=attention_action %}
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm text-left">
+          <thead class="text-important">
+            <tr><th class="pb-2 pr-3" scope="col">检测项</th><th class="pb-2 pr-3 whitespace-nowrap" scope="col">连续失败</th><th class="pb-2" scope="col">当前错误</th></tr>
+          </thead>
+          <tbody>
+            {% for item in attention %}
+              <tr class="border-t border-base-200 dark:border-base-800">
+                <td class="py-2 pr-3"><a class="font-medium text-primary-600 dark:text-primary-400" href="{% url 'admin:monitoring_detection_change' item.pk %}">{{ item.task }} · {{ item.get_kind_display }}</a></td>
+                <td class="py-2 pr-3">{{ item.consecutive_failures }}</td>
+                <td class="py-2" title="{{ item.last_error }}">{{ item.last_error|default:"—"|truncatechars:80 }}</td>
+              </tr>
+            {% empty %}
+              <tr><td class="py-2 text-subtle" colspan="3">暂无异常</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endcomponent %}
   </div>
 
-  <div class="module">
-    <h2>检测项</h2>
-    <table>
-      <thead><tr><th scope="col">任务</th><th scope="col">检测项</th><th scope="col">状态</th><th scope="col">最近成功</th><th scope="col">连续失败</th><th scope="col">当前错误</th><th scope="col">当前故障周期</th></tr></thead>
-      <tbody>
-        {% for item in detections %}
-          <tr>
-            <td><a href="{% url 'admin:monitoring_monitortask_change' item.task_id %}">{{ item.task }}</a></td>
-            <td><a href="{% url 'admin:monitoring_detection_change' item.pk %}">{{ item.get_kind_display }}</a></td>
-            <td>{{ item.display_status }}</td><td>{{ item.last_success_at|date:"Y-m-d H:i:s T"|default:"—" }}</td>
-            <td>{{ item.consecutive_failures }}</td><td>{{ item.last_error|default:"—" }}</td><td>{{ item.incident_id|default:"—" }}</td>
-          </tr>
-        {% empty %}
-          <tr><td colspan="7">暂无检测项</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    {% if detection_page.has_other_pages %}
-      <p class="paginator">
-        {% if detection_page.has_previous %}<a href="?page={{ detection_page.previous_page_number }}">上一页</a>{% endif %}
-        {{ detection_page.number }} / {{ detection_page.paginator.num_pages }}
-        {% if detection_page.has_next %}<a href="?page={{ detection_page.next_page_number }}">下一页</a>{% endif %}
-      </p>
-    {% endif %}
-  </div>
+  {% component "unfold/components/card.html" with size="md" %}
+    <details{% if detection_page.has_other_pages and request.GET.page %} open{% endif %}>
+      <summary class="cursor-pointer font-semibold text-important">检测项</summary>
+      <p class="mt-2 text-sm text-subtle">尚未检查 {{ task_counts.never_checked }} 个任务</p>
+      <div class="mt-3 overflow-x-auto">
+        <table class="w-full text-sm text-left">
+          <thead class="text-important">
+            <tr><th scope="col">任务</th><th scope="col">检测项</th><th scope="col">状态</th><th scope="col">最近成功</th><th scope="col">连续失败</th><th scope="col">当前错误</th><th scope="col">当前故障周期</th></tr>
+          </thead>
+          <tbody>
+            {% for item in detections %}
+              <tr class="border-t border-base-200 dark:border-base-800">
+                <td class="py-2 pr-3"><a class="text-primary-600 dark:text-primary-400" href="{% url 'admin:monitoring_monitortask_change' item.task_id %}">{{ item.task }}</a></td>
+                <td class="py-2 pr-3"><a class="text-primary-600 dark:text-primary-400" href="{% url 'admin:monitoring_detection_change' item.pk %}">{{ item.get_kind_display }}</a></td>
+                <td class="py-2 pr-3 whitespace-nowrap">{{ item.display_status }}</td>
+                <td class="py-2 pr-3 whitespace-nowrap">{{ item.last_success_at|date:"Y-m-d H:i:s T"|default:"—" }}</td>
+                <td class="py-2 pr-3">{{ item.consecutive_failures }}</td>
+                <td class="py-2 pr-3">{{ item.last_error|default:"—" }}</td>
+                <td class="py-2">{{ item.incident_id|default:"—" }}</td>
+              </tr>
+            {% empty %}
+              <tr><td class="py-2 text-subtle" colspan="7">暂无检测项</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if detection_page.has_other_pages %}
+        <div class="mt-3 flex items-center gap-3 text-sm">
+          {% if detection_page.has_previous %}<a class="text-primary-600 dark:text-primary-400" href="?page={{ detection_page.previous_page_number }}">上一页</a>{% endif %}
+          <span>{{ detection_page.number }} / {{ detection_page.paginator.num_pages }}</span>
+          {% if detection_page.has_next %}<a class="text-primary-600 dark:text-primary-400" href="?page={{ detection_page.next_page_number }}">下一页</a>{% endif %}
+        </div>
+      {% endif %}
+    </details>
+  {% endcomponent %}
 
-  <div class="module">
-    <h2>通道最近投递</h2>
-    <table>
-      <thead><tr><th scope="col">通道</th><th scope="col">启用状态</th><th scope="col">结果</th><th scope="col">更新时间</th><th scope="col">错误</th></tr></thead>
-      <tbody>
-        {% for channel in channels %}
-          <tr>
-            <td>{{ channel.name }}</td><td>{% if channel.enabled %}启用{% else %}停用{% endif %}</td>
-            {% if channel.latest_delivery %}
-              <td><a href="{% url 'admin:monitoring_delivery_change' channel.latest_delivery.pk %}">{{ channel.latest_delivery.get_status_display }}</a></td>
-              <td>{{ channel.latest_delivery.updated_at|date:"Y-m-d H:i:s T" }}</td><td>{{ channel.latest_delivery.last_error|default:"—" }}</td>
-            {% else %}
-              <td>尚未投递</td><td>—</td><td>—</td>
-            {% endif %}
-          </tr>
-        {% empty %}
-          <tr><td colspan="5">暂无通知通道</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-
-  <div class="module">
-    <h2>最近事件</h2>
-    <ul>
-      {% for event in latest_events %}
-        <li><a href="{% url 'admin:monitoring_updateevent_change' event.pk %}">{{ event.task_name }} · {{ event.get_event_type_display }}</a> · {{ event.discovered_at|date:"Y-m-d H:i:s T" }}</li>
-      {% empty %}
-        <li>暂无事件</li>
-      {% endfor %}
-    </ul>
-    <p><a href="{% url 'admin:monitoring_updateevent_changelist' %}">查看事件记录</a></p>
-  </div>
+  {% component "unfold/components/card.html" with size="md" %}
+    <details>
+      <summary class="cursor-pointer font-semibold text-important">通道最近投递</summary>
+      <div class="mt-3 overflow-x-auto">
+        <table class="w-full text-sm text-left">
+          <thead class="text-important">
+            <tr><th scope="col">通道</th><th scope="col">启用状态</th><th scope="col">结果</th><th scope="col">更新时间</th><th scope="col">错误</th></tr>
+          </thead>
+          <tbody>
+            {% for channel in channels %}
+              <tr class="border-t border-base-200 dark:border-base-800">
+                <td class="py-2 pr-3">{{ channel.name }}</td>
+                <td class="py-2 pr-3">{% if channel.enabled %}启用{% else %}停用{% endif %}</td>
+                {% if channel.latest_delivery %}
+                  <td class="py-2 pr-3"><a class="text-primary-600 dark:text-primary-400" href="{% url 'admin:monitoring_delivery_change' channel.latest_delivery.pk %}">{{ channel.latest_delivery.get_status_display }}</a></td>
+                  <td class="py-2 pr-3 whitespace-nowrap">{{ channel.latest_delivery.updated_at|date:"Y-m-d H:i:s T" }}</td>
+                  <td class="py-2">{{ channel.latest_delivery.last_error|default:"—" }}</td>
+                {% else %}
+                  <td class="py-2 pr-3">尚未投递</td><td class="py-2 pr-3">—</td><td class="py-2">—</td>
+                {% endif %}
+              </tr>
+            {% empty %}
+              <tr><td class="py-2 text-subtle" colspan="5">暂无通知通道</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  {% endcomponent %}
 </div>
 {% endblock %}

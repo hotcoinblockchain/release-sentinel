@@ -43,9 +43,10 @@ class ConfigurationBackupAdminTests(TestCase):
         }, follow=follow, **kwargs)
 
     def test_page_in_system_settings_is_only_available_to_superusers(self):
-        index = self.client.get(reverse("admin:index"))
-        self.assertContains(index, "系统设置")
-        self.assertContains(index, self.url)
+        menu = reverse("admin:system_settings_logretentionsettings_changelist")
+        maintenance = self.client.get(menu, follow=True)
+        self.assertContains(maintenance, "数据维护")
+        self.assertContains(maintenance, self.url)
         page = self.client.get(self.url)
         self.assertContains(page, "备份与还原")
         self.assertContains(page, "下载备份")
@@ -54,7 +55,7 @@ class ConfigurationBackupAdminTests(TestCase):
         self.assertEqual(self.client.get(f"{self.url}1/change/").status_code, 404)
 
         self.client.force_login(self.staff)
-        self.assertNotContains(self.client.get(reverse("admin:index")), self.url)
+        self.assertNotContains(self.client.get(reverse("admin:index"), follow=True), self.url)
         for response in (self.client.get(self.url), self.export(), self.restore()):
             self.assertEqual(response.status_code, 403)
 

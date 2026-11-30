@@ -1,0 +1,50 @@
+{% extends "admin/actions.html" %}
+{% load sentinel_admin_actions %}
+
+{% block actions-form %}
+    {{ action_form.select_across }}
+    <input type="hidden" name="action" x-ref="bulkAction">
+
+    {% bulk_action_buttons action_form.fields.action.choices as buttons %}
+    <div class="flex flex-wrap gap-2 items-center" x-on:click="
+        const button = $event.target.closest('button[data-bulk-action]');
+        if (button) {
+            $refs.bulkAction.value = button.dataset.bulkAction;
+            $refs.bulkSubmit.click();
+            $refs.bulkAction.value = '';
+        }
+    ">
+        {% for value, label in buttons.0 %}
+            <button type="button" data-bulk-action="{{ value }}"
+                    class="bulk-action-button cursor-pointer font-medium px-3 py-1 rounded-default text-sm{% if value == 'delete_selected' %} bulk-action-danger{% endif %}">
+                {{ label }}
+            </button>
+        {% endfor %}
+
+        {% if buttons.1 %}
+            <details class="relative"
+                     x-on:click.outside="$el.open = false"
+                     x-on:keydown.escape.stop="$el.open = false; $refs.moreActions.focus()">
+                <summary x-ref="moreActions"
+                         class="bulk-action-button cursor-pointer flex items-center gap-1 font-medium px-3 py-1 rounded-default text-sm">
+                    更多
+                    <span class="material-symbols-outlined md-18" aria-hidden="true">expand_less</span>
+                </summary>
+                <div x-anchor.top-start.offset.8="$refs.moreActions"
+                     class="bulk-action-menu absolute z-50 w-52 rounded-default border py-1 shadow-lg">
+                    {% for value, label in buttons.1 %}
+                        <button type="button" data-bulk-action="{{ value }}"
+                                class="bulk-action-menu-item block w-full cursor-pointer px-3 py-2 text-start text-sm{% if value == 'delete_selected' %} bulk-action-danger{% endif %}">
+                            {{ label }}
+                        </button>
+                    {% endfor %}
+                </div>
+            </details>
+        {% endif %}
+    </div>
+{% endblock %}
+
+{% block actions-submit %}
+    {# Unfold attaches its native selection and unsaved-edit handling to this submitter. #}
+    <button hidden type="submit" name="index" value="{{ action_index|default:0 }}" x-ref="bulkSubmit"></button>
+{% endblock %}

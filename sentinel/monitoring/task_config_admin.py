@@ -5,6 +5,8 @@ from django.http import HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 
+from sentinel.admin_labels import SOURCE_LABELS
+
 from .task_config_io import (
     FORMAT_VERSION,
     MAX_BYTES,
@@ -67,7 +69,10 @@ class TaskConfigAdminMixin:
             try:
                 if request.POST.get("stage") == "preview":
                     raw = _import_data(request)
-                    context["plans"] = prepare_task_configs(raw, self.form)
+                    plans = prepare_task_configs(raw, self.form)
+                    context["plans"] = plans
+                    context["plan_rows"] = [(plan, SOURCE_LABELS.get(plan.task.source, plan.task.get_source_display()))
+                                            for plan in plans]
                     if isinstance(raw, bytes):
                         raw = raw.decode("utf-8-sig")
                     context["confirmation"] = signing.dumps(

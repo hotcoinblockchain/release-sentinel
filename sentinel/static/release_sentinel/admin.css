@@ -1,0 +1,66 @@
+#changelist-actions {
+    --bulk-surface: var(--color-primary-50);
+    --bulk-menu: var(--color-primary-50);
+    --bulk-border: var(--color-primary-200);
+    --bulk-hover: var(--color-primary-100);
+    --bulk-ink: var(--color-primary-950);
+    --bulk-focus: var(--color-primary-700);
+    --bulk-danger: #a52438;
+    color: var(--bulk-ink);
+}
+
+.dark #changelist-actions {
+    --bulk-surface: var(--color-primary-950);
+    --bulk-menu: var(--color-primary-900);
+    --bulk-border: var(--color-primary-800);
+    --bulk-hover: var(--color-primary-800);
+    --bulk-ink: var(--color-primary-100);
+    --bulk-focus: var(--color-primary-300);
+    --bulk-danger: #fda4af;
+}
+
+#changelist-actions > div,
+#changelist-actions .bulk-action-menu {
+    border: 1px solid var(--bulk-border);
+}
+
+#changelist-actions > div {
+    background-color: var(--bulk-surface);
+}
+
+#changelist-actions .bulk-action-menu {
+    background-color: var(--bulk-menu);
+}
+
+#changelist-actions .bulk-action-button,
+#changelist-actions :is(.question, .clear) a {
+    background-color: var(--color-primary-600);
+    color: white;
+}
+
+#changelist-actions :is(.bulk-action-button, .question a, .clear a):hover {
+    background-color: var(--color-primary-700);
+}
+
+#changelist-actions .bulk-action-menu-item {
+    color: var(--bulk-ink);
+}
+
+#changelist-actions .bulk-action-danger {
+    color: var(--bulk-danger);
+}
+
+#changelist-actions .bulk-action-button.bulk-action-danger {
+    background-color: var(--bulk-menu);
+    border: 1px solid var(--bulk-border);
+    color: var(--bulk-danger);
+}
+
+#changelist-actions :is(.bulk-action-menu-item, .bulk-action-button.bulk-action-danger):hover {
+    background-color: var(--bulk-hover);
+}
+
+#changelist-actions :is(.bulk-action-button, .bulk-action-menu-item, .question a, .clear a):focus-visible {
+    outline: 2px solid var(--bulk-focus);
+    outline-offset: 2px;
+}

@@ -2,6 +2,8 @@ import os
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
+from django.templatetags.static import static
+from django.urls import reverse_lazy
 
 from .presentation_time import load_system_timezone
 
@@ -27,6 +29,7 @@ CREDENTIAL_KEY = os.environ.get("SENTINEL_CREDENTIAL_KEY", "")
 ALLOWED_HOSTS = os.environ.get("SENTINEL_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]").split(",")
 ALLOWED_HOSTS = [host.strip() for host in ALLOWED_HOSTS if host.strip()]
 INSTALLED_APPS = [
+    "unfold.apps.BasicAppConfig",
     "sentinel.admin_site.ReleaseSentinelAdminConfig",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -36,6 +39,44 @@ INSTALLED_APPS = [
     "sentinel.monitoring",
     "sentinel.system_settings",
 ]
+UNFOLD = {
+    "SITE_TITLE": "Release Sentinel",
+    "SITE_HEADER": "Release Sentinel",
+    "SITE_SYMBOL": "monitor_heart",
+    "STYLES": [lambda request: static("release_sentinel/admin.css")],
+    "SHOW_VIEW_ON_SITE": False,
+    "COLORS": {
+        "primary": {
+            "50": "#f0fdfa", "100": "#ccfbf1", "200": "#99f6e4", "300": "#5eead4",
+            "400": "#2dd4bf", "500": "#14b8a6", "600": "#0f766e", "700": "#11635d",
+            "800": "#115e59", "900": "#134e4a", "950": "#042f2e",
+        },
+    },
+    "SIDEBAR": {
+        "show_all_applications": False,
+        "navigation": "sentinel.admin_site.sidebar_navigation",
+    },
+    "TABS": [
+        {
+            "models": ["auth.user", "auth.group"],
+            "items": [
+                {"title": "用户", "link": reverse_lazy("admin:auth_user_changelist"),
+                 "permission": "sentinel.admin_site.can_list_users"},
+                {"title": "权限组", "link": reverse_lazy("admin:auth_group_changelist"),
+                 "permission": "sentinel.admin_site.can_list_groups"},
+            ],
+        },
+        {
+            "page": "data_maintenance",
+            "items": [
+                {"title": "日志清理", "link": reverse_lazy("admin:system_settings_logretentionsettings_changelist"),
+                 "permission": "sentinel.system_settings.admin.can_view_log_retention_tab"},
+                {"title": "备份与还原", "link": reverse_lazy("admin:system_settings_configurationbackup_changelist"),
+                 "permission": "sentinel.system_settings.admin.can_view_backup_tab"},
+            ],
+        },
+    ],
+}
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "sentinel.presentation_time.SystemTimeZoneMiddleware",
@@ -47,11 +88,14 @@ MIDDLEWARE = [
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 ROOT_URLCONF = "sentinel.urls"
+LOGIN_REDIRECT_URL = "admin:index"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [Path(__file__).resolve().parent / "templates"],
         "APP_DIRS": True,
         "OPTIONS": {
+            "libraries": {"sentinel_admin_actions": "sentinel.admin_actions"},
             "context_processors": [
                 "django.template.context_processors.request",
                 "django.contrib.auth.context_processors.auth",
@@ -78,6 +122,7 @@ AUTH_PASSWORD_VALIDATORS = [
     )
 ]
 LANGUAGE_CODE = "zh-hans"
+LOCALE_PATHS = [Path(__file__).resolve().parent / "locale"]
 SYSTEM_TIME_ZONE = load_system_timezone()
 # Django requires a named zone. The display middleware also handles copied, unnamed system zones.
 _system_timezone_name = getattr(SYSTEM_TIME_ZONE, "key", None)
@@ -85,6 +130,7 @@ TIME_ZONE = "UTC" if _system_timezone_name in (None, "local") else _system_timez
 USE_I18N = True
 USE_TZ = True
 STATIC_URL = "/static/"
+STATICFILES_DIRS = [Path(__file__).resolve().parent / "static"]
 STATIC_ROOT = Path("staticfiles").resolve()
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 

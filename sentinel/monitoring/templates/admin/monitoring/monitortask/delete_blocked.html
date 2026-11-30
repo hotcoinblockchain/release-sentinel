@@ -1,0 +1,38 @@
+{% load l10n unfold %}
+
+<section class="border border-base-200 rounded-default shadow-xs dark:border-base-800">
+  <div class="px-4 py-3">
+    <h2 class="font-semibold text-important">监控任务受删除保护</h2>
+    <p class="mt-2">所选任务关联了受保护的事件记录。常规删除已拦截，所选任务均已保留。</p>
+    <div class="mt-3 flex flex-wrap gap-2">
+      {% url "admin:monitoring_monitortask_changelist" as task_list_url %}
+      {% component "unfold/components/button.html" with href=task_list_url variant="default" %}返回监控任务{% endcomponent %}
+      {% if perms.monitoring.view_updateevent or perms.monitoring.change_updateevent %}
+        {% capture as events_url silent %}{% url "admin:monitoring_updateevent_changelist" %}{% if task %}?task={{ task.pk|unlocalize }}{% endif %}{% endcapture %}
+        {% component "unfold/components/button.html" with href=events_url variant="default" %}查看事件记录{% endcomponent %}
+      {% endif %}
+      {% if perms.monitoring.delete_monitortask and perms.monitoring.delete_updateevent and perms.monitoring.delete_delivery %}
+        {% url "admin:monitoring_monitortask_force_delete" as force_delete_url %}
+        <form method="post" action="{{ force_delete_url }}">
+          {% csrf_token %}
+          {% if task %}
+            <input type="hidden" name="task_id" value="{{ task.pk|unlocalize }}">
+          {% else %}
+            {% for selected_task in queryset %}
+              <input type="hidden" name="task_id" value="{{ selected_task.pk|unlocalize }}">
+            {% endfor %}
+          {% endif %}
+          {% component "unfold/components/button.html" with submit=1 variant="danger" %}强制删除{% endcomponent %}
+        </form>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="border-t border-base-200 p-4 dark:border-base-800">
+    <ul class="leading-relaxed">
+      {% for item in protected %}
+        <li>{{ item }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+</section>

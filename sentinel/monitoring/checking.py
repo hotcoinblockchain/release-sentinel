@@ -12,9 +12,13 @@ from django.utils.dateparse import parse_datetime
 
 from .configuration import ALERT_FIELDS, reset_alert, task_status
 from .http_utils import release_notes_excerpt
-from .models import Delivery, Detection, MonitorTask, ObservedObject, UpdateEvent
+from .models import Delivery, Detection, MonitorTask, ObservedObject, QueueRecord, UpdateEvent
 from .source_errors import SourceError
 from .sources import task_source
+from .task_queue import (
+    CHECK, CONNECTION_TEST, PAUSED, active_task_queue, defer_task_queue,
+    finish_task_queue, start_task_queue, tracked_task_attempt,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -323,7 +327,7 @@ def save_result(snapshot, result=None, *, error=None):
 
 
 @transaction.atomic
-def finish_check(snapshot, retry_at, *, executed):
+def finish_check(snapshot, retry_at, *, executed, record_id, successes, event_count, errors):
     task = MonitorTask.objects.filter(pk=snapshot.pk).first()
     if task is None:
         return
@@ -342,6 +346,20 @@ def finish_check(snapshot, retry_at, *, executed):
             task.check_requested_at = None
             fields.append("check_requested_at")
     task.save(update_fields=fields)
+    if record_id is None:
+        return
+    if task.schedule_revision != snapshot.schedule_revision and task.check_requested_at is not None:
+        defer_task_queue(active_task_queue(pk=record_id), "配置已更新，等待按新配置执行。" if task.enabled else PAUSED)
+        return
+    status = QueueRecord.Status
+    if not executed and not errors:
+        finish_task_queue(record_id, status.CANCELED, errors=("没有可执行的检测项。",))
+        return
+    finish_task_queue(
+        record_id, status.FAILED if errors else status.SUCCEEDED,
+        result=f"成功 {successes} 项，失败或跳过 {len(errors)} 项，生成 {event_count} 条事件。",
+        errors=errors,
+    )
 
 
 def check_task(task_id, collector):
@@ -350,10 +368,15 @@ def check_task(task_id, collector):
         if task is None:
             return
         detections = list(task.detections.filter(enabled=True).order_by("pk"))
+        record_id = (
+            start_task_queue(task, CHECK, task.request_revision) if task.check_requested_at is not None else None
+        )
 
     retry_at = None
     executed = False
-    with task_source(collector, task) as source:
+    successes = event_count = 0
+    errors = []
+    with tracked_task_attempt(record_id), task_source(collector, task) as source:
         for item in detections:
             try:
                 result = source.scan(task, item)
@@ -361,21 +384,31 @@ def check_task(task_id, collector):
                 if error.retry_at is not None:
                     retry_at = max(retry_at, error.retry_at) if retry_at else error.retry_at
                 if error.skipped:
+                    errors.append(f"{item.get_kind_display()} [{error.category}] {error}")
                     logger.info("task=%s detection=%s result=skipped category=%s", task.pk, item.kind, error.category)
-                elif save_result(item, error=error) is not None:
-                    executed = True
-                    logger.warning("task=%s detection=%s result=failed category=%s", task.pk, item.kind, error.category)
                 else:
-                    logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
+                    count = save_result(item, error=error)
+                    if count is None:
+                        logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
+                    else:
+                        executed = True
+                        event_count += count
+                        errors.append(f"{item.get_kind_display()} [{error.category}] {error}")
+                        logger.warning("task=%s detection=%s result=failed category=%s", task.pk, item.kind, error.category)
             else:
                 count = save_result(item, result)
                 if count is None:
                     logger.info("task=%s detection=%s result=stale", task.pk, item.kind)
                 else:
                     executed = True
+                    successes += 1
+                    event_count += count
                     logger.info("task=%s detection=%s result=ok events=%s", task.pk, item.kind, count)
 
-    finish_check(task, retry_at, executed=executed)
+    finish_check(
+        task, retry_at, executed=executed, record_id=record_id, successes=successes,
+        event_count=event_count, errors=errors,
+    )
 
 
 def connection_preview(result):
@@ -428,10 +461,11 @@ def check_connection(task_id, collector):
         if task is None:
             return
         items = list(task.detections.filter(enabled=True).order_by("pk"))
+        record_id = start_task_queue(task, CONNECTION_TEST, task.connection_request_revision)
 
     errors = []
     preview = {}
-    with task_source(collector, task) as source:
+    with tracked_task_attempt(record_id), task_source(collector, task) as source:
         if task.uses_version_detection:
             item = next((item for item in items if item.kind == Detection.Kind.VERSION), None)
             if item is None:
@@ -454,9 +488,14 @@ def check_connection(task_id, collector):
                     errors.append(f"{item.get_kind_display()} [{error.category}] {error}")
                     if error.retry_at is not None:
                         break
+    finish_connection(task, record_id, preview, errors)
+
+
+@transaction.atomic
+def finish_connection(task, record_id, preview, errors):
     status = MonitorTask.ConnectionStatus
     changed = MonitorTask.objects.filter(
-        pk=task_id,
+        pk=task.pk,
         schedule_revision=task.schedule_revision,
         connection_request_revision=task.connection_request_revision,
     ).update(
@@ -466,7 +505,14 @@ def check_connection(task_id, collector):
         connection_error="\n".join(errors),
         connection_preview=preview,
     )
+    if changed:
+        finish_task_queue(
+            record_id, QueueRecord.Status.FAILED if errors else QueueRecord.Status.SUCCEEDED,
+            result="连接测试失败。" if errors else "连接测试成功。", errors=errors,
+        )
+    elif record_id is not None:
+        defer_task_queue(active_task_queue(pk=record_id), "配置已更新，等待按新配置执行。")
     logger.info(
         "task=%s source=%s connection=%s",
-        task_id, task.source, ("failed" if errors else "ok") if changed else "stale",
+        task.pk, task.source, ("failed" if errors else "ok") if changed else "stale",
     )

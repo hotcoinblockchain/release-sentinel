@@ -1,10 +1,11 @@
 {% extends "admin/change_form.html" %}
+{% load unfold %}
 
 {% block extrastyle %}
   {{ block.super }}
   <style>
     {% for field in inactive_task_fields %}
-      #monitortask_form:not([data-configuration-ready]) .form-row.field-{{ field }} { display: none; }
+      #monitortask_form:not([data-configuration-ready]) .form-row:has(> .field-{{ field }}) { display: none; }
     {% endfor %}
     {% if "git" in task_configuration.state %}
       #monitortask_form:not([data-configuration-ready]) .field-checks label:has(input[value="release"]) { display: none; }
@@ -12,9 +13,59 @@
   </style>
 {% endblock %}
 
+{% block form_before %}
+  {% for id, label, url in task_operations %}
+    <form id="{{ id }}" method="post" action="{{ url }}" hidden>{% csrf_token %}</form>
+  {% endfor %}
+{% endblock %}
+
 {% block form_top %}
   {{ block.super }}
   <input type="hidden" name="{{ release_notification_marker }}" value="1">
+{% endblock %}
+
+{% block field_sets %}
+  <div id="general-group" class="flex flex-col gap-6" x-show="activeTab == 'general'">
+    {% for fieldset in adminform %}
+      {% if "task-runtime" not in fieldset.classes %}
+        {% include "admin/includes/fieldset.html" %}
+      {% endif %}
+    {% endfor %}
+  </div>
+  {% if original %}
+    <section id="task-runtime-group" class="flex flex-col gap-6" x-show="activeTab == 'task-runtime' || {{ is_popup|yesno:'true,false' }}" x-cloak>
+      {% if task_operations %}
+        <div class="flex flex-wrap gap-2">
+          {% for id, label, url in task_operations %}
+            {% component "unfold/components/button.html" with form=id submit=True variant="default" %}{{ label }}{% endcomponent %}
+          {% endfor %}
+        </div>
+      {% endif %}
+      {% if task_history_links %}
+        <nav class="flex flex-wrap gap-2" aria-label="当前任务的历史记录">
+          {% for label, url in task_history_links %}
+            {% component "unfold/components/button.html" with href=url variant="default" %}{{ label }}{% endcomponent %}
+          {% endfor %}
+        </nav>
+      {% endif %}
+      <div class="flex flex-col gap-6" x-data="{ activeTab: 'general' }">
+        {% for fieldset in adminform %}
+          {% if "task-runtime" in fieldset.classes %}
+            {% include "admin/includes/fieldset.html" %}
+          {% endif %}
+        {% endfor %}
+        {% for inline_admin_formset in inline_admin_formsets %}
+          {% include inline_admin_formset.opts.template %}
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+{% endblock %}
+
+{% block inline_field_sets %}{% endblock %}
+
+{% block submit_buttons_bottom %}
+  <div x-show="activeTab == 'general'">{{ block.super }}</div>
 {% endblock %}
 
 {% block admin_change_form_document_ready %}
@@ -32,8 +83,9 @@
       const gitAuthModes = {https: ["anonymous", "https_token"], ssh: ["ssh_agent", "ssh_key"]};
       const checks = [...form.querySelectorAll('input[name="checks"]')];
       const rows = Object.entries(config.conditions).map(([name, conditions]) => ({
-        row: form.querySelector(`.form-row.field-${name}`), conditions,
+        row: form.querySelector(`.field-line.field-${name}`)?.closest(".form-row"), conditions,
       }));
+      const fieldsets = [...form.querySelectorAll("#general-group > fieldset")];
       const registryFields = Object.keys(config.conditions)
         .filter(name => name.startsWith("registry_") || name === "maven_group")
         .map(control);
@@ -96,7 +148,7 @@
         }
         if (mode.value !== "new" && mode.value !== supported) mode.value = "new";
         if (labels.auth) auth.querySelector('option[value="token"]').textContent = labels.auth;
-        if (labels.mode_help) form.querySelector(".field-registry_mode .help > div").textContent = labels.mode_help;
+        if (labels.mode_help) form.querySelector(".field-registry_mode .leading-relaxed").textContent = labels.mode_help;
         if (auth.value === "token") active.add("registry-token");
         active.add(mode.value || "new");
       }
@@ -125,6 +177,9 @@
             if (input.name !== "checks") input.disabled = hidden;
             if (input.name === "failure_threshold") input.required = !hidden;
           }
+        }
+        for (const fieldset of fieldsets) {
+          fieldset.classList.toggle("hidden", !fieldset.querySelector(".form-row:not(.hidden)"));
         }
 
         const directory = source === "directory";

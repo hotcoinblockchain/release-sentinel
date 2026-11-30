@@ -24,8 +24,8 @@ class LogRetentionAdminTests(TestCase):
         self.settings_page = reverse("admin:system_settings_logretentionsettings_change", args=(self.policy.pk,))
 
     def test_admin_menu_opens_singleton_with_permanent_default(self):
-        index = self.client.get(reverse("admin:index"))
-        self.assertContains(index, "系统设置")
+        index = self.client.get(reverse("admin:index"), follow=True)
+        self.assertContains(index, "数据维护")
         self.assertContains(index, self.menu)
         self.assertRedirects(self.client.get(self.menu), self.settings_page)
         page = self.client.get(self.settings_page)
@@ -33,6 +33,7 @@ class LogRetentionAdminTests(TestCase):
         self.assertEqual(form["retention_policy"].value(), "forever")
         self.assertEqual([value for value, _ in form.fields["retention_policy"].choices], ["forever", "7", "30", "90", "custom"])
         self.assertContains(page, "最近完成清理")
+        self.assertContains(page, reverse("admin:system_settings_configurationbackup_changelist"))
         self.assertNotContains(page, 'name="last_cleanup_at"')
         add = reverse("admin:system_settings_logretentionsettings_add")
         delete = reverse("admin:system_settings_logretentionsettings_delete", args=(self.policy.pk,))
@@ -78,6 +79,7 @@ class LogRetentionAdminTests(TestCase):
         self.assertRedirects(self.client.get(self.menu), self.settings_page)
         page = self.client.get(self.settings_page)
         self.assertContains(page, "永久保留")
+        self.assertNotContains(page, reverse("admin:system_settings_configurationbackup_changelist"))
         self.assertNotContains(page, 'id="id_retention_policy"')
         self.assertEqual(self.client.post(self.settings_page, {"retention_policy": "7"}).status_code, 403)
 

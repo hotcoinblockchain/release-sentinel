@@ -151,8 +151,9 @@ class RegistryMigrationTests(TransactionTestCase):
     def test_upgrade_preserves_active_detection_queue_cache_events_and_deliveries(self):
         before = ("monitoring", "0009_proxy_configuration")
         after = ("monitoring", "0010_registry_sources")
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([after]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([before])
         old = executor.loader.project_state([before]).apps
         now = timezone.now()

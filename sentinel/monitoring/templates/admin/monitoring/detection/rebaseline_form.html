@@ -1,0 +1,10 @@
+{% load unfold %}
+
+{% if show_rebaseline and not is_popup %}
+  <form method="post" action="{% url 'admin:monitoring_detection_rebaseline' original.pk %}" class="mb-4">
+    {% csrf_token %}
+    {% component "unfold/components/button.html" with submit=1 variant="default" icon="restart_alt" %}
+      重建基线
+    {% endcomponent %}
+  </form>
+{% endif %}

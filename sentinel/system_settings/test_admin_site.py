@@ -8,7 +8,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from sentinel.build_info import BuildInfo
-from sentinel.monitoring.models import WebhookChannel
+from sentinel.monitoring.roles import OVERVIEW_PERMISSIONS
 
 
 class AdminNavigationTests(TestCase):
@@ -19,51 +19,78 @@ class AdminNavigationTests(TestCase):
         cls.viewer = users.create_user("menu-channel-viewer", is_staff=True)
         cls.viewer.user_permissions.add(Permission.objects.get(codename="view_webhookchannel"))
         cls.staff = users.create_user("menu-staff", is_staff=True)
+        cls.group_viewer = users.create_user("menu-group-viewer", is_staff=True)
+        cls.group_viewer.user_permissions.add(Permission.objects.get(content_type__app_label="auth", codename="view_group"))
+        cls.operator = users.create_user("menu-overview-user", is_staff=True)
+        cls.operator.user_permissions.add(*Permission.objects.filter(
+            content_type__app_label="monitoring", codename__in=[perm.split(".")[1] for perm in OVERVIEW_PERMISSIONS],
+        ))
         cls.non_staff = users.create_user("menu-non-staff")
         cls.inactive_staff = users.create_user("menu-inactive", is_staff=True, is_active=False)
 
     def setUp(self):
         self.client.force_login(self.superuser)
-        self.system_settings = reverse("admin:app_list", kwargs={"app_label": "system_settings"})
-        self.monitoring = reverse("admin:app_list", kwargs={"app_label": "monitoring"})
+        self.index = reverse("admin:index")
+        self.overview = reverse("admin:monitoring_overview")
         self.channels = reverse("admin:monitoring_webhookchannel_changelist")
         self.about = reverse("admin:system_settings_about")
 
-    def app_models(self, response, app_label, context_key="app_list"):
-        return next(app["models"] for app in response.context[context_key] if app["app_label"] == app_label)
+    def menu(self, response):
+        return {
+            group.get("title"): [item["title"] for item in group["items"]]
+            for group in response.context["sidebar_navigation"]
+        }
 
-    def test_index_sidebar_and_app_listing_move_the_channel_and_keep_about_last(self):
-        for response, context_key in (
-            (self.client.get(reverse("admin:index")), "app_list"),
-            (self.client.get(self.system_settings), "app_list"),
-            (self.client.get(self.channels), "available_apps"),
-        ):
-            with self.subTest(path=response.request["PATH_INFO"], context_key=context_key):
-                system_models = self.app_models(response, "system_settings", context_key)
-                channels = [entry for entry in system_models if entry.get("model") is WebhookChannel]
-                self.assertEqual(len(channels), 1)
-                self.assertEqual(channels[0]["admin_url"], self.channels)
-                self.assertEqual(system_models[-1]["name"], "关于版本")
-                self.assertEqual(system_models[-1]["admin_url"], self.about)
-
-        monitoring = self.client.get(self.monitoring)
-        self.assertFalse(any(entry.get("model") is WebhookChannel for entry in self.app_models(monitoring, "monitoring")))
+    def test_index_routes_to_overview_and_sidebar_shows_only_business_pages(self):
+        response = self.client.get(self.index, follow=True)
+        self.assertEqual(response.redirect_chain, [(self.overview, 302)])
+        self.assertEqual(self.menu(response), {
+            None: ["运行概览"],
+            "监控管理": ["监控任务", "事件记录", "队列记录"],
+            "通知管理": ["通知通道", "投递记录"],
+            "系统设置": ["代理管理", "访问凭据", "用户与权限", "数据维护", "系统信息"],
+        })
+        self.assertFalse(response.context["sidebar_navigation"][0].get("collapsible"))
+        self.assertTrue(all(group["collapsible"] for group in response.context["sidebar_navigation"][1:]))
+        self.assertContains(response, 'aria-controls="nav-sidebar"')
         self.assertEqual(self.channels, "/admin/monitoring/webhookchannel/")
+        for model in ("detection", "observedobject", "workerheartbeat"):
+            with self.subTest(model=model):
+                self.assertEqual(self.client.get(reverse(f"admin:monitoring_{model}_changelist")).status_code, 200)
 
-    def test_channel_navigation_keeps_native_permissions_for_staff(self):
+    def test_homepage_fallback_and_navigation_follow_staff_permissions(self):
         self.client.force_login(self.viewer)
-        models = self.app_models(self.client.get(self.system_settings), "system_settings")
-        self.assertEqual([entry["admin_url"] for entry in models], [self.channels, self.about])
-        self.assertTrue(models[0]["view_only"])
-        self.assertFalse(models[0]["add_url"])
-        self.assertEqual(self.client.get(self.channels).status_code, 200)
+        response = self.client.get(self.index, follow=True)
+        self.assertEqual(response.redirect_chain, [(self.channels, 302)])
+        self.assertEqual(self.menu(response), {"通知管理": ["通知通道"], "系统设置": ["系统信息"]})
         self.assertEqual(self.client.get(reverse("admin:monitoring_webhookchannel_add")).status_code, 403)
-        self.assertEqual(self.client.get(self.monitoring).status_code, 404)
+        self.assertEqual(self.client.get(self.overview).status_code, 403)
 
         self.client.force_login(self.staff)
-        models = self.app_models(self.client.get(self.system_settings), "system_settings")
-        self.assertEqual([entry["admin_url"] for entry in models], [self.about])
+        response = self.client.get(self.index, follow=True)
+        self.assertEqual(response.redirect_chain, [(self.about, 302)])
+        self.assertEqual(self.menu(response), {"系统设置": ["系统信息"]})
         self.assertEqual(self.client.get(self.channels).status_code, 403)
+
+        self.client.force_login(self.operator)
+        response = self.client.get(self.index, follow=True)
+        self.assertEqual(response.redirect_chain, [(self.overview, 302)])
+        self.assertEqual(self.menu(response)["通知管理"], ["投递记录"])
+
+    def test_user_and_group_tabs_keep_native_permissions(self):
+        user_list = reverse("admin:auth_user_changelist")
+        group_list = reverse("admin:auth_group_changelist")
+        for path in (user_list, group_list):
+            response = self.client.get(path)
+            self.assertContains(response, f'href="{user_list}"')
+            self.assertContains(response, f'href="{group_list}"')
+
+        self.client.force_login(self.group_viewer)
+        response = self.client.get(self.index, follow=True)
+        self.assertEqual(response.redirect_chain, [(group_list, 302)])
+        self.assertEqual(self.menu(response), {"系统设置": ["用户与权限", "系统信息"]})
+        self.assertNotContains(response, f'href="{user_list}"')
+        self.assertEqual(self.client.get(user_list).status_code, 403)
 
     @override_settings(SYSTEM_TIME_ZONE=ZoneInfo("Asia/Singapore"))
     @patch("sentinel.admin_site.get_build_info")

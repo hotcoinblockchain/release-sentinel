@@ -1,60 +1,116 @@
-from django.apps import apps
 from django.conf import settings
-from django.contrib.admin import AdminSite
+from django.contrib import admin
 from django.contrib.admin.apps import AdminConfig
+from django.http import HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.http import require_safe
+from unfold.sites import UnfoldAdminSite
 
 from .build_info import get_build_info
 
 
-ABOUT_TITLE = "关于版本"
+ABOUT_TITLE = "系统信息"
+
+
+def _can_list(site, request, model):
+    model_admin = site.get_model_admin(model)
+    return model_admin.has_module_permission(request) and model_admin.has_view_or_change_permission(request)
+
+
+def can_list_users(request):
+    from django.contrib.auth import get_user_model
+
+    return _can_list(admin.site, request, get_user_model())
+
+
+def can_list_groups(request):
+    from django.contrib.auth.models import Group
+
+    return _can_list(admin.site, request, Group)
+
+
+def sidebar_navigation(request):
+    return admin.site.business_navigation(request)
 
 
 class ReleaseSentinelAdminConfig(AdminConfig):
     default_site = "sentinel.admin_site.ReleaseSentinelAdminSite"
 
+    def ready(self):
+        super().ready()
+        from .auth_admin import register_auth_admin
 
-class ReleaseSentinelAdminSite(AdminSite):
+        register_auth_admin(admin.site)
+
+
+class ReleaseSentinelAdminSite(UnfoldAdminSite):
+    def business_navigation(self, request):
+        from django.contrib.auth import get_user_model
+        from django.contrib.auth.models import Group
+
+        from .monitoring.models import CredentialReference, Delivery, MonitorTask, QueueRecord, UpdateEvent, WebhookChannel
+        from .monitoring.ops_overview import can_view_overview
+        from .system_settings.admin import can_view_backup_tab, can_view_log_retention_tab
+        from .system_settings.models import ProxyServer
+
+        def item(title, icon, url_name):
+            return {"title": title, "icon": icon, "link": reverse(f"{self.name}:{url_name}")}
+
+        def model_item(title, icon, model):
+            if _can_list(self, request, model):
+                return item(title, icon, f"{model._meta.app_label}_{model._meta.model_name}_changelist")
+
+        account = model_item("用户与权限", "manage_accounts", get_user_model()) or model_item(
+            "用户与权限", "manage_accounts", Group,
+        )
+        maintenance = None
+        if can_view_log_retention_tab(request):
+            maintenance = item("数据维护", "storage", "system_settings_logretentionsettings_changelist")
+        elif can_view_backup_tab(request):
+            maintenance = item("数据维护", "storage", "system_settings_configurationbackup_changelist")
+
+        overview = item("运行概览", "space_dashboard", "monitoring_overview")
+        tasks = model_item("监控任务", "monitoring", MonitorTask)
+        if tasks:
+            tasks["active"] = request.path.startswith(tasks["link"]) and request.path != overview["link"]
+        groups = []
+        if can_view_overview(request.user):
+            groups.append({"items": [overview]})
+        for title, links in (
+            ("监控管理", (
+                tasks,
+                model_item("事件记录", "event_note", UpdateEvent),
+                model_item("队列记录", "pending_actions", QueueRecord),
+            )),
+            ("通知管理", (
+                model_item("通知通道", "notifications", WebhookChannel),
+                model_item("投递记录", "outgoing_mail", Delivery),
+            )),
+            ("系统设置", (
+                model_item("代理管理", "lan", ProxyServer),
+                model_item("访问凭据", "key", CredentialReference),
+                account, maintenance, item(ABOUT_TITLE, "info", "system_settings_about"),
+            )),
+        ):
+            items = [link for link in links if link is not None]
+            if items:
+                groups.append({"title": title, "items": items, "collapsible": True})
+        return groups
+
+    def index(self, request, extra_context=None):
+        return HttpResponseRedirect(self.business_navigation(request)[0]["items"][0]["link"])
+
     def get_app_list(self, request, app_label=None):
-        # Build the menu from Django's permission-filtered entries so regrouping does not grant access.
-        app_list = super().get_app_list(request, None if app_label == "system_settings" else app_label)
-        monitoring = next((app for app in app_list if app["app_label"] == "monitoring"), None)
-        channel = None
-        if monitoring is not None:
-            channel = next((model for model in monitoring["models"] if model["object_name"] == "WebhookChannel"), None)
-            if channel is not None:
-                monitoring["models"].remove(channel)
-
-        if app_label in (None, "system_settings") and self.has_permission(request):
-            system = next((app for app in app_list if app["app_label"] == "system_settings"), None)
-            if system is None:
-                system = {
-                    "name": apps.get_app_config("system_settings").verbose_name,
-                    "app_label": "system_settings",
-                    "app_url": reverse("admin:app_list", kwargs={"app_label": "system_settings"}, current_app=self.name),
-                    "has_module_perms": True,
-                    "models": [],
-                }
-                app_list.append(system)
-                app_list.sort(key=lambda app: app["name"].lower())
-            if channel is not None:
-                system["models"].append(channel)
-                system["models"].sort(key=lambda model: model["name"])
-            system["models"].append({
-                "model": None,
-                "name": ABOUT_TITLE,
-                "object_name": "AboutVersion",
-                "perms": {"add": False, "change": False, "delete": False, "view": True},
-                "admin_url": reverse("admin:system_settings_about", current_app=self.name),
-                "add_url": None,
-                "view_only": True,
-            })
-
-        return [app for app in app_list if app["models"] and app_label in (None, app["app_label"])]
+        app_list = super().get_app_list(request, app_label)
+        labels = {"UpdateEvent": "事件记录", "CredentialReference": "访问凭据"}
+        for application in app_list:
+            for model in application["models"]:
+                if model["object_name"] in labels:
+                    model["name"] = labels[model["object_name"]]
+        return app_list
 
     def get_urls(self):
         return [

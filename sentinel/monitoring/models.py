@@ -419,6 +419,51 @@ class DeliveryCooldown(models.Model):
     next_allowed_at = models.DateTimeField()
 
 
+class QueueRecord(models.Model):
+    class Kind(models.TextChoices):
+        CHECK = "check", "立即检查"
+        CONNECTION_TEST = "connection_test", "连接测试"
+        TEST_NOTIFICATION = "test_notification", "测试通知"
+        RETRY_DELIVERY = "retry_delivery", "补发通知"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "已排队"
+        RUNNING = "running", "执行中"
+        RETRY = "retry", "等待重试"
+        SUCCEEDED = "succeeded", "成功"
+        FAILED = "failed", "失败"
+        CANCELED = "canceled", "已取消"
+
+    batch_id = models.UUIDField("批次", default=uuid.uuid4, editable=False, db_index=True)
+    kind = models.CharField("操作", max_length=20, choices=Kind)
+    status = models.CharField("状态", max_length=12, choices=Status, default=Status.PENDING)
+    object_name = models.CharField("目标", max_length=255)
+    task = models.ForeignKey(MonitorTask, verbose_name="监控任务", null=True, blank=True, on_delete=models.SET_NULL)
+    delivery = models.ForeignKey(Delivery, verbose_name="投递记录", null=True, blank=True, on_delete=models.SET_NULL)
+    revision = models.PositiveIntegerField(null=True, blank=True)
+    queued_at = models.DateTimeField("排队时间", default=timezone.now)
+    started_at = models.DateTimeField("开始时间", null=True, blank=True)
+    finished_at = models.DateTimeField("结束时间", null=True, blank=True)
+    result = models.TextField("执行结果", blank=True)
+    error = models.TextField("失败原因", blank=True)
+
+    class Meta:
+        verbose_name = "队列记录"
+        verbose_name_plural = "队列记录"
+        default_permissions = ()
+        ordering = ["-queued_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["task", "kind", "revision"], condition=models.Q(kind__in=("check", "connection_test")),
+                name="queue_record_task_revision",
+            ),
+            models.UniqueConstraint(fields=["delivery", "kind", "revision"], name="queue_record_delivery_revision"),
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} · {self.object_name}"
+
+
 class WorkerHeartbeat(models.Model):
     last_seen_at = models.DateTimeField("最近心跳")
     last_check_at = models.DateTimeField("最近执行任务", null=True, blank=True)

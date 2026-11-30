@@ -1,47 +1,55 @@
 {% extends "admin/base_site.html" %}
-{% block breadcrumbs %}
-  <div class="breadcrumbs">
-    <a href="{% url 'admin:index' %}">首页</a>
-    › <a href="{% url 'admin:monitoring_monitortask_changelist' %}">监控任务</a>
-    › 导入任务配置
-  </div>
-{% endblock %}
+{% load unfold %}
+
 {% block content %}
-  {% if import_error %}<p class="errornote" role="alert">{{ import_error }}</p>{% endif %}
+<div id="content-main" class="flex flex-col gap-6">
+  <h1 class="text-xl font-semibold">导入任务配置</h1>
+  {% if import_error %}<p class="text-red-600 dark:text-red-400" role="alert">{{ import_error }}</p>{% endif %}
   {% if confirmation %}
-    <p>{{ plans|length }} 个新增任务通过校验。导入后全部暂停。</p>
-    <table>
-      <thead><tr><th>名称</th><th>数据源</th><th>监控目标</th><th>检测项</th><th>间隔（分钟）</th><th>通道别名</th><th>导入后操作</th></tr></thead>
-      <tbody>
-        {% for plan in plans %}
-          <tr>
-            <td>{{ plan.task.name }}</td>
-            <td>{{ plan.task.get_source_display }}</td>
-            <td>{{ plan.task.repository }}</td>
-            <td>{{ plan.rules.keys|join:", " }}</td>
-            <td>{{ plan.task.interval_minutes }}</td>
-            <td>{% for channel in plan.channels %}{{ channel.alias }}{% if not forloop.last %}、{% endif %}{% empty %}—{% endfor %}</td>
-            <td>{% if plan.requires_registry_token %}启用前请打开此任务并填写访问令牌。{% else %}—{% endif %}</td>
-          </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    <form method="post">
+    <form method="post" class="flex flex-col gap-4">
       {% csrf_token %}
       <input type="hidden" name="stage" value="confirm">
       <input type="hidden" name="confirmation" value="{{ confirmation }}">
-      <p><input type="submit" value="确认新增并暂停" class="default"></p>
+      <p>{{ plans|length }} 个新增任务通过校验。导入后全部暂停。</p>
+      <div class="overflow-x-auto rounded-default border border-base-200 dark:border-base-800">
+        <table class="w-full text-left">
+          <thead class="bg-base-50 dark:bg-base-800 [&_th]:p-3">
+            <tr><th scope="col">名称</th><th scope="col">数据源</th><th scope="col">监控目标</th><th scope="col">检测项</th><th scope="col">间隔（分钟）</th><th scope="col">通道别名</th><th scope="col">导入后操作</th></tr>
+          </thead>
+          <tbody class="[&_td]:p-3 [&_td]:align-top">
+            {% for plan, source in plan_rows %}
+              <tr class="border-t border-base-200 dark:border-base-800">
+                <td>{{ plan.task.name }}</td>
+                <td>{{ source }}</td>
+                <td class="break-all">{{ plan.task.repository }}</td>
+                <td>{{ plan.rules.keys|join:", " }}</td>
+                <td>{{ plan.task.interval_minutes }}</td>
+                <td>{% for channel in plan.channels %}{{ channel.alias }}{% if not forloop.last %}、{% endif %}{% empty %}—{% endfor %}</td>
+                <td>{% if plan.requires_registry_token %}启用前请打开此任务并填写访问令牌。{% else %}—{% endif %}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div>{% component "unfold/components/button.html" with submit=True %}确认新增并暂停{% endcomponent %}</div>
     </form>
   {% endif %}
-  <form method="post" enctype="multipart/form-data">
+  <form method="post" enctype="multipart/form-data" class="flex flex-col gap-4">
     {% csrf_token %}
     <input type="hidden" name="stage" value="preview">
-    <p>上传 UTF-8 文件或粘贴 JSON。格式版本 {{ format_version }}，每批最多 {{ max_tasks }} 个任务及 {{ max_size_kib }} KiB。</p>
-    <p>Docker Hub 和 npm 的认证方式随任务配置传输。选择令牌认证的任务导入后需填写访问令牌。</p>
-    <p><label for="configuration-file">配置文件</label>
-      <input type="file" accept=".json,application/json" name="configuration_file" id="configuration-file"></p>
-    <p><label for="configuration-document">JSON 配置</label><br>
-      <textarea cols="80" rows="12" name="document" id="configuration-document"></textarea></p>
-    <p><input type="submit" value="校验并预览"></p>
+    <div>
+      <p>上传 UTF-8 文件或粘贴 JSON。格式版本 {{ format_version }}，每批最多 {{ max_tasks }} 个任务及 {{ max_size_kib }} KiB。</p>
+      <p>Docker Hub 和 npm 的认证方式随任务配置传输。选择令牌认证的任务导入后需填写访问令牌。</p>
+    </div>
+    <div class="flex flex-col gap-2">
+      <label class="font-medium" for="configuration-file">配置文件</label>
+      <input type="file" accept=".json,application/json" name="configuration_file" id="configuration-file">
+    </div>
+    <div class="flex flex-col gap-2">
+      <label class="font-medium" for="configuration-document">JSON 配置</label>
+      <textarea class="w-full rounded-default border border-base-200 bg-white p-3 font-mono dark:border-base-700 dark:bg-base-900" rows="12" name="document" id="configuration-document"></textarea>
+    </div>
+    <div>{% component "unfold/components/button.html" with submit=True %}校验并预览{% endcomponent %}</div>
   </form>
+</div>
 {% endblock %}

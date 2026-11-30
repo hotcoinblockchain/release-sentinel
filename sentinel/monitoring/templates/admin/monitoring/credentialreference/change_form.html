@@ -2,9 +2,7 @@
 
 {% block form_top %}
   {{ block.super }}
-  {% if credential_material_error %}
-    <p class="errornote">{{ credential_material_error }}</p>
-  {% endif %}
+  {% include "unfold/helpers/messages/error.html" with error=credential_material_error %}
 {% endblock %}
 
 {% block admin_change_form_document_ready %}

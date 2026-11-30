@@ -40,12 +40,12 @@ class TaskLayoutAdminTests(TestCase):
                 response = self.client.get(self.add, {"source": source})
                 adminform = response.context["adminform"]
                 self.assertEqual([title for title, _ in adminform.fieldsets], [
-                    "基本信息", "来源连接", "监控内容", "执行设置", "通知设置",
+                    "基本信息", "数据源配置", "检测规则", "检查与网络", "通知与故障告警",
                 ])
-                self.assertEqual(adminform.fieldsets[0][1]["fields"], ("name", "source", "enabled"))
+                self.assertEqual(adminform.fieldsets[0][1]["fields"], ("name", "software_group", "source", "enabled"))
                 self.assertEqual(list(adminform.form.fields["source"].choices), [
-                    ("github", "Github"), ("gitlab", "Gitlab"), ("git", "通用Git"),
-                    ("web", "官网页面正则"), ("directory", "HTTP下载目录"),
+                    ("github", "GitHub"), ("gitlab", "GitLab"), ("git", "通用 Git"),
+                    ("web", "官网页面正则"), ("directory", "HTTP 下载目录"),
                     ("docker", "Docker Hub"), ("pypi", "PyPI"), ("npm", "npm"), ("maven", "Maven Central"),
                 ])
                 inactive = set(response.context["inactive_task_fields"])

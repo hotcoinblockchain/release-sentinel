@@ -22,7 +22,7 @@ def old_digest(parts):
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
 class ExistingGitHubMigrationTests(TransactionTestCase):
     before = ("monitoring", "0001_initial")
-    after = ("monitoring", "0010_registry_sources")
+    after = ("monitoring", "0011_queuerecord")
 
     def test_upgrade_preserves_github_business_state_and_conditional_cache(self):
         self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))

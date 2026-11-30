@@ -1,0 +1,82 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Release Sentinel\n"
+"Language: zh_Hans\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Type to search"
+msgstr "输入关键词搜索"
+
+msgid "Filters"
+msgstr "筛选"
+
+msgid "Apply Filters"
+msgstr "应用筛选"
+
+msgid "Clear all filters"
+msgstr "清除筛选"
+
+msgid "Reset filters"
+msgstr "重置筛选"
+
+msgid "Show counts"
+msgstr "显示数量"
+
+msgid "Hide counts"
+msgstr "隐藏数量"
+
+msgid "No data"
+msgstr "暂无数据"
+
+msgid "No results found"
+msgstr "没有找到结果"
+
+msgid "Nothing matched your search"
+msgstr "没有符合搜索条件的记录"
+
+msgid "This page yielded into no results."
+msgstr "此页没有记录。"
+
+msgid "Select"
+msgstr "选择"
+
+msgid "Create new record"
+msgstr "新增记录"
+
+msgid "Save and view"
+msgstr "保存并查看"
+
+msgid "Go back"
+msgstr "返回"
+
+msgid "Toggle sidebar"
+msgstr "切换侧栏"
+
+msgid "Toggle filter"
+msgstr "切换筛选"
+
+msgid "Toggle dark/light mode"
+msgstr "切换外观"
+
+msgid "Light"
+msgstr "浅色"
+
+msgid "Dark"
+msgstr "深色"
+
+msgid "System"
+msgstr "跟随系统"
+
+msgid "Toggle password visibility"
+msgstr "切换密码可见性"
+
+msgid "Click to download"
+msgstr "下载"
+
+msgid "No, take me back"
+msgstr "取消"
+
+msgid "Yes, I’m sure"
+msgstr "确认删除"

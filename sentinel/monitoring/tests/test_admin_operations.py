@@ -13,7 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from sentinel.monitoring.models import (
-    CredentialReference, Delivery, Detection, GitHubThrottle, MonitorTask, WebhookChannel, WorkerHeartbeat,
+    CredentialReference, Delivery, Detection, GitHubThrottle, MonitorTask, UpdateEvent, WebhookChannel, WorkerHeartbeat,
 )
 from sentinel.monitoring.roles import OPERATOR_GROUP, READ_ONLY_GROUP
 
@@ -195,7 +195,9 @@ class OperationsAdminTests(TestCase):
         incident = uuid4()
         waiting = MonitorTask.objects.create(name="Waiting initial result", source="web", web_url="https://example.org/")
         Detection.objects.create(task=waiting, kind=Detection.Kind.VERSION)
-        failed = MonitorTask.objects.create(name="Failed source", source="web", web_url="https://example.org/")
+        failed = MonitorTask.objects.create(
+            name="Failed source", source="web", web_url="https://example.org/", status=MonitorTask.Status.FAILED,
+        )
         Detection.objects.create(
             task=failed, kind=Detection.Kind.VERSION, consecutive_failures=4, incident_id=incident,
             last_error="controlled failure", last_success_at=now - timedelta(days=1),
@@ -203,15 +205,29 @@ class OperationsAdminTests(TestCase):
         paused = MonitorTask.objects.create(name="Paused source", owner="octocat", repo="project", enabled=False)
         Detection.objects.create(task=paused, kind=Detection.Kind.TAG)
         Delivery.objects.create(channel=self.channel, payload={})
+        recent = UpdateEvent.objects.create(
+            detection=self.detection, task_name=self.task.name, repository=self.task.repository,
+            kind=Detection.Kind.TAG, event_type=UpdateEvent.Type.TAG_CREATED, new_value="v1.2.0", discovered_at=now,
+        )
 
         self.client.force_login(self.reader)
         response = self.client.get(reverse("admin:monitoring_overview"))
         for content in ("心跳已过期", "等待限流", "未初始化", "暂停", "controlled failure", str(incident)):
             self.assertContains(response, content)
-        self.assertEqual(response.context["task_counts"], {"active_count": 3, "paused_count": 1, "never_checked": 4})
+        self.assertEqual(response.context["task_counts"], {
+            "active_count": 3, "paused_count": 1, "exception_count": 1, "never_checked": 4,
+        })
         self.assertEqual(response.context["delivery_counts"], {"pending": 1, "retry": 0, "failed": 1})
         self.assertContains(response, reverse("admin:monitoring_delivery_change", args=[self.failed_delivery.pk]))
+        self.assertContains(response, reverse("admin:monitoring_updateevent_change", args=[recent.pk]))
+        self.assertContains(response, reverse("admin:monitoring_updateevent_changelist"))
+        self.assertContains(response, "事件记录")
         self.assertNotContains(response, self.channel.url_env)
+        for metric in response.context["overview_metrics"]:
+            with self.subTest(metric=metric["label"]):
+                changelist = self.client.get(metric["url"])
+                self.assertEqual(changelist.status_code, 200)
+                self.assertEqual(changelist.context["cl"].result_count, metric["value"])
 
         staff = get_user_model().objects.create_user("staff-without-overview", is_staff=True)
         self.client.force_login(staff)

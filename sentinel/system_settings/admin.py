@@ -8,6 +8,11 @@ from django.urls import path, reverse
 from django.utils.decorators import method_decorator
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_http_methods
+from unfold.admin import ModelAdmin
+from unfold.widgets import (
+    UnfoldAdminFileFieldWidget, UnfoldAdminIntegerFieldWidget, UnfoldAdminPasswordWidget,
+    UnfoldAdminSelectWidget, UnfoldAdminTextInputWidget,
+)
 
 from sentinel.monitoring.credentials import decrypt_secret, encrypt_secret
 from sentinel.monitoring.proxy_probe import probe_proxy
@@ -23,10 +28,24 @@ from .models import (
 PRESET_RETENTION_DAYS = (7, 30, 90)
 
 
+def can_view_log_retention_tab(request):
+    return request.user.has_perm("system_settings.change_logretentionsettings") or (
+        request.user.has_perm("system_settings.view_logretentionsettings")
+        and LogRetentionSettings.objects.filter(pk=1).exists()
+    )
+
+
+def can_view_backup_tab(request):
+    user = request.user
+    return user.is_active and user.is_staff and user.is_superuser
+
+
 class ProxyServerForm(forms.ModelForm):
-    username = forms.CharField(label="用户名", max_length=255, required=False, strip=False)
+    username = forms.CharField(
+        label="用户名", max_length=255, required=False, strip=False, widget=UnfoldAdminTextInputWidget,
+    )
     password = forms.CharField(
-        label="密码", required=False, strip=False, widget=forms.TextInput(attrs={"autocomplete": "off"}),
+        label="密码", required=False, strip=False, widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
     )
 
     class Meta:
@@ -72,7 +91,7 @@ class ProxyServerForm(forms.ModelForm):
 
 
 @admin.register(ProxyServer)
-class ProxyServerAdmin(admin.ModelAdmin):
+class ProxyServerAdmin(ModelAdmin):
     form = ProxyServerForm
     change_form_template = "admin/system_settings/proxyserver/change_form.html"
     list_display = ("name", "scheme", "host", "port", "enabled", "task_count")
@@ -129,6 +148,7 @@ class ProxyServerAdmin(admin.ModelAdmin):
 class LogRetentionForm(forms.ModelForm):
     retention_policy = forms.ChoiceField(
         label="保留期限",
+        widget=UnfoldAdminSelectWidget,
         choices=(
             ("forever", "永久保留"),
             *((str(days), f"保留 {days} 天") for days in PRESET_RETENTION_DAYS),
@@ -137,6 +157,7 @@ class LogRetentionForm(forms.ModelForm):
     )
     retention_days = forms.IntegerField(
         label="自定义天数", min_value=1, max_value=MAX_RETENTION_DAYS, required=False,
+        widget=UnfoldAdminIntegerFieldWidget,
     )
 
     class Meta:
@@ -166,7 +187,7 @@ class LogRetentionForm(forms.ModelForm):
 
 
 @admin.register(LogRetentionSettings)
-class LogRetentionAdmin(admin.ModelAdmin):
+class LogRetentionAdmin(ModelAdmin):
     form = LogRetentionForm
     change_form_template = "admin/system_settings/logretentionsettings/change_form.html"
     fields = ("retention_policy", "retention_days", "last_cleanup_at")
@@ -209,12 +230,12 @@ class LogRetentionAdmin(admin.ModelAdmin):
 class BackupExportForm(forms.Form):
     password = forms.CharField(
         label="备份密码", min_length=MIN_BACKUP_PASSWORD_LENGTH, max_length=MAX_BACKUP_PASSWORD_LENGTH,
-        strip=False, widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
+        strip=False, widget=UnfoldAdminPasswordWidget(attrs={"autocomplete": "new-password"}),
         help_text=f"请输入 {MIN_BACKUP_PASSWORD_LENGTH} 至 {MAX_BACKUP_PASSWORD_LENGTH} 个字符。还原时需要此密码。",
     )
     password_confirmation = forms.CharField(
         label="确认密码", max_length=MAX_BACKUP_PASSWORD_LENGTH, strip=False,
-        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
+        widget=UnfoldAdminPasswordWidget(attrs={"autocomplete": "new-password"}),
     )
 
     def clean(self):
@@ -228,12 +249,12 @@ class BackupExportForm(forms.Form):
 
 class BackupRestoreForm(forms.Form):
     file = forms.FileField(
-        label="备份文件", widget=forms.FileInput(attrs={"accept": ".rsbackup"}),
+        label="备份文件", widget=UnfoldAdminFileFieldWidget(attrs={"accept": ".rsbackup"}),
         help_text=f"选择 .rsbackup 文件，最大 {MAX_BACKUP_BYTES // (1024 * 1024)} MiB。",
     )
     password = forms.CharField(
         label="备份密码", min_length=MIN_BACKUP_PASSWORD_LENGTH, max_length=MAX_BACKUP_PASSWORD_LENGTH,
-        strip=False, widget=forms.PasswordInput(attrs={"autocomplete": "off"}),
+        strip=False, widget=UnfoldAdminPasswordWidget(attrs={"autocomplete": "off"}),
     )
 
     def clean_file(self):
@@ -244,9 +265,9 @@ class BackupRestoreForm(forms.Form):
 
 
 @admin.register(ConfigurationBackup)
-class ConfigurationBackupAdmin(admin.ModelAdmin):
+class ConfigurationBackupAdmin(ModelAdmin):
     def has_module_permission(self, request):
-        return request.user.is_active and request.user.is_staff and request.user.is_superuser
+        return can_view_backup_tab(request)
 
     def has_view_permission(self, request, obj=None):
         return self.has_module_permission(request)

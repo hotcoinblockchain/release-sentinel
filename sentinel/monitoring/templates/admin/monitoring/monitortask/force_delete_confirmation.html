@@ -1,0 +1,30 @@
+{% extends "admin/base_site.html" %}
+{% load unfold %}
+
+{% block content %}
+  <section class="border border-base-200 rounded-default shadow-xs dark:border-base-800">
+    <div class="px-4 py-3">
+      <h2 class="font-semibold text-important">确认强制删除监控任务</h2>
+      {% if selection_changed %}
+        <p class="mt-2" role="status">所选任务或关联记录有变化。请核对当前清单后重新确认。</p>
+      {% endif %}
+      <p class="mt-2">将永久删除以下 {{ tasks|length }} 个任务，包含其检测项和观测记录，以及关联的 {{ event_count }} 条事件记录、{{ delivery_count }} 条投递记录。此操作不可撤销。</p>
+      <p class="mt-2">已经发出的通知无法撤回。</p>
+      <ul class="mt-2 leading-relaxed">
+        {% for task in tasks %}
+          <li>{{ task }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    <form method="post" action="{% url 'admin:monitoring_monitortask_force_delete' %}"
+          class="border-t border-base-200 px-4 py-3 dark:border-base-800">
+      {% csrf_token %}
+      <input type="hidden" name="confirmation" value="{{ confirmation }}">
+      <div class="flex flex-wrap gap-2">
+        {% url "admin:monitoring_monitortask_changelist" as task_list_url %}
+        {% component "unfold/components/button.html" with href=task_list_url variant="default" %}取消{% endcomponent %}
+        {% component "unfold/components/button.html" with submit=1 variant="danger" %}确认强制删除{% endcomponent %}
+      </div>
+    </form>
+  </section>
+{% endblock %}

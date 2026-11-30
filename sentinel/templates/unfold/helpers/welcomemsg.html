@@ -1,0 +1,32 @@
+{% load i18n unfold %}
+
+<div class="flex flex-row grow font-semibold items-center min-w-0 me-3">
+    {% if is_nav_sidebar_enabled and not is_popup %}
+        <button type="button"
+                class="cursor-pointer flex gap-1.5 items-center shrink-0 rounded-default px-2 py-1.5 text-sm hover:bg-base-100 dark:hover:bg-white/[.06]"
+                aria-controls="nav-sidebar"
+                x-bind:aria-expanded="sidebarOpen"
+                x-bind:aria-label="sidebarOpen ? '隐藏侧栏' : '显示侧栏'"
+                x-bind:title="sidebarOpen ? '隐藏侧栏' : '显示侧栏'"
+                x-on:click="sidebarToggle()">
+            <span class="material-symbols-outlined md-18 rtl:-scale-x-100" aria-hidden="true">dock_to_right</span>
+            <span class="hidden sm:inline" x-text="sidebarOpen ? '隐藏侧栏' : '显示侧栏'">显示侧栏</span>
+        </button>
+
+        <span class="block bg-base-200 h-5 mx-2 w-px dark:bg-base-700"></span>
+    {% endif %}
+
+    {% if not is_popup %}
+        {% include "unfold/helpers/header_back_button.html" %}
+    {% endif %}
+
+    <h1 class="overflow-hidden leading-5 text-important flex items-center whitespace-nowrap xl:text-base">
+        {% header_title %}
+
+        {% if cl and cl.full_result_count != cl.result_count and cl.paginator|class_name != "InfinitePaginator" %}
+            <span class="font-medium ms-2 text-subtle text-xs">
+                {% blocktranslate count counter=cl.result_count %}{{ counter }} result{% plural %}{{ counter }} results{% endblocktranslate %} (<a href="?{% if cl.is_popup %}_popup=1{% endif %}">{% if cl.show_full_result_count %}{% blocktranslate with full_result_count=cl.full_result_count %}{{ full_result_count }} total{% endblocktranslate %}{% else %}{% translate "Show all" %}{% endif %}</a>)
+            </span>
+        {% endif %}
+    </h1>
+</div>

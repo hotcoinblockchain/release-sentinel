@@ -1,0 +1,9 @@
+{% extends "admin/delete_confirmation.html" %}
+
+{% block content %}
+  {% if protected and not perms_lacking %}
+    {% include "admin/monitoring/monitortask/delete_blocked.html" with task=object %}
+  {% else %}
+    {{ block.super }}
+  {% endif %}
+{% endblock %}

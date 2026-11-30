@@ -1,33 +1,24 @@
 {% extends "admin/base_site.html" %}
-{% load i18n %}
-
-{% block nav-breadcrumbs %}
-<nav aria-label="{% translate 'Breadcrumbs' %}">
-  <div class="breadcrumbs">
-    <a href="{% url 'admin:index' %}">{% translate 'Home' %}</a>
-    › <a href="{% url 'admin:app_list' app_label='system_settings' %}">系统设置</a>
-    › {{ title }}
-  </div>
-</nav>
-{% endblock %}
+{% load unfold %}
 
 {% block content %}
-<div id="content-main">
-  <div class="module">
-    <table>
-      <tbody>
-        <tr>
-          <th scope="row">版本号</th>
-          <td>{{ build.version|default:"版本号不可用" }}</td>
-        </tr>
-        <tr>
-          <th scope="row">Commit ID</th>
-          <td>{% if build.commit %}<code>{{ build.commit }}</code>{% else %}提交号不可用{% endif %}
-            {% if build.dirty %}<span>（工作区有未提交的改动）</span>{% endif %}</td>
-        </tr>
-        <tr>
-          <th scope="row">打包发布时间</th>
-          <td>
+  <div id="content-main">
+    {% component "unfold/components/card.html" %}
+      <dl class="flex flex-col gap-4">
+        <div>
+          <dt class="mb-1 font-semibold text-important">版本号</dt>
+          <dd>{{ build.version|default:"版本号不可用" }}</dd>
+        </div>
+        <div>
+          <dt class="mb-1 font-semibold text-important">Commit ID</dt>
+          <dd>
+            {% if build.commit %}<code class="break-all">{{ build.commit }}</code>{% else %}提交号不可用{% endif %}
+            {% if build.dirty %}<span>（工作区有未提交的改动）</span>{% endif %}
+          </dd>
+        </div>
+        <div>
+          <dt class="mb-1 font-semibold text-important">打包发布时间</dt>
+          <dd>
             {% if built_at %}
               <time datetime="{{ built_at|date:'c' }}">{{ built_at|date:'Y-m-d H:i:s O' }}</time>
             {% elif build.packaged %}
@@ -35,10 +26,9 @@
             {% else %}
               未打包（源码运行）
             {% endif %}
-          </td>
-        </tr>
-      </tbody>
-    </table>
+          </dd>
+        </div>
+      </dl>
+    {% endcomponent %}
   </div>
-</div>
 {% endblock %}

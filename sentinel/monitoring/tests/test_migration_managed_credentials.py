@@ -6,7 +6,7 @@ from sentinel.monitoring.models import CredentialReference, Delivery, WebhookCha
 
 
 class ManagedCredentialsMigrationTests(TransactionTestCase):
-    latest = ("monitoring", "0010_registry_sources")
+    latest = ("monitoring", "0011_queuerecord")
 
     def test_legacy_credential_keeps_id_environment_and_task_binding(self):
         before = ("monitoring", "0005_default_notification_channel")

@@ -5,8 +5,10 @@ from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
+from .delivery import cancel_deliveries
 from .models import CredentialReference, Delivery, Detection, MonitorTask, UpdateEvent, WebhookChannel
-from .registry_config import DEFAULT_NPM_REGISTRY, REGISTRY_TARGET_FIELDS, normalize_registry_rules
+from .registry_config import DEFAULT_NPM_REGISTRY, REGISTRY_SOURCES, REGISTRY_TARGET_FIELDS, normalize_registry_rules
+from .task_queue import CHECK, CONNECTION_TEST, enqueue_tasks, sync_paused_check
 
 
 TASK_FIELDS = (
@@ -55,14 +57,12 @@ def reset_alert(item):
 
 
 def cancel_alert_deliveries(detection_ids):
-    Delivery.objects.filter(
+    deliveries = Delivery.objects.filter(
         event__detection_id__in=detection_ids,
         event__event_type__in=(UpdateEvent.Type.SOURCE_FAILED, UpdateEvent.Type.SOURCE_RECOVERED),
         status__in=(Delivery.Status.PENDING, Delivery.Status.RETRY),
-    ).update(
-        status=Delivery.Status.CANCELED, next_attempt_at=None, updated_at=timezone.now(),
-        last_error="告警已停用或监控范围已结束。",
     )
+    cancel_deliveries(deliveries, "告警已停用或监控范围已结束。")
 
 
 def source_scope(task):
@@ -99,6 +99,30 @@ def authentication_scope(task):
     else:
         credentials = ()
     return task.git_auth, credentials
+
+
+def detection_scope(source, kind, rules):
+    # Previously saved rules may omit optional defaults now carried by the form.
+    if not isinstance(rules, dict):
+        return rules
+    if source in REGISTRY_SOURCES and kind == Detection.Kind.VERSION:
+        try:
+            return normalize_registry_rules(source, rules)
+        except (ValueError, TypeError, AttributeError):
+            return rules
+    if kind == Detection.Kind.VERSION:
+        defaults = {"strategy": "single", "strip_v": False, "include": "", "exclude": ""}
+        if source == MonitorTask.Source.DIRECTORY:
+            defaults.update(strategy="all", entry_type="any", entry_include="", entry_exclude="")
+        return {**defaults, **rules}
+    if kind == Detection.Kind.TAG or (source == MonitorTask.Source.GITLAB and kind == Detection.Kind.RELEASE):
+        return {"include": "", "exclude": "", **rules}
+    if source == MonitorTask.Source.GITHUB and kind == Detection.Kind.RELEASE:
+        return {
+            "include_prereleases": False,
+            **{key: value for key, value in rules.items() if key not in GITHUB_RELEASE_NOTIFICATION_FIELDS},
+        }
+    return rules
 
 
 @transaction.atomic
@@ -140,25 +164,26 @@ def save_task_configuration(task, rules):
                 reschedule = connection_changed = True
             continue
 
-        rule_changed = enabled and item.rules != rules[kind]
-        scope_changed = rule_changed
-        if rule_changed and task.source == MonitorTask.Source.GITHUB and kind == Detection.Kind.RELEASE:
-            previous_scope = item.rules.keys() - GITHUB_RELEASE_NOTIFICATION_FIELDS
-            next_scope = rules[kind].keys() - GITHUB_RELEASE_NOTIFICATION_FIELDS
-            scope_changed = (
-                {key: item.rules[key] for key in previous_scope}
-                != {key: rules[kind][key] for key in next_scope}
-            )
+        new_rules = rules.get(kind)
+        rule_changed = enabled and item.rules != new_rules
+        scope_changed = rule_changed and (
+            detection_scope(current.source, kind, item.rules) != detection_scope(task.source, kind, new_rules)
+        )
+        if rule_changed and not scope_changed and not source_changed and not (
+            task.source == MonitorTask.Source.GITHUB and kind == Detection.Kind.RELEASE
+        ):
+            # The original representation also carries the existing web cache identity.
+            new_rules, rule_changed = item.rules, False
         reset = source_changed or scope_changed
         toggle = item.enabled != enabled
         if not (reset or auth_changed or proxy_changed or eligibility_changed or toggle or alert_change):
             if rule_changed:
-                item.rules = rules[kind]
+                item.rules = new_rules
                 item.save(update_fields=["rules"])
             continue
         item.enabled = enabled
         if enabled:
-            item.rules = rules[kind]
+            item.rules = new_rules
         item.revision += 1
         fields = ["enabled", "rules", "revision"]
         if reset:
@@ -194,6 +219,8 @@ def save_task_configuration(task, rules):
         current.connection_preview = {}
         fields.extend(("connection_status", "connection_checked_at", "connection_error", "connection_preview"))
     current.save(update_fields=fields)
+    if eligibility_changed:
+        sync_paused_check(current)
     if canceled_ids:
         cancel_alert_deliveries(canceled_ids)
 
@@ -209,19 +236,21 @@ def set_tasks_enabled(task_ids, enabled):
         task.schedule_revision += 1
         task.next_check_at = now
         task.save(update_fields=("enabled", "status", "schedule_revision", "next_check_at", "updated_at"))
+        sync_paused_check(task)
     return len(tasks)
 
 
-def queue_checks(task_ids):
-    return MonitorTask.objects.filter(pk__in=task_ids, enabled=True).update(
-        check_requested_at=timezone.now(), request_revision=F("request_revision") + 1,
+def queue_checks(task_ids, *, batch_id=None):
+    return enqueue_tasks(
+        MonitorTask.objects.filter(pk__in=task_ids, enabled=True),
+        CHECK, "check_requested_at", "request_revision", batch_id=batch_id,
     )
 
 
-def queue_connection_tests(task_ids):
-    return MonitorTask.objects.filter(pk__in=task_ids).update(
-        connection_requested_at=timezone.now(),
-        connection_request_revision=F("connection_request_revision") + 1,
+def queue_connection_tests(task_ids, *, batch_id=None):
+    return enqueue_tasks(
+        MonitorTask.objects.filter(pk__in=task_ids),
+        CONNECTION_TEST, "connection_requested_at", "connection_request_revision", batch_id=batch_id,
     )
 
 

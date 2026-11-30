@@ -48,6 +48,8 @@ class ConfigurationDeletionTests(TestCase):
         confirmation = self.client.get(self.delete_url(task))
         self.assertFalse(confirmation.context["perms_lacking"])
         self.assertFalse(confirmation.context["protected"])
+        self.assertContains(confirmation, "确认删除")
+        self.assertContains(confirmation, 'name="post" value="yes"')
         self.assertTrue(MonitorTask.objects.filter(pk=task.pk).exists())
         response = self.client.post(self.delete_url(task), {"post": "yes"})
         self.assertRedirects(response, reverse("admin:monitoring_monitortask_changelist"))
@@ -65,14 +67,25 @@ class ConfigurationDeletionTests(TestCase):
         )
 
         for response in (
+            self.client.get(self.delete_url(tracked)),
             self.client.post(self.delete_url(tracked), {"post": "yes"}),
+            self.bulk_delete(tracked),
             self.bulk_delete(tracked, clean, confirm=True),
         ):
             self.assertFalse(response.context["perms_lacking"])
+            self.assertContains(response, "监控任务受删除保护")
+            self.assertContains(response, "返回监控任务")
             self.assertContains(response, str(event))
+            self.assertNotContains(response, 'name="post" value="yes"')
+        self.assertContains(
+            self.bulk_delete(tracked), f'{reverse("admin:monitoring_updateevent_changelist")}?task={tracked.pk}',
+        )
         self.assertEqual(MonitorTask.objects.filter(pk__in=[clean.pk, tracked.pk]).count(), 2)
         self.assertTrue(UpdateEvent.objects.filter(pk=event.pk).exists())
-        self.assertFalse(self.bulk_delete(clean).context["protected"])
+        confirmation = self.bulk_delete(clean)
+        self.assertFalse(confirmation.context["protected"])
+        self.assertContains(confirmation, "确认删除")
+        self.assertContains(confirmation, 'name="post" value="yes"')
         self.assertEqual(self.bulk_delete(clean, confirm=True).status_code, 302)
         self.assertFalse(MonitorTask.objects.filter(pk=clean.pk).exists())
 

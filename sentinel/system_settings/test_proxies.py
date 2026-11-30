@@ -87,7 +87,10 @@ class ProxyConnectivityAdminTests(TestCase):
 
     @patch("sentinel.system_settings.admin.probe_proxy", return_value=42)
     def test_test_action_is_explicit_and_can_check_a_disabled_proxy(self, probe):
-        self.assertContains(self.client.get(self.url), "测试代理连通性（Google）")
+        response = self.client.get(self.url)
+        self.assertContains(response, 'data-bulk-action="test_proxy_connectivity"')
+        self.assertContains(response, "测试代理连通性（Google）")
+        self.assertNotContains(response, '<select name="action"')
         probe.assert_not_called()
         self.assertContains(self.submit(self.proxy), "HTTP 204，耗时 42 ms")
         probe.assert_called_once_with(self.proxy)
@@ -101,7 +104,7 @@ class ProxyConnectivityAdminTests(TestCase):
         viewer = get_user_model().objects.create_user("connectivity-viewer", is_staff=True)
         viewer.user_permissions.add(Permission.objects.get(codename="view_proxyserver"))
         self.client.force_login(viewer)
-        self.assertNotContains(self.client.get(self.url), "测试代理连通性（Google）")
+        self.assertNotContains(self.client.get(self.url), 'data-bulk-action="test_proxy_connectivity"')
         self.submit(self.proxy)
         probe.assert_not_called()
 

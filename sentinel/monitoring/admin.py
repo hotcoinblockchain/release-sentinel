@@ -1,20 +1,31 @@
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+from uuid import UUID, uuid4
 
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.actions import delete_selected as django_delete_selected
-from django.contrib.admin.utils import display_for_field, flatten
+from django.contrib.admin.utils import display_for_field, flatten, unquote
 from django.contrib.admin.views.autocomplete import AutocompleteJsonView
 from django.contrib.admin.widgets import AutocompleteSelectMultiple
+from django.core import signing
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import Q, QuerySet
-from django.urls import path
+from django.http import Http404, HttpResponseBadRequest, HttpResponseRedirect
+from django.template.response import TemplateResponse
+from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.utils.html import format_html, format_html_join
+from django.utils.text import Truncator
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
+from django.views.decorators.http import require_POST
+from unfold import widgets as unfold_widgets
+from unfold.admin import ModelAdmin, TabularInline
+from unfold.decorators import display
+from unfold.widgets import UnfoldAdminTextInputWidget, UnfoldAdminTextareaWidget
 
+from sentinel.admin_labels import SOURCE_LABELS
 from sentinel.presentation_time import local_timestamp
 
 from .configuration import (
@@ -48,6 +59,7 @@ from .models import (
     Detection,
     MonitorTask,
     ObservedObject,
+    QueueRecord,
     UpdateEvent,
     WebhookChannel,
     WorkerHeartbeat,
@@ -99,21 +111,21 @@ REGISTRY_AUTH_GROUPS = (("docker",), ("npm",))
 REGISTRY_MODE_CHOICES = (("new", "新版本"), ("digest", "指定 Tag 的镜像更新"), ("dist_tag", "dist-tag 指向变化"))
 
 TASK_FIELDSETS = (
-    ("基本信息", {"fields": ("name", "source", "enabled")}),
-    ("来源连接", {"fields": (
+    ("基本信息", {"fields": ("name", "software_group", "source", "enabled")}),
+    ("数据源配置", {"fields": (
         "github_url", "gitlab_api_url", "gitlab_project", "api_access", "git_remote_url", "git_auth",
         "git_username_credential", "token_credential", "ssh_key_credential", "web_url",
         "maven_group", "registry_target", "registry_url", "registry_auth", "registry_username", "registry_token",
     )}),
-    ("监控内容", {"fields": (
+    ("检测规则", {"fields": (
         "checks", "commit_branch", "include_prereleases", *GITHUB_RELEASE_NOTIFICATION_FIELDS,
         "release_include", "release_exclude", "tag_include", "tag_exclude",
         "entry_type", "version_pattern", "entry_include", "entry_exclude", "version_strategy", "version_strip_v",
         "version_include", "version_exclude", "registry_mode", "registry_tag", "registry_include", "registry_exclude",
-        "registry_include_prereleases", "registry_include_yanked", "extraction_preview",
+        "registry_include_prereleases", "registry_include_yanked",
     )}),
-    ("执行设置", {"fields": ("interval_minutes", "proxy", "auth_scope")}),
-    ("通知设置", {"fields": ("channels", "failure_alerts_enabled", "failure_threshold")}),
+    ("检查与网络", {"fields": ("interval_minutes", "proxy", "auth_scope")}),
+    ("通知与故障告警", {"fields": ("channels", "failure_alerts_enabled", "failure_threshold")}),
 )
 TASK_FIELD_CONDITIONS = {
     "github_url": (("github",),),
@@ -223,6 +235,7 @@ class NotificationChannelAutocomplete(AutocompleteSelectMultiple):
 
     def build_attrs(self, base_attrs, extra_attrs=None):
         attrs = super().build_attrs(base_attrs, extra_attrs=extra_attrs)
+        attrs["class"] = f'{attrs["class"]} unfold-admin-autocomplete'
         attrs["data-placeholder"] = "不发送通知"
         return attrs
 
@@ -266,7 +279,7 @@ class MonitorTaskForm(forms.ModelForm):
         "token_credential": "token_env", "git_username_credential": "git_username_env", "ssh_key_credential": "ssh_key_env",
     }
     github_url = forms.CharField(
-        label="Github 仓库链接", max_length=2048, required=False,
+        label="GitHub 仓库链接", max_length=2048, required=False,
         widget=forms.TextInput(attrs={"inputmode": "url", "placeholder": "https://github.com/owner/repo"}),
         help_text="粘贴仓库首页或 HTTPS 克隆链接，格式为 https://github.com/owner/repository。",
     )
@@ -359,13 +372,13 @@ class MonitorTaskForm(forms.ModelForm):
             "gitlab_project": "填写数字项目 ID 或完整项目路径，例如 group/subgroup/project。",
             "git_remote_url": "支持 HTTPS、ssh:// 和 git@host:group/project.git 形式。",
             "web_url": "填写静态网页或下载目录索引的 HTTP 或 HTTPS URL。",
-            "token_credential": "通用Git 使用账号密码凭据时可留空。",
+            "token_credential": "通用 Git 使用账号密码凭据时可留空。",
             "auth_scope": "高级设置。同一 API Token 的访问权限改变时，可更新此标记以使用新的请求缓存。",
             "proxy": "仅用于此任务访问数据源，覆盖正式检查、连接测试和提取预览。",
             "registry_url": f"留空使用 {DEFAULT_NPM_REGISTRY}。支持兼容 Registry 的地址与路径前缀。",
         }
         labels = {
-            "gitlab_api_url": "Gitlab 实例地址", "token_credential": "API Token 凭据",
+            "gitlab_api_url": "GitLab 实例地址", "token_credential": "API Token 凭据",
             "git_username_credential": "通用账号密码或用户名凭据", "ssh_key_credential": "SSH 密钥凭据",
         }
 
@@ -376,6 +389,21 @@ class MonitorTaskForm(forms.ModelForm):
         self.allow_disabled_channel_bindings = allow_disabled_channel_bindings
         self.allow_missing_registry_token = allow_missing_registry_token
         self.admin_configuration = "token_env" not in self.fields
+        if self.admin_configuration:
+            widget_types = {
+                forms.TextInput: unfold_widgets.UnfoldAdminTextInputWidget,
+                forms.Textarea: unfold_widgets.UnfoldAdminTextareaWidget,
+                forms.Select: unfold_widgets.UnfoldAdminSelectWidget,
+                forms.CheckboxInput: unfold_widgets.UnfoldBooleanWidget,
+                forms.CheckboxSelectMultiple: unfold_widgets.UnfoldAdminCheckboxSelectMultipleWidget,
+            }
+            for field in self.fields.values():
+                if widget := widget_types.get(type(field.widget)):
+                    field.widget = widget(attrs=field.widget.attrs)
+                    if isinstance(field, forms.ChoiceField):
+                        field.widget.choices = field.choices
+        if source := self.fields.get("source"):
+            source.choices = [(value, SOURCE_LABELS.get(value, label)) for value, label in source.choices]
         self.setup_api_access()
         for field, old_field in self.legacy_references.items():
             if (
@@ -549,6 +577,7 @@ class MonitorTaskForm(forms.ModelForm):
             cleaned["git_auth"] = cleaned["git_auth"] or self.instance.git_auth
         if self.admin_configuration:
             inactive = set(self.inactive_task_fields)
+            inactive.add("software_group")
             access = cleaned.get("api_access")
             clear_token = source in API_SOURCES and access == "anonymous"
             preserve_omitted_fields(self, inactive - {"token_credential"} if clear_token else inactive)
@@ -804,7 +833,7 @@ def is_branch_name(branch):
     return all(part and not part.startswith(".") and not part.endswith(".lock") for part in branch.split("/"))
 
 
-class DetectionInline(admin.TabularInline):
+class DetectionInline(TabularInline):
     model = Detection
     extra = 0
     can_delete = False
@@ -821,16 +850,37 @@ class DetectionInline(admin.TabularInline):
         return False
 
 
+class TaskSourceFilter(admin.SimpleListFilter):
+    title = "数据源"
+    parameter_name = "source__exact"
+
+    def lookups(self, request, model_admin):
+        return [(value, SOURCE_LABELS.get(value, label)) for value, label in MonitorTask.Source.choices]
+
+    def queryset(self, request, queryset):
+        return queryset.filter(source=self.value()) if self.value() is not None else queryset
+
+
+def queue_feedback(model_admin, request, batch_id, text):
+    url = reverse(
+        f"{model_admin.admin_site.name}:monitoring_queuerecord_changelist", query={"batch": batch_id},
+    )
+    model_admin.message_user(
+        request, format_html('<a class="font-semibold underline" href="{}">{}</a>', url, text), messages.SUCCESS,
+    )
+
+
 @admin.register(MonitorTask)
-class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, admin.ModelAdmin):
+class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ModelAdmin):
+    force_delete_confirmation_salt = "release-sentinel.force-delete-tasks"
     form = MonitorTaskForm
     change_form_template = "admin/monitoring/monitortask/change_form.html"
     inlines = (DetectionInline,)
     list_display = (
-        "name", "source", "repository_name", "task_group", "enabled", "active_checks", "status",
-        "queue_status", "last_checked_at", "next_check_at", "connection_test_status", "notification_channels",
+        "name", "repository_name", "task_source", "active_checks", "task_status_summary", "last_checked_at",
+        "next_check_at", "task_runtime_link",
     )
-    list_filter = ("source", "enabled", "status")
+    list_filter = (TaskSourceFilter, "enabled", "status")
     search_fields = (
         "name", "software_group", "owner", "repo", "gitlab_project", "git_remote_url", "web_url",
         "registry_target", "maven_group", "registry_url",
@@ -842,7 +892,7 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ad
     runtime_fields = ("status", "queue_status", "check_requested_at", "last_checked_at", "next_check_at")
     connection_fields = ("connection_test_status", "connection_checked_at", "connection_error")
     readonly_fields = (
-        *runtime_fields, *connection_fields, "extraction_preview", "config_id", "software_group", "notification_channels",
+        *runtime_fields, *connection_fields, "extraction_preview", "config_id", "task_source", "notification_channels",
     )
     fieldsets = TASK_FIELDSETS
 
@@ -853,9 +903,17 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ad
         return [
             path("overview/", self.admin_site.admin_view(self.overview), name="monitoring_overview"),
             path(
+                "force-delete/", self.admin_site.admin_view(self.force_delete_view),
+                name="monitoring_monitortask_force_delete",
+            ),
+            path(
                 "channel-choices/",
                 self.admin_site.admin_view(NotificationChannelAutocompleteView.as_view(admin_site=self.admin_site)),
                 name="monitoring_notification_channel_choices",
+            ),
+            path(
+                "<path:object_id>/operate/<str:operation>/", self.admin_site.admin_view(self.operate_task),
+                name="monitoring_monitortask_operation",
             ),
         ] + super().get_urls()
 
@@ -878,16 +936,19 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ad
     def get_fieldsets(self, request, obj=None):
         fields = super().get_fieldsets(request, obj)
         if obj is not None and not self.has_change_permission(request, obj):
+            inactive = set(self.form(instance=obj).inactive_task_fields)
+            inactive.add("registry_token")
             fields = tuple(
-                (title, {"fields": ("notification_channels", "failure_alerts_enabled", "failure_threshold")})
-                if title == "通知设置" else (title, {
-                    **options, "fields": tuple(name for name in options["fields"] if name != "registry_token"),
-                }) for title, options in fields
+                (title, {**options, "fields": tuple({"source": "task_source", "channels": "notification_channels"}
+                                                    .get(name, name) for name in options["fields"] if name not in inactive)})
+                for title, options in fields if set(options["fields"]) - inactive
             )
         if obj is not None:
+            connection_fields = self.connection_fields + (("extraction_preview",) if obj.uses_version_detection else ())
             return (
                 *fields,
-                ("运行信息", {"fields": (*self.runtime_fields, *self.connection_fields, "software_group", "config_id")}),
+                ("检查状态", {"fields": (*self.runtime_fields, "config_id"), "classes": ("task-runtime",)}),
+                ("连接测试", {"fields": connection_fields, "classes": ("task-runtime",)}),
             )
         return fields
 
@@ -905,18 +966,79 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ad
             },
             release_notification_marker=form.add_prefix(RELEASE_NOTIFICATION_MARKER),
         )
+        if obj is not None and not context.get("is_popup"):
+            context["tab_list"] = [*context.get("tab_list", []), {
+                "models": [{"name": self.opts.label_lower, "detail": True}],
+                "items": [
+                    {"title": "任务配置", "inline": "general", "link": "", "has_permission": True},
+                    {"title": "运行状态", "inline": "task-runtime", "link": "", "has_permission": True},
+                ],
+            }]
+            self.add_task_runtime_context(request, context, obj)
         return super().render_change_form(request, context, add=add, change=change, form_url=form_url, obj=obj)
+
+    def add_task_runtime_context(self, request, context, task):
+        context["task_history_links"] = [
+            (label, reverse(
+                f"admin:monitoring_{model._meta.model_name}_changelist", current_app=self.admin_site.name,
+            ) + "?" + urlencode({"task": task.pk}))
+            for model, label in (
+                (Detection, "检测项"), (ObservedObject, "已观测对象"),
+                (UpdateEvent, "事件记录"), (Delivery, "投递记录"),
+            )
+            if self.admin_site.get_model_admin(model).has_view_or_change_permission(request)
+        ]
+        if self.has_operate_permission(request):
+            operations = [("pause", "暂停任务"), ("check", "立即检查")] if task.enabled else [("enable", "启用任务")]
+            operations.append(("connection", "测试连接／提取预览" if task.uses_version_detection else "测试连接"))
+            context["task_operations"] = [(f"task-{operation}", label, reverse(
+                "admin:monitoring_monitortask_operation", args=(task.pk, operation), current_app=self.admin_site.name,
+            )) for operation, label in operations]
+
+    def task_runtime_url(self, task):
+        return reverse("admin:monitoring_monitortask_change", args=(task.pk,), current_app=self.admin_site.name) + "#task-runtime"
+
+    @method_decorator(require_POST)
+    def operate_task(self, request, object_id, operation):
+        if not self.has_operate_permission(request):
+            raise PermissionDenied
+        task = self.get_object(request, unquote(object_id))
+        if task is None:
+            raise Http404
+        if not self.has_view_or_change_permission(request, task):
+            raise PermissionDenied
+        handler = {
+            "enable": self.enable_tasks, "pause": self.pause_tasks,
+            "check": self.request_checks, "connection": self.request_connection_tests,
+        }.get(operation)
+        if handler is None:
+            raise Http404
+        handler(request, self.get_queryset(request).filter(pk=task.pk))
+        return HttpResponseRedirect(self.task_runtime_url(task))
 
     @admin.display(description="目标")
     def repository_name(self, obj):
         target = obj.repository
         return format_html('<span class="task-list-target" title="{}">{}</span>', target, target)
 
-    @admin.display(description="分组", ordering="software_group")
-    def task_group(self, obj):
-        return obj.software_group
+    @admin.display(description="数据源", ordering="source")
+    def task_source(self, obj):
+        return SOURCE_LABELS.get(obj.source, obj.get_source_display())
 
-    @admin.display(description="Github 仓库链接", empty_value="—")
+    @admin.display(description="状态", ordering="status")
+    def task_status_summary(self, obj):
+        states = [f"连接：{self.connection_test_status(obj)}"]
+        if obj.check_requested_at is not None and obj.enabled:
+            states.append("检查已排队")
+        if not obj.channels.all():
+            states.append("不发送通知")
+        return format_html("<strong>{}</strong><br><small>{}</small>", obj.get_status_display(), " · ".join(states))
+
+    @admin.display(description="操作")
+    def task_runtime_link(self, obj):
+        return format_html('<a href="{}">运行状态</a>', self.task_runtime_url(obj))
+
+    @admin.display(description="GitHub 仓库链接", empty_value="—")
     def github_url(self, obj):
         if url := obj.github_repository_url:
             return format_html('<a href="{}">{}</a>', url, url)
@@ -946,7 +1068,7 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ad
     def extraction_preview(self, obj):
         preview = obj.connection_preview if obj else None
         if not preview:
-            return "保存任务后，在任务列表执行「测试连接／提取预览（加入队列）」。"
+            return "使用「测试连接／提取预览」排队生成预览。"
         if obj.is_registry_source:
             return self.display_registry_preview(obj.source, preview)
         counts = format_html_join(
@@ -1016,6 +1138,68 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ad
             permissions.discard(UpdateEvent._meta.verbose_name)
         return deleted, counts, permissions, protected
 
+    @method_decorator(require_POST)
+    def force_delete_view(self, request):
+        dependency_admins = (self.admin_site.get_model_admin(model) for model in (UpdateEvent, Delivery))
+        if not self.has_delete_permission(request) or not all(
+            model_admin.has_delete_permission(request) for model_admin in dependency_admins
+        ):
+            raise PermissionDenied
+
+        signed = request.POST.get("confirmation")
+        selection = None
+        if signed:
+            try:
+                selection = signing.loads(signed, salt=self.force_delete_confirmation_salt, max_age=15 * 60)
+            except signing.BadSignature:
+                return HttpResponseBadRequest("删除确认无效或已过期，请重新选择任务。")
+            if selection["user"] != request.user.pk:
+                raise PermissionDenied
+            task_ids = selection["task_ids"]
+        else:
+            try:
+                task_ids = sorted({int(value) for value in request.POST.getlist("task_id")})
+            except ValueError:
+                return HttpResponseBadRequest("请选择有效的监控任务。")
+        if not task_ids or any(not 0 < task_id < 2**63 for task_id in task_ids):
+            return HttpResponseBadRequest("请选择有效的监控任务。")
+
+        queryset = self.get_queryset(request).prefetch_related(None).filter(pk__in=task_ids)
+        with transaction.atomic(using=queryset.db):
+            tasks = list(queryset.select_for_update())
+            if len(tasks) != len(task_ids):
+                raise Http404("所选任务已变更，请重新选择。")
+            if not all(self.has_delete_permission(request, obj) for obj in tasks):
+                raise PermissionDenied
+            events = UpdateEvent.objects.using(queryset.db).filter(detection__task_id__in=task_ids)
+            deliveries = Delivery.objects.using(queryset.db).filter(event__in=events)
+            counts = [events.count(), deliveries.count()]
+            if selection is not None and selection["counts"] == counts:
+                self.log_deletions(request, tasks)
+                deliveries.delete()
+                events.delete()
+                self.delete_queryset(request, queryset)
+                self.message_user(
+                    request, f"已强制删除 {len(tasks)} 个监控任务、{counts[0]} 条事件记录和 {counts[1]} 条投递记录。",
+                    messages.SUCCESS,
+                )
+                return HttpResponseRedirect(reverse(f"{self.admin_site.name}:monitoring_monitortask_changelist"))
+
+        request.current_app = self.admin_site.name
+        return TemplateResponse(request, "admin/monitoring/monitortask/force_delete_confirmation.html", {
+            **self.admin_site.each_context(request),
+            "opts": self.opts,
+            "title": "确认强制删除监控任务",
+            "tasks": tasks,
+            "event_count": counts[0],
+            "delivery_count": counts[1],
+            "selection_changed": selection is not None,
+            "confirmation": signing.dumps(
+                {"user": request.user.pk, "task_ids": task_ids, "counts": counts},
+                salt=self.force_delete_confirmation_salt, compress=True,
+            ),
+        })
+
     def has_operate_permission(self, request):
         return self.has_change_permission(request) or request.user.has_perm("monitoring.operate_monitortask")
 
@@ -1031,17 +1215,19 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, ad
 
     @admin.action(description="立即检查所选任务（加入队列）", permissions=["operate"])
     def request_checks(self, request, queryset):
-        count = queue_checks(list(queryset.values_list("pk", flat=True)))
+        batch_id = uuid4()
+        count = queue_checks(list(queryset.values_list("pk", flat=True)), batch_id=batch_id)
         if count:
-            self.message_user(request, f"{count} 个任务已排队。", messages.SUCCESS)
+            queue_feedback(self, request, batch_id, f"{count} 个任务已排队。")
         else:
             self.message_user(request, "没有启用的任务可以排队检查。", messages.WARNING)
 
     @admin.action(description="测试连接／提取预览（加入队列）", permissions=["operate"])
     def request_connection_tests(self, request, queryset):
-        count = queue_connection_tests(list(queryset.values_list("pk", flat=True)))
+        batch_id = uuid4()
+        count = queue_connection_tests(list(queryset.values_list("pk", flat=True)), batch_id=batch_id)
         if count:
-            self.message_user(request, f"{count} 个任务的连接测试已排队。", messages.SUCCESS)
+            queue_feedback(self, request, batch_id, f"{count} 个任务的连接测试已排队。")
 
 
 def localize_json_timestamps(value, *keys):
@@ -1054,7 +1240,7 @@ def localize_json_timestamps(value, *keys):
     return result
 
 
-class ReadOnlyAdmin(admin.ModelAdmin):
+class ReadOnlyAdmin(ModelAdmin):
     readonly_display_fields = {}
 
     def get_fields(self, request, obj=None):
@@ -1092,17 +1278,83 @@ def incident_is_active(event):
     return event is not None and event.incident_id is not None and event.incident_id == event.detection.incident_id
 
 
+class TaskHistoryFilter(admin.SimpleListFilter):
+    title = "监控任务"
+    parameter_name = "task"
+
+    def lookups(self, request, model_admin):
+        self.task_field = model_admin.history_task_field
+        name_field = f'{self.task_field.removesuffix("_id")}__name'
+        return (
+            model_admin.get_queryset(request).exclude(**{self.task_field: None})
+            .order_by(name_field, self.task_field).values_list(self.task_field, name_field).distinct()
+        )
+
+    def has_output(self):
+        return super().has_output() or self.value() is not None
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value is None:
+            return queryset
+        try:
+            task_id = int(value)
+        except (TypeError, ValueError):
+            return queryset.none()
+        return queryset.filter(**{self.task_field: task_id})
+
+
+class DeliveryOriginFilter(admin.SimpleListFilter):
+    title = "投递类型"
+    parameter_name = "origin"
+
+    def lookups(self, request, model_admin):
+        return (("event", "事件通知"), ("test", "测试通知"))
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value in {"event", "test"}:
+            return queryset.filter(event__isnull=value == "test")
+        return queryset
+
+
 @admin.register(Detection)
 class DetectionAdmin(DeletableReadOnlyAdmin):
+    change_form_outer_before_template = "admin/monitoring/detection/rebaseline_form.html"
     readonly_display_fields = {"last_value": "display_last_value"}
     list_display = (
         "task", "kind", "enabled", "initialized_at", "last_checked_at", "last_success_at",
         "consecutive_failures", "incident_id", "last_notice", "error_category", "last_error",
     )
     list_select_related = ("task",)
-    list_filter = ("kind", "enabled", "error_category")
+    history_task_field = "task_id"
+    list_filter = (TaskHistoryFilter, "kind", "enabled", "error_category")
     search_fields = ("task__name", "task__owner", "task__repo")
     actions = ("rebaseline", "delete_selected")
+
+    def get_urls(self):
+        return [path(
+            "<int:object_id>/rebaseline/", self.admin_site.admin_view(self.rebaseline_view),
+            name="monitoring_detection_rebaseline",
+        ), *super().get_urls()]
+
+    def render_change_form(self, request, context, add=False, change=False, form_url="", obj=None):
+        context["show_rebaseline"] = obj is not None and self.has_rebaseline_permission(request)
+        return super().render_change_form(request, context, add=add, change=change, form_url=form_url, obj=obj)
+
+    @method_decorator(require_POST)
+    def rebaseline_view(self, request, object_id):
+        if not self.has_rebaseline_permission(request) or not self.has_view_permission(request):
+            raise PermissionDenied
+        obj = self.get_object(request, str(object_id))
+        if obj is None:
+            raise Http404
+        if not self.has_view_permission(request, obj):
+            raise PermissionDenied
+        self.rebaseline(request, self.get_queryset(request).filter(pk=obj.pk))
+        return HttpResponseRedirect(reverse(
+            "admin:monitoring_detection_change", args=(obj.pk,), current_app=self.admin_site.name,
+        ))
 
     @admin.display(description=Detection._meta.get_field("last_value").verbose_name)
     def display_last_value(self, obj):
@@ -1163,7 +1415,8 @@ class DetectionAdmin(DeletableReadOnlyAdmin):
 class ObservedObjectAdmin(ReadOnlyAdmin):
     list_display = ("detection", "generation", "key", "value", "upstream_at", "first_seen_at", "last_seen_at")
     list_select_related = ("detection__task",)
-    list_filter = ("detection__kind",)
+    history_task_field = "detection__task_id"
+    list_filter = (TaskHistoryFilter, "detection__kind")
     search_fields = ("key", "value", "detection__task__name")
     ordering = ("-last_seen_at",)
 
@@ -1175,9 +1428,16 @@ class UpdateEventAdmin(DeletableReadOnlyAdmin):
         "task_name", "source", "repository", "kind", "event_type", "incident_id", "old_value", "new_value",
         "discovered_at", "upstream_at",
     )
-    list_filter = ("source", "kind", "event_type", "discovered_at")
+    history_task_field = "detection__task_id"
+    list_filter = (TaskHistoryFilter, "source", "kind", "event_type", "discovered_at")
     search_fields = ("task_name", "repository", "old_value", "new_value")
     ordering = ("-discovered_at",)
+
+    def changelist_view(self, request, extra_context=None):
+        return super().changelist_view(request, {"title": "事件记录", **(extra_context or {})})
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        return super().change_view(request, object_id, form_url, {"title": "查看事件记录", **(extra_context or {})})
 
     @admin.display(description=UpdateEvent._meta.get_field("details").verbose_name)
     def display_details(self, obj):
@@ -1214,17 +1474,17 @@ class WebhookChannelForm(forms.ModelForm):
     load_channel_values = True
     webhook_url = forms.CharField(
         label="Webhook URL", required=False, max_length=4096,
-        widget=forms.TextInput(attrs={"autocomplete": "off"}),
+        widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
         help_text="填写完整的 HTTP 或 HTTPS 地址。",
     )
     signing_secret = forms.CharField(
         label="签名密钥", required=False, strip=False, max_length=4096,
-        widget=forms.TextInput(attrs={"autocomplete": "off"}),
+        widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
         help_text="飞书／Lark 开启签名时填写。留空停用签名。",
     )
     bot_token = forms.CharField(
         label="Bot Token", required=False, max_length=256,
-        widget=forms.TextInput(attrs={"autocomplete": "off"}),
+        widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
     )
 
     class Meta:
@@ -1385,7 +1645,7 @@ def replace_encrypted_value(value, ciphertext):
 
 
 @admin.register(WebhookChannel)
-class WebhookChannelAdmin(ConditionalFieldsAdminMixin, ConfigurationDeletionAdminMixin, admin.ModelAdmin):
+class WebhookChannelAdmin(ConditionalFieldsAdminMixin, ConfigurationDeletionAdminMixin, ModelAdmin):
     form = WebhookChannelForm
     conditional_primary = "kind"
     list_display = ("name", "alias", "kind", "enabled", "is_default", "updated_at")
@@ -1438,12 +1698,13 @@ class WebhookChannelAdmin(ConditionalFieldsAdminMixin, ConfigurationDeletionAdmi
 
     @admin.action(description="发送测试通知（加入队列）", permissions=["change"])
     def queue_test_messages(self, request, queryset):
+        batch_id = uuid4()
         count = 0
         for channel_id in queryset.values_list("pk", flat=True):
-            if enqueue_test(channel_id) is not None:
+            if enqueue_test(channel_id, batch_id=batch_id) is not None:
                 count += 1
         if count:
-            self.message_user(request, f"{count} 条测试通知已排队。", messages.SUCCESS)
+            queue_feedback(self, request, batch_id, f"{count} 条测试通知已排队。")
         else:
             self.message_user(request, "没有可发送测试通知的通道。", messages.WARNING)
 
@@ -1460,20 +1721,20 @@ SECRET_INPUT_ATTRS = {"autocomplete": "off", "autocapitalize": "none", "spellche
 class CredentialReferenceForm(forms.ModelForm):
     token = forms.CharField(
         label=CREDENTIAL_MATERIAL_LABELS["token"], required=False, strip=False,
-        widget=forms.TextInput(attrs=SECRET_INPUT_ATTRS),
+        widget=UnfoldAdminTextInputWidget(attrs=SECRET_INPUT_ATTRS),
     )
     private_key = forms.CharField(
         label=CREDENTIAL_MATERIAL_LABELS["private_key"], required=False, strip=False,
-        widget=forms.Textarea(attrs={**SECRET_INPUT_ATTRS, "rows": 8}),
+        widget=UnfoldAdminTextareaWidget(attrs={**SECRET_INPUT_ATTRS, "rows": 8}),
         help_text="填写完整私钥。带口令的密钥请使用 SSH agent。",
     )
     username = forms.CharField(
         label=CREDENTIAL_MATERIAL_LABELS["username"], required=False, strip=False,
-        widget=forms.TextInput(attrs=SECRET_INPUT_ATTRS),
+        widget=UnfoldAdminTextInputWidget(attrs=SECRET_INPUT_ATTRS),
     )
     password = forms.CharField(
         label=CREDENTIAL_MATERIAL_LABELS["password"], required=False, strip=False,
-        widget=forms.TextInput(attrs=SECRET_INPUT_ATTRS),
+        widget=UnfoldAdminTextInputWidget(attrs=SECRET_INPUT_ATTRS),
     )
 
     class Meta:
@@ -1565,7 +1826,7 @@ class CredentialReferenceForm(forms.ModelForm):
 
 
 @admin.register(CredentialReference)
-class CredentialReferenceAdmin(admin.ModelAdmin):
+class CredentialReferenceAdmin(ModelAdmin):
     form = CredentialReferenceForm
     change_form_template = "admin/monitoring/credentialreference/change_form.html"
     list_display = ("name", "kind", "material_status", "description")
@@ -1604,13 +1865,24 @@ class CredentialReferenceAdmin(admin.ModelAdmin):
 class DeliveryAdmin(DeletableReadOnlyAdmin):
     readonly_display_fields = {"payload": "display_payload"}
     list_display = (
-        "id", "event", "channel", "status", "attempts", "manual_retries", "next_attempt_at",
+        "id", "display_event", "channel", "status", "attempts", "manual_retries", "next_attempt_at",
         "response_status", "last_error", "updated_at",
     )
-    list_filter = ("status", "channel")
+    history_task_field = "event__detection__task_id"
+    list_filter = (TaskHistoryFilter, DeliveryOriginFilter, "status", "channel")
     list_select_related = ("event", "channel")
     ordering = ("-created_at",)
     actions = ("queue_failed_deliveries", "delete_selected")
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        if obj is not None and obj.event_id is None:
+            return tuple("display_event" if field == "event" else field for field in fields)
+        return fields
+
+    @admin.display(description="事件／测试通知", ordering="event")
+    def display_event(self, obj):
+        return obj.event if obj.event_id is not None else "测试通知"
 
     @admin.display(description=Delivery._meta.get_field("payload").verbose_name)
     def display_payload(self, obj):
@@ -1634,11 +1906,101 @@ class DeliveryAdmin(DeletableReadOnlyAdmin):
 
     @admin.action(description="排队补发失败的通知", permissions=["retry"])
     def queue_failed_deliveries(self, request, queryset):
-        count = retry_failed(list(queryset.values_list("pk", flat=True)))
+        batch_id = uuid4()
+        count = retry_failed(list(queryset.values_list("pk", flat=True)), batch_id=batch_id)
         if count:
-            self.message_user(request, f"{count} 条失败通知已排队补发。", messages.SUCCESS)
+            queue_feedback(self, request, batch_id, f"{count} 条失败通知已排队补发。")
         else:
             self.message_user(request, "所选记录中没有可补发的失败通知。", messages.WARNING)
+
+
+class QueueBatchFilter(admin.SimpleListFilter):
+    title = "操作批次"
+    parameter_name = "batch"
+
+    def lookups(self, request, model_admin):
+        value = self.value()
+        return ((value, "本次提交"),) if value else ()
+
+    def queryset(self, request, queryset):
+        value = self.value()
+        if value is None:
+            return queryset
+        try:
+            batch_id = UUID(value)
+        except ValueError:
+            return queryset.none()
+        return queryset.filter(batch_id=batch_id)
+
+
+@admin.register(QueueRecord)
+class QueueRecordAdmin(ReadOnlyAdmin):
+    change_list_template = "admin/monitoring/queuerecord/change_list.html"
+    list_display = ("object_name", "kind", "status_label", "queued_at", "finished_at", "result_summary", "error_summary")
+    list_display_links = ("object_name",)
+    list_filter = (QueueBatchFilter, "kind", "status")
+    search_fields = ("object_name", "result", "error")
+    search_help_text = "搜索目标、执行结果或失败原因"
+    actions = None
+
+    def visible_kinds(self, request):
+        kinds = QueueRecord.Kind
+        get_admin = self.admin_site.get_model_admin
+        visible = []
+        if get_admin(MonitorTask).has_view_or_change_permission(request):
+            visible.extend((kinds.CHECK, kinds.CONNECTION_TEST))
+        if get_admin(Delivery).has_view_or_change_permission(request):
+            visible.extend((kinds.TEST_NOTIFICATION, kinds.RETRY_DELIVERY))
+        elif get_admin(WebhookChannel).has_change_permission(request):
+            visible.append(kinds.TEST_NOTIFICATION)
+        return visible
+
+    def has_module_permission(self, request):
+        return self.has_view_permission(request)
+
+    def has_view_permission(self, request, obj=None):
+        visible = self.visible_kinds(request)
+        return obj.kind in visible if obj is not None else bool(visible)
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(kind__in=self.visible_kinds(request))
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = [
+            "object_name", "kind", "status", "queued_at", "started_at", "finished_at", "result", "error", "batch_id",
+        ]
+        if obj is not None:
+            get_admin = self.admin_site.get_model_admin
+            if obj.task_id and get_admin(MonitorTask).has_view_or_change_permission(request, obj.task):
+                fields.append("related_task")
+            if obj.delivery_id and get_admin(Delivery).has_view_or_change_permission(request, obj.delivery):
+                fields.append("related_delivery")
+        return tuple(fields)
+
+    @display(description="状态", ordering="status", label={
+        QueueRecord.Status.PENDING: "info", QueueRecord.Status.RUNNING: "info", QueueRecord.Status.RETRY: "warning",
+        QueueRecord.Status.SUCCEEDED: "success", QueueRecord.Status.FAILED: "danger", QueueRecord.Status.CANCELED: "warning",
+    })
+    def status_label(self, obj):
+        return obj.status, obj.get_status_display()
+
+    @admin.display(description="执行结果")
+    def result_summary(self, obj):
+        return Truncator(obj.result).chars(120) or None
+
+    @admin.display(description="失败原因")
+    def error_summary(self, obj):
+        return Truncator(obj.error).chars(120) or None
+
+    @admin.display(description="关联监控任务")
+    def related_task(self, obj):
+        url = self.admin_site.get_model_admin(MonitorTask).task_runtime_url(obj.task)
+        return format_html('<a href="{}">{}</a>', url, obj.task.name)
+
+    @admin.display(description="关联投递记录")
+    def related_delivery(self, obj):
+        url = reverse(f"{self.admin_site.name}:monitoring_delivery_change", args=(obj.delivery_id,))
+        return format_html('<a href="{}">查看投递记录 #{}</a>', url, obj.delivery_id)
 
 
 @admin.register(WorkerHeartbeat)

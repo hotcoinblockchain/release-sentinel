@@ -1,8 +1,14 @@
 {% extends "admin/change_form.html" %}
+{% load unfold %}
+
+{% block form_before %}
+  {{ block.super }}
+  {% tab_list "data_maintenance" %}
+{% endblock %}
 
 {% block form_top %}
   {{ block.super }}
-  <p>系统会自动清理到期的更新记录和已结束的投递记录。排队或重试中的投递、仍需这些投递的事件和监控基线会保留。</p>
+  <p class="mb-4 text-subtle">系统会自动清理到期的更新记录和已结束的投递记录。排队或重试中的投递、仍需这些投递的事件和监控基线会保留。</p>
 {% endblock %}
 
 {% block admin_change_form_document_ready %}
