@@ -88,7 +88,7 @@
 
 ### 定向验证
 
-使用 Python 3.12.13、Django 5.2.19、HTTPX 0.28.1、SQLite 3.54.0 和 Git 2.54.0。运行 `python manage.py check` 及 `python manage.py makemigrations --check --dry-run` 均通过。以下测试名称使用 `sentinel.monitoring.tests` 前缀。
+使用 Python 3.12.13、Django 5.2.19、HTTPX 0.28.1、SQLite 3.54.0 和 Git 2.54.0。系统检查和迁移一致性检查均通过，可用 `release-sentinel check` 和 `release-sentinel makemigrations --check --dry-run` 复验。以下测试名称使用 `sentinel.monitoring.tests` 前缀。
 
 | 范围 | 测试模块 | 结果 |
 | --- | --- | --- |
@@ -124,10 +124,10 @@ GitLab 响应由 HTTPX MockTransport 提供，包含 200 和 304。通用 Git �
 
 | 验证范围 | 执行命令 | 结果 |
 | --- | --- | --- |
-| 检测、状态、并发配置保护与事务 | `python manage.py test sentinel.monitoring.tests.test_checking` | 8 个通过。覆盖独立基线、空列表、变化、失败隔离、规则切换、请求排队保护和事务回滚。 |
-| GitHub 条件缓存和采集 | `python manage.py test sentinel.monitoring.tests.test_github` | 5 个通过。覆盖 200/304、持久化读取、无效缓存重新获取、分页和限流。 |
-| 后台 | `python manage.py test sentinel.monitoring.tests.test_admin` | 3 个通过。覆盖登录、多选、排队、选定项重置、通道测试和补发。 |
-| 投递与执行器 | `python manage.py test sentinel.monitoring.tests.test_delivery sentinel.monitoring.tests.test_worker` | 5 个通过。覆盖通道隔离、有限重试、重启恢复、批次处理和执行锁。 |
+| 检测、状态、并发配置保护与事务 | `release-sentinel test sentinel.monitoring.tests.test_checking` | 8 个通过。覆盖独立基线、空列表、变化、失败隔离、规则切换、请求排队保护和事务回滚。 |
+| GitHub 条件缓存和采集 | `release-sentinel test sentinel.monitoring.tests.test_github` | 5 个通过。覆盖 200/304、持久化读取、无效缓存重新获取、分页和限流。 |
+| 后台 | `release-sentinel test sentinel.monitoring.tests.test_admin` | 3 个通过。覆盖登录、多选、排队、选定项重置、通道测试和补发。 |
+| 投递与执行器 | `release-sentinel test sentinel.monitoring.tests.test_delivery sentinel.monitoring.tests.test_worker` | 5 个通过。覆盖通道隔离、有限重试、重启恢复、批次处理和执行锁。 |
 
 完整冒烟使用新建 SQLite、实际 Django Web 进程和独立 worker。执行迁移并创建管理员，通过 HTTP 登录后台、创建通知通道和三选任务、排队检查并建立三项静默基线。重启 worker 后三项均命中持久化缓存的模拟 304。GitHub 固定样本更新后产生三条事件，本地接收器收到三条更新和一条测试消息，四次真实 HTTP POST 均返回 204。重复检查保持事件和投递数量，退出后后台再次要求登录。单次检查命令在 worker 停止后可正常执行。
 

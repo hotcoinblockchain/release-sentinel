@@ -18,6 +18,9 @@ dependencies = [
     "tzlocal>=5,<6",
 ]
 
+[project.scripts]
+release-sentinel = "sentinel.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["sentinel*"]
 

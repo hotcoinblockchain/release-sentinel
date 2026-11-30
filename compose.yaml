@@ -26,7 +26,7 @@ services:
   worker:
     <<: *sentinel
     pull_policy: never
-    command: ["python", "manage.py", "monitor_worker"]
+    command: ["release-sentinel", "monitor_worker"]
     depends_on:
       web:
         condition: service_healthy

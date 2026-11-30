@@ -2,6 +2,8 @@
 
 发行名为 `release-sentinel`，版本来源是 `pyproject.toml` 中的 `[project].version`。发布使用 Python 3.12 和现有 setuptools 后端。workflow 校验 wheel 的 `METADATA` 和 sdist 的 `PKG-INFO`，并将同一次构建的两个文件交给发布 job。
 
+发布后可通过 `python -m pip install release-sentinel` 安装发行版，并在运行目录用 `release-sentinel` 命令启动后台和 Worker。 [安装和启动说明](../README.md#从-pypi-安装)
+
 ## 一次性设置
 
 先用本地 `git remote -v` 和项目的 GitHub 页面核对正式仓库的 owner 和名称。在该仓库的 **Settings → Secrets and variables → Actions → Variables** 新建仓库变量 `PYPI_PUBLISH_REPOSITORY`，值设为正式仓库的 `OWNER/REPOSITORY`。发布 job 要求仓库身份与该变量匹配，且当前仓库为源仓库。 [GitHub 仓库变量](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-variables#creating-configuration-variables-for-a-repository)
@@ -41,7 +43,7 @@ git push origin refs/tags/v1.2.3
 
 ## 本地验证
 
-使用 Python 3.12，在仓库根目录执行以下命令。安装验证会创建独立临时虚拟环境和 SQLite 数据库，并从仓库外加载 wheel 中安装的 Django 模块、命令、模板和静态资源。
+使用 Python 3.12，在仓库根目录执行以下命令。安装验证会创建独立临时虚拟环境和 SQLite 数据库，从仓库外执行 wheel 安装的 `release-sentinel` 命令，并核对项目模块、模板和静态资源。
 
 ```bash
 python -m pip install build twine packaging

@@ -9,9 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
-DJANGO = ("-m", "django")
 INSTALLED_CHECK = """
 import sys
+from importlib.metadata import distribution
 from pathlib import Path
 
 import sentinel
@@ -23,6 +23,10 @@ from sentinel.wsgi import application
 prefix = Path(sys.prefix).resolve()
 if not Path(sentinel.__file__).resolve().is_relative_to(prefix):
     raise SystemExit('Release Sentinel was not imported from the installed venv')
+installed = distribution('release-sentinel')
+commands = [(entry.name, entry.value) for entry in installed.entry_points if entry.group == 'console_scripts']
+if commands != [('release-sentinel', 'sentinel.cli:main')]:
+    raise SystemExit(f'Unexpected Release Sentinel console commands: {commands}')
 if not callable(application):
     raise SystemExit('Installed WSGI application is not callable')
 for name in ('check_monitor', 'init_roles', 'monitor_worker'):
@@ -48,12 +52,16 @@ if (
     raise SystemExit('Wheel smoke check requires the temporary SQLite database')
 if not Path(settings.STATIC_ROOT).resolve().is_relative_to(run_directory):
     raise SystemExit('Wheel smoke check requires a temporary static output directory')
+print(installed.version)
 """
 
 STATIC_CHECK = """
+import os
 from pathlib import Path
+
 from django.conf import settings
 
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'sentinel.settings')
 if not (Path(settings.STATIC_ROOT) / 'admin/css/base.css').is_file():
     raise SystemExit('Django admin CSS was not collected')
 """
@@ -69,28 +77,37 @@ def verify(wheel: Path) -> None:
         venv_directory = root / "venv"
         venv.EnvBuilder(with_pip=True).create(venv_directory)
         python = venv_directory / "bin" / "python"
+        cli = python.with_name("release-sentinel")
 
-        env = {key: value for key, value in os.environ.items() if not key.startswith("SENTINEL_")}
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("SENTINEL_", "PYTHON")) and key != "DJANGO_SETTINGS_MODULE"
+        }
         env.update(
-            DJANGO_SETTINGS_MODULE="sentinel.settings",
             SENTINEL_DB_PATH=str(run_directory / "smoke.sqlite3"),
             SENTINEL_DEBUG="0",
             SENTINEL_SECRET_KEY=secrets.token_urlsafe(48),
         )
 
-        def run(*args):
-            subprocess.run([str(python), "-I", *args], cwd=run_directory, env=env, check=True)
+        def run(program, *args, stdout=None):
+            return subprocess.run(
+                [str(program), *args], cwd=run_directory, env=env, check=True, text=True, stdout=stdout,
+            )
 
         print(f"Installing {wheel.name} in an isolated venv", flush=True)
-        run("-m", "pip", "--disable-pip-version-check", "install", "--no-input", str(wheel))
-        run("-m", "pip", "check")
-        run("-c", INSTALLED_CHECK)
-        run(*DJANGO, "check")
-        run(*DJANGO, "migrate", "--noinput")
-        run(*DJANGO, "migrate", "--check")
-        run(*DJANGO, "init_roles")
-        run(*DJANGO, "collectstatic", "--noinput", "--verbosity", "0")
-        run("-c", STATIC_CHECK)
+        run(python, "-I", "-m", "pip", "--disable-pip-version-check", "install", "--no-input", str(wheel))
+        run(python, "-I", "-m", "pip", "check")
+        expected_version = run(python, "-I", "-c", INSTALLED_CHECK, stdout=subprocess.PIPE).stdout.strip()
+        cli_version = run(cli, "--version", stdout=subprocess.PIPE).stdout.strip()
+        if cli_version != expected_version:
+            raise SystemExit(f"Installed CLI version {cli_version!r} does not match {expected_version!r}")
+        run(cli, "check")
+        run(cli, "migrate", "--noinput")
+        run(cli, "migrate", "--check")
+        run(cli, "init_roles")
+        run(cli, "collectstatic", "--noinput", "--verbosity", "0")
+        run(cli, "monitor_worker", "--help", stdout=subprocess.DEVNULL)
+        run(python, "-I", "-c", STATIC_CHECK)
         print(f"Installed-wheel smoke check passed for {wheel.name}.")
 
 

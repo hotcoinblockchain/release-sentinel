@@ -4,40 +4,33 @@ Release Sentinel 在单台机器上监控 GitHub、GitLab、通用 Git、静态�
 
 ## 安装和启动
 
-使用 macOS 或 Linux、Python 3.12 和 SQLite3。项目使用 Django 5.2 LTS 和 HTTPX，通过 `pyproject.toml` 安装。网页来源使用 `regex` 在匹配时执行超时控制，使用 `packaging` 按 PEP 440 比较版本。通用 Git 模式另需系统 Git 2.31 或更新版本，使用 SSH 时需要 OpenSSH。在仓库根目录执行以下命令。
+使用 macOS 或 Linux、Python 3.12 和 SQLite3。项目使用 Django 5.2 LTS 和 HTTPX。网页来源使用 `regex` 在匹配时执行超时控制，使用 `packaging` 按 PEP 440 比较版本。通用 Git 模式另需系统 Git 2.31 或更新版本，使用 SSH 时需要 OpenSSH。
+
+### 从 PyPI 安装
+
+创建一个目录保存数据库和运行配置。在发行版发布后执行以下命令即可在这个目录安装并运行。
+
+```bash
+mkdir -p ~/release-sentinel
+cd ~/release-sentinel
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install release-sentinel
+```
+
+### 从源码安装
+
+在仓库根目录执行以下命令。
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-python manage.py migrate
-python manage.py init_roles
-python manage.py createsuperuser
-python manage.py runserver 127.0.0.1:8000
 ```
 
-打开后台并用刚创建的管理员账号登录。后台使用 Django Unfold，登录后默认进入运行概览。菜单按当前账号的权限显示。运行非调试服务器时，执行 `python manage.py collectstatic --noinput` 并配置静态文件服务。 [本地后台](http://127.0.0.1:8000/admin/)
+### 首次配置
 
-点击侧栏中的分组标题可展开或收起该组。页面顶部的「隐藏侧栏」和「显示侧栏」按钮可切换整个侧栏。
-
-在另一个终端进入仓库根目录，启动 worker。两个进程应使用同一个 SQLite 文件。在后台配置监控所用的访问凭据和通知通道。
-
-```bash
-source .venv/bin/activate
-python manage.py monitor_worker
-```
-
-调试单个启用的任务时，先停止 worker，再同步执行一次检测。任务 ID 可从后台任务详情页的 URL 读取。该命令保存检测结果和新增待投递记录，投递由 worker 处理。
-
-```bash
-python manage.py check_monitor --task-id 1
-```
-
-两个入口共用数据库旁的 `<数据库文件名>.executor.lock`。worker 已运行时，请使用后台排队检查。执行器退出时由操作系统释放文件锁。
-
-### 使用 Docker Compose
-
-Compose 在同一镜像上运行 Web 和 Worker。Web 启动时迁移数据库并初始化权限组，健康检查通过后 Worker 启动。SQLite 数据保存在两者共用的 `data` 命名卷中。首次在仓库根目录执行以下命令生成 `.env`。
+在运行目录生成 `.env`。已有部署继续使用原有密钥。命令在 `.env` 已存在时会保留该文件。
 
 ```bash
 (
@@ -54,11 +47,50 @@ PY
 )
 ```
 
-后续启动使用同一份 `.env`，保留其中的密钥。可在文件中设置 `SENTINEL_PORT` 修改宿主机端口，或通过 `TZ=Asia/Singapore` 设置容器时区。
+### 启动后台和 Worker
+
+在运行目录加载配置并初始化数据库。默认数据库文件是该目录下的 `db.sqlite3`。
+
+```bash
+source .venv/bin/activate
+set -a
+source ./.env
+set +a
+release-sentinel migrate --noinput
+release-sentinel init_roles
+release-sentinel createsuperuser
+release-sentinel runserver 127.0.0.1:8000
+```
+
+打开后台并用刚创建的管理员账号登录。后台使用 Django Unfold，登录后默认进入运行概览。菜单按当前账号的权限显示。运行非调试服务器时，执行 `release-sentinel collectstatic --noinput` 并配置静态文件服务。 [本地后台](http://127.0.0.1:8000/admin/)
+
+点击侧栏中的分组标题可展开或收起该组。页面顶部的「隐藏侧栏」和「显示侧栏」按钮可切换整个侧栏。
+
+在另一个终端进入同一个运行目录，加载同一份配置并启动 Worker。两个进程共用 SQLite 文件及凭据密钥。在后台配置监控所用的访问凭据和通知通道。
+
+```bash
+source .venv/bin/activate
+set -a
+source ./.env
+set +a
+release-sentinel monitor_worker
+```
+
+调试单个启用的任务时，先停止 worker，再同步执行一次检测。任务 ID 可从后台任务详情页的 URL 读取。该命令保存检测结果和新增待投递记录，投递由 worker 处理。
+
+```bash
+release-sentinel check_monitor --task-id 1
+```
+
+两个入口共用数据库旁的 `<数据库文件名>.executor.lock`。worker 已运行时，请使用后台排队检查。执行器退出时由操作系统释放文件锁。
+
+### 使用 Docker Compose
+
+Compose 在同一镜像上运行 Web 和 Worker。Web 启动时迁移数据库并初始化权限组，健康检查通过后 Worker 启动。SQLite 数据保存在两者共用的 `data` 命名卷中。首次在仓库根目录按[首次配置](#首次配置)生成 `.env`，后续启动使用同一份文件。可在文件中设置 `SENTINEL_PORT` 修改宿主机端口，或通过 `TZ=Asia/Singapore` 设置容器时区。
 
 ```bash
 docker compose up -d --build --wait
-docker compose exec web python manage.py createsuperuser
+docker compose exec web release-sentinel createsuperuser
 ```
 
 用刚创建的账号登录。Compose 默认在宿主机的回环地址提供 Django 本地服务。[Docker 后台](http://127.0.0.1:8080/admin/)
@@ -67,12 +99,17 @@ docker compose exec web python manage.py createsuperuser
 
 ### 升级已有数据库
 
-先停止使用旧代码的 Web、worker 和正在执行的单次检查。在仓库根目录激活原虚拟环境，并设置与原进程相同的 `SENTINEL_DB_PATH`。备份 SQLite 数据库后，用新代码执行迁移，再启动新版 Web 和 worker。原有任务、基线、历史、排队记录及可用缓存随数据库保留。
+先停止使用旧代码的 Web、Worker 和正在执行的单次检查。在原运行目录激活虚拟环境并加载原配置，确保使用同一个 SQLite 文件。备份数据库后更新程序并执行迁移，再启动新版 Web 和 Worker。原有任务、基线、历史、排队记录及可用缓存随数据库保留。
 
 镜像和包仓库使用迁移 `monitoring.0010_registry_sources`。继续使用原有的 `SENTINEL_CREDENTIAL_KEY`，以便读取已录入的访问令牌。
 
 ```bash
 source .venv/bin/activate
+if [ -f .env ]; then
+  set -a
+  source ./.env
+  set +a
+fi
 python - <<'PY'
 import os
 import sqlite3
@@ -86,9 +123,13 @@ with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as current, sqlite3.con
     current.backup(copy)
 print(backup)
 PY
-python -m pip install -e .
-python manage.py migrate
-python manage.py init_roles
+```
+
+从 PyPI 安装的实例执行 `python -m pip install --upgrade release-sentinel`，源码版在仓库根目录执行 `python -m pip install -e .`。更新后执行以下命令。
+
+```bash
+release-sentinel migrate --noinput
+release-sentinel init_roles
 ```
 
 ## 配置任务和通知
@@ -323,7 +364,7 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 
 ### 角色
 
-运行 `python manage.py init_roles` 幂等创建角色组。普通后台账号需在 Django 用户管理中启用「职员状态」并手动分配组，初始化不会给现有账号自动分组。
+运行 `release-sentinel init_roles` 幂等创建角色组。普通后台账号需在 Django 用户管理中启用「职员状态」并手动分配组，初始化不会给现有账号自动分组。
 
 | 角色 | 能力 |
 | --- | --- |

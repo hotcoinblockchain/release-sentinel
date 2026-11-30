@@ -23,11 +23,10 @@ RUN apt-get update \
 
 COPY --from=build /opt/venv /opt/venv
 WORKDIR /app
-COPY manage.py ./
 
 USER sentinel
 EXPOSE 8000
 
-CMD ["sh", "-ec", "python manage.py migrate --noinput && \
-    python manage.py init_roles && \
-    exec python manage.py runserver 0.0.0.0:8000 --noreload --insecure"]
+CMD ["sh", "-ec", "release-sentinel migrate --noinput && \
+    release-sentinel init_roles && \
+    exec release-sentinel runserver 0.0.0.0:8000 --noreload --insecure"]
