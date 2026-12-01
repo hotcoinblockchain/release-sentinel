@@ -25,6 +25,7 @@
 {% block form_top %}
   {{ block.super }}
   <input type="hidden" name="{{ release_notification_marker }}" value="1">
+  <input type="hidden" name="{{ first_check_notification_marker }}" value="1">
 {% endblock %}
 
 {% block field_sets %}
@@ -163,6 +164,9 @@
         updateRegistry(source, active);
         if (source === "git") active.add(updateGitAuth());
         if (source === "github" || source === "gitlab") active.add(control("api_access").value);
+        if (source === "web" || source === "directory") {
+          active.add(control("version_strategy").value || (source === "directory" ? "all" : "single"));
+        }
         if (control("failure_alerts_enabled").checked) active.add("failure-alerts");
         if (control("release_summary_enabled").checked) active.add("release-summary");
 

@@ -61,10 +61,14 @@ class SourceClient:
         self.github = GitHubClient(http)
 
     @contextmanager
-    def for_task(self, task, *, capture_release_summary=False):
+    def for_task(self, task, *, capture_release_summary=False, select_initial_release=False):
         with ExitStack() as resources:
             try:
-                source = self._task_source(task, resources, capture_release_summary=capture_release_summary)
+                source = self._task_source(
+                    task, resources,
+                    capture_release_summary=capture_release_summary,
+                    select_initial_release=select_initial_release,
+                )
             except SourceError as error:
                 source = _TaskSource(error=error)
             except ImportError:
@@ -76,7 +80,7 @@ class SourceClient:
             return self.http
         return resources.enter_context(httpx.Client(**source_http_options(proxy)))
 
-    def _task_source(self, task, resources, *, capture_release_summary):
+    def _task_source(self, task, resources, *, capture_release_summary, select_initial_release):
         proxy = get_proxy_config(task)
         if task.source == MonitorTask.Source.GIT:
             return _TaskSource(GitRemoteClient(proxy=proxy).scan)
@@ -86,7 +90,10 @@ class SourceClient:
 
         http = self._task_http(proxy, resources)
         if task.source == MonitorTask.Source.GITHUB:
-            return _TaskSource(partial(self.github.scan, http=http, capture_release_summary=capture_release_summary))
+            return _TaskSource(partial(
+                self.github.scan, http=http,
+                capture_release_summary=capture_release_summary, select_initial_release=select_initial_release,
+            ))
         if task.source == MonitorTask.Source.GITLAB:
             return _TaskSource(GitLabClient(http).scan)
         if client := REGISTRY_CLIENTS.get(task.source):
@@ -113,7 +120,9 @@ class SourceClient:
             )
 
 
-def task_source(collector, task, *, capture_release_summary=False):
+def task_source(collector, task, *, capture_release_summary=False, select_initial_release=False):
     if isinstance(collector, SourceClient):
-        return collector.for_task(task, capture_release_summary=capture_release_summary)
+        return collector.for_task(
+            task, capture_release_summary=capture_release_summary, select_initial_release=select_initial_release,
+        )
     return nullcontext(collector)

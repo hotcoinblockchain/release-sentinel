@@ -129,6 +129,23 @@ class TaskConfigTests(TestCase):
             apply_task_configs(raw, MonitorTaskForm)
         self.assertEqual(MonitorTask.objects.count(), 1)
 
+    def test_first_check_option_is_portable_and_defaults_on_for_legacy_imports(self):
+        document = config(label="Default")
+        legacy, = document["tasks"]
+        rules = {"release": {"include": "v1.*", "exclude": "*-rc*"}}
+        explicit = {**legacy, "config_id": str(uuid4()), "name": "Quiet", "notify_on_first_check": False,
+                    "detections": rules}
+        document["tasks"].append(explicit)
+        self.assertEqual(apply_task_configs(json.dumps(document), MonitorTaskForm), 2)
+        rows = parse_task_configs(export_task_configs(MonitorTask.objects.all()))
+        self.assertEqual({row["name"]: row["notify_on_first_check"] for row in rows}, {"Default": True, "Quiet": False})
+        quiet = next(row for row in rows if row["name"] == "Quiet")
+        self.assertEqual({key: quiet["detections"]["release"][key] for key in rules["release"]}, rules["release"])
+        self.assertFalse(Detection.objects.filter(first_check_completed=True).exists())
+        bad = {**explicit, "config_id": str(uuid4()), "notify_on_first_check": "false"}
+        with self.assertRaisesMessage(TaskConfigError, "字段 notify_on_first_check 类型不正确"):
+            prepare_task_configs(json.dumps({**document, "tasks": [bad]}), MonitorTaskForm)
+
     def test_release_summary_import_validates_alias_and_exports_only_the_reference(self):
         provider = LLMProvider.objects.create(
             name="Summary", alias="local-llm", base_url="http://127.0.0.1:8001/v1", model="local-model",

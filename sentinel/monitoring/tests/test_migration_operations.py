@@ -18,11 +18,11 @@ from sentinel.monitoring.web_versions import extract_versions
 
 class PhaseThreeMigrationTests(TransactionTestCase):
     before = ("monitoring", "0003_web_version_sources")
-    after = ("monitoring", "0013_release_summaries")
 
     def test_upgrade_preserves_web_state_and_old_webhook_outbox(self):
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([self.before])
         prior = executor.loader.project_state([self.before]).apps
         now = timezone.now()
@@ -65,7 +65,7 @@ class PhaseThreeMigrationTests(TransactionTestCase):
         cached = extract_versions("Version 1.3", url, "web", rules)
         cache = prior.get_model("monitoring", "RequestCache").objects.create(key=key, etag='"current"', payload=cached)
 
-        MigrationExecutor(connection).migrate([self.after])
+        MigrationExecutor(connection).migrate(latest)
         current = MonitorTask.objects.get(pk=task.pk)
         self.assertNotEqual(current.config_id, MonitorTask.objects.get(pk=second.pk).config_id)
         for field, value in old_args.items():

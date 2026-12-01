@@ -8,7 +8,7 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from sentinel.monitoring.credentials import decrypt_secret
-from sentinel.monitoring.models import MonitorTask
+from sentinel.monitoring.models import Delivery, MonitorTask, ReleaseSummary, UpdateEvent
 from sentinel.system_settings.models import LLMProvider, ProxyServer
 
 from .authentication import issue_key
@@ -34,6 +34,17 @@ class LLMProviderAPITests(TestCase):
         response = self.client.post(self.path, {**self.setup_payload, **fields}, format="json")
         self.assertEqual(response.status_code, 201, response.data)
         return response.data
+
+    def discovery_transport(self, handler, connection_options=None):
+        client = httpx.AsyncClient
+
+        def connect(**options):
+            proxy = options.pop("proxy", None)
+            if connection_options is not None:
+                connection_options.append((proxy, options.get("timeout")))
+            return client(transport=httpx.MockTransport(handler), **options)
+
+        return patch("sentinel.system_settings.llm.httpx.AsyncClient", side_effect=connect)
 
     @patch("sentinel.system_settings.llm.generate")
     def test_crud_exact_filters_write_only_key_and_reference_protection(self, generate):
@@ -98,6 +109,28 @@ class LLMProviderAPITests(TestCase):
         self.assertEqual(self.client.post(self.path, self.setup_payload, format="json").status_code, 403)
         self.assertEqual(self.client.post(test_path).status_code, 403)
 
+    def test_output_token_parameter_api_round_trip(self):
+        created = self.create()
+        self.assertEqual(created.get("output_token_parameter"), "max_tokens")
+        other = self.create(alias="another-model", output_token_parameter="max_completion_tokens")
+        self.assertEqual(other["output_token_parameter"], "max_completion_tokens")
+        detail = f"{self.path}{created['id']}/"
+        response = self.client.patch(detail, {"output_token_parameter": "max_completion_tokens"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        response = self.client.patch(detail, {"max_output_tokens": 700}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["output_token_parameter"], "max_completion_tokens")
+        self.assertEqual(self.client.get(detail).data, response.data)
+
+        invalid = {"output_token_parameter": "max_total_tokens"}
+        for response in (
+            self.client.post(self.path, {**self.setup_payload, "alias": "invalid-model", **invalid}, format="json"),
+            self.client.patch(detail, invalid, format="json"),
+        ):
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("output_token_parameter", response.data)
+        self.assertEqual(self.client.get(detail).data["output_token_parameter"], "max_completion_tokens")
+
     def test_explicit_model_test_can_call_disabled_provider_and_distinguishes_authentication(self):
         created = self.create(enabled=False)
         test_path = f"{self.path}{created['id']}/test/"
@@ -127,4 +160,122 @@ class LLMProviderAPITests(TestCase):
                 else:
                     self.assertEqual(response.data["category"], "authorization")
                     self.assertNotIn("sensitive fixture", response.data["message"])
+                constructor.assert_called_once()
+
+    def test_discover_models_only_needs_connection_fields_and_writes_no_records(self):
+        def models(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(str(request.url), "http://localhost:9001/gateway/v1/models")
+            self.assertNotIn("Authorization", request.headers)
+            return httpx.Response(200, json={"data": [{"id": "a"}, {"id": "a"}, {"id": "b"}]})
+
+        with self.discovery_transport(models) as constructor, patch("sentinel.system_settings.llm.generate") as generate:
+            response = self.client.post(
+                f"{self.path}discover-models/",
+                {"base_url": "http://localhost:9001/gateway/v1/chat/completions"},
+                format="json",
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(set(response.data), {"ok", "models", "elapsed_ms"})
+        self.assertTrue(response.data["ok"])
+        self.assertEqual(response.data["models"], [{"id": "a"}, {"id": "b"}])
+        self.assertIsInstance(response.data["elapsed_ms"], int)
+        constructor.assert_called_once()
+        generate.assert_not_called()
+        for model in (LLMProvider, MonitorTask, ReleaseSummary, UpdateEvent, Delivery):
+            self.assertFalse(model.objects.exists())
+
+    def test_saved_discovery_uses_connection_and_applies_request_only_overrides(self):
+        proxy = ProxyServer.objects.create(name="Proxy", alias="relay", host="localhost", port=4321)
+        created = self.create(api_key="model-fixture", proxy=proxy.alias, enabled=False, timeout_seconds=15)
+        models_path = f"{self.path}{created['id']}/models/"
+        provider = LLMProvider.objects.filter(pk=created["id"])
+        original = provider.values().get()
+        requested = []
+        connection_options = []
+
+        def models(request):
+            requested.append((str(request.url), request.headers.get("Authorization")))
+            self.assertEqual(request.method, "GET")
+            return httpx.Response(200, json={"data": []})
+
+        with self.discovery_transport(models, connection_options):
+            saved = self.client.post(models_path)
+            overridden = self.client.post(models_path, {
+                "base_url": "http://localhost:9002/gateway/v1/", "api_key": "", "proxy": None, "timeout_seconds": 8,
+            }, format="json")
+            explicit = self.client.post(models_path, {
+                "api_key": "override-fixture", "proxy": proxy.alias,
+            }, format="json")
+
+        for response in (saved, overridden, explicit):
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertEqual(response.data["models"], [])
+        self.assertEqual(requested, [
+            ("http://localhost:9001/v1/models", "Bearer model-fixture"),
+            ("http://localhost:9002/gateway/v1/models", None),
+            ("http://localhost:9001/v1/models", "Bearer override-fixture"),
+        ])
+        self.assertEqual([timeout for _, timeout in connection_options], [15, 8, 15])
+        self.assertEqual(str(connection_options[0][0].url), "http://localhost:4321")
+        self.assertIsNone(connection_options[1][0])
+        self.assertEqual(str(connection_options[2][0].url), "http://localhost:4321")
+        self.assertEqual(provider.values().get(), original)
+
+    def test_discovery_permissions_and_connection_errors_are_distinct(self):
+        created = self.create()
+        models_path = f"{self.path}{created['id']}/models/"
+        discover = f"{self.path}discover-models/"
+        connection = {"base_url": "http://localhost:9001/v1"}
+        user = get_user_model().objects.create_user("discovery-permissions")
+        with self.discovery_transport(lambda _: httpx.Response(200, json={"data": []})) as constructor:
+            self.client.credentials()
+            for path in (discover, models_path):
+                self.assertEqual(self.client.post(path, connection, format="json").status_code, 401)
+            self.authorize(user)
+            for path in (discover, models_path):
+                self.assertEqual(self.client.post(path, connection, format="json").status_code, 403)
+            self.authorize(self.admin)
+            for body, field in (
+                ({}, "base_url"),
+                ({**connection, "model": "not-a-connection-field"}, "model"),
+                ({**connection, "timeout_seconds": True}, "timeout_seconds"),
+                ({**connection, "timeout_seconds": 121}, "timeout_seconds"),
+                ({**connection, "proxy": "unavailable"}, "proxy"),
+                ({**connection, "api_key": "a\nb"}, "api_key"),
+                ({"base_url": "https://user:pass@example.test/v1"}, "base_url"),
+                ([], "body"),
+            ):
+                with self.subTest(field=field, body=body):
+                    response = self.client.post(discover, body, format="json")
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn(field, response.data)
+            self.assertEqual(self.client.post(f"{self.path}12345/models/").status_code, 404)
+            constructor.assert_not_called()
+
+            user.user_permissions.add(Permission.objects.get(codename="add_llmprovider"))
+            self.authorize(user)
+            self.assertEqual(self.client.post(discover, connection, format="json").status_code, 200)
+            self.assertEqual(self.client.post(models_path).status_code, 403)
+            user.user_permissions.set([Permission.objects.get(codename="change_llmprovider")])
+            self.assertEqual(self.client.post(discover, connection, format="json").status_code, 403)
+            self.assertEqual(self.client.post(models_path).status_code, 200)
+
+    def test_discovery_sanitizes_upstream_authentication_and_timeout_errors(self):
+        discover = f"{self.path}discover-models/"
+        connection = {"base_url": "http://localhost:9001/v1", "api_key": "model-fixture"}
+        rejected = httpx.Response(401, json={"message": "model-fixture upstream body"})
+
+        def timed_out(request):
+            raise httpx.ReadTimeout("internal upstream timeout details", request=request)
+
+        for handler, code, category in ((lambda _: rejected, 502, "authorization"), (timed_out, 504, "timeout")):
+            with self.subTest(status=code), self.discovery_transport(handler) as constructor:
+                response = self.client.post(discover, connection, format="json")
+                self.assertEqual(response.status_code, code, response.data)
+                self.assertFalse(response.data["ok"])
+                self.assertEqual(response.data["category"], category)
+                self.assertIsInstance(response.data["elapsed_ms"], int)
+                self.assertNotIn("model-fixture", response.data["message"])
+                self.assertNotIn("upstream", response.data["message"])
                 constructor.assert_called_once()

@@ -31,9 +31,10 @@ class Command(BaseCommand):
                 self.stdout.write("Release Sentinel worker started.")
                 previous_handler = signal.signal(signal.SIGTERM, _stop_worker)
                 try:
-                    while True:
-                        run_cycle(collector, webhook_http, summaries)
-                        time.sleep(settings.WORKER_POLL_INTERVAL)
+                    with summaries.running():
+                        while True:
+                            run_cycle(collector, webhook_http)
+                            time.sleep(settings.WORKER_POLL_INTERVAL)
                 except KeyboardInterrupt:
                     self.stdout.write("Release Sentinel worker stopped.")
                 finally:

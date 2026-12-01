@@ -72,7 +72,10 @@ class ReleaseNotesFlowTests(TestCase):
         self.assertIn(expected_notes, plain_text)
 
     def test_github_body_keeps_a_bounded_unicode_preview_from_source_to_lark(self):
-        task = MonitorTask(name="GitHub fixture", source=MonitorTask.Source.GITHUB, owner="team", repo="project")
+        task = MonitorTask(
+            name="GitHub fixture", source=MonitorTask.Source.GITHUB, owner="team", repo="project",
+            notify_on_first_check=False,
+        )
         save_task_configuration(task, {Detection.Kind.RELEASE: {"include_prereleases": False}})
         release = {"draft": False, "prerelease": False, "published_at": "2025-01-02T03:04:05Z"}
         baseline = {**release, "id": 1, "tag_name": "v1.0.0", "body": "Older GitHub release"}
@@ -124,7 +127,7 @@ class ReleaseNotesFlowTests(TestCase):
             collector = SourceClient(pages)
             for show_title, show_notes in ((True, True), (True, False), (False, True), (False, False), (None, None)):
                 with self.subTest(title=show_title, notes=show_notes):
-                    task = MonitorTask(name="GitHub fixture", owner="team", repo="project")
+                    task = MonitorTask(name="GitHub fixture", owner="team", repo="project", notify_on_first_check=False)
                     rules = {"include_prereleases": True}
                     if show_title is not None:
                         rules.update(notify_release_title=show_title, notify_release_notes=show_notes)
@@ -166,7 +169,7 @@ class ReleaseNotesFlowTests(TestCase):
     def test_gitlab_description_preserves_release_notes_lines_through_delivery(self):
         task = MonitorTask(
             name="GitLab fixture", source=MonitorTask.Source.GITLAB,
-            gitlab_api_url="https://gitlab.example/api/v4", gitlab_project="team/project",
+            gitlab_api_url="https://gitlab.example/api/v4", gitlab_project="team/project", notify_on_first_check=False,
         )
         save_task_configuration(task, {Detection.Kind.RELEASE: {"include": "", "exclude": ""}})
         release = {"released_at": "2025-01-02T03:04:05Z"}

@@ -116,10 +116,30 @@ class APIKeyTests(TestCase):
         components = schema["components"]["schemas"]
         self.assertTrue(components["LLMProviderCreate"]["properties"]["api_key"]["writeOnly"])
         self.assertNotIn("api_key", components["LLMProvider"]["properties"])
+        for component in ("LLMProvider", "LLMProviderCreate", "LLMProviderPatch"):
+            field = components[component]["properties"]["output_token_parameter"]
+            self.assertEqual(field["enum"], ["max_tokens", "max_completion_tokens"])
+            self.assertEqual(field["default"], "max_tokens")
         self.assertEqual(components["ReleaseSummary"]["properties"]["status"]["enum"],
                          ["not_generated", *ReleaseSummary.Status.values])
         self.assertEqual(components["Event"]["properties"]["release_summary"],
                          {"$ref": "#/components/schemas/ReleaseSummary"})
+
+    def test_openapi_describes_both_model_discovery_requests(self):
+        schema = self.client.get(reverse("management-api-openapi")).json()
+        paths = schema["paths"]
+        create = paths["/llm-providers/discover-models/"]["post"]
+        saved = paths["/llm-providers/{id}/models/"]["post"]
+        self.assertTrue(create["requestBody"]["required"])
+        self.assertFalse(saved["requestBody"]["required"])
+        for route in (create, saved):
+            self.assertEqual(route["responses"]["200"]["content"]["application/json"]["schema"],
+                             {"$ref": "#/components/schemas/LLMModelList"})
+            self.assertTrue({"400", "401", "403", "502", "504"} <= route["responses"].keys())
+        components = schema["components"]["schemas"]
+        self.assertEqual(components["LLMDiscoverModels"]["required"], ["base_url"])
+        self.assertEqual(set(components["LLMDiscoverOverrides"]["properties"]),
+                         {"base_url", "proxy", "api_key", "timeout_seconds"})
 
     def test_ambiguous_or_invalid_json_is_rejected(self):
         self.user.user_permissions.add(Permission.objects.get(codename="add_monitortask"))

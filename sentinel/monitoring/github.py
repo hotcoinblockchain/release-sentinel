@@ -1,5 +1,6 @@
 import time
 from datetime import datetime, timedelta
+from fnmatch import fnmatchcase
 from functools import partial
 from threading import Lock
 from urllib.parse import quote
@@ -24,12 +25,6 @@ API_VERSION = "2026-03-10"
 ACCEPT = "application/vnd.github+json"
 USER_AGENT = "release-sentinel/0.1"
 PAGE_SIZE = 100
-
-
-class ReleaseScan(list):
-    def __init__(self):
-        super().__init__()
-        self.has_fresh_response = False
 
 
 def rate_limit_until() -> datetime | None:
@@ -81,6 +76,34 @@ def _release_record(record, cached):
         "upstream_at": _date(record.get("upstream_at" if cached else "published_at")),
         "release_notes": release_notes_excerpt(record.get("release_notes" if cached else "body")),
     }
+
+
+class ReleaseScan(list):
+    def __init__(self, records, *, initial_release_id):
+        super().__init__(records)
+        self.initial_release_id = initial_release_id
+
+
+def github_release_matches(record, rules):
+    if record["draft"] or (record["prerelease"] and not rules.get("include_prereleases")):
+        return False
+    include, exclude = rules.get("include", ""), rules.get("exclude", "")
+    tag = record["tag"]
+    return (not include or fnmatchcase(tag, include)) and not (exclude and fnmatchcase(tag, exclude))
+
+
+def newest_github_release_id(records):
+    return max(
+        ((datetime.fromisoformat(record["upstream_at"]), record["id"]) for record in records if record["upstream_at"]),
+        default=(None, None),
+    )[1]
+
+
+def _parse_latest(payload, *, cached):
+    release = _release_record(_object(payload), cached)
+    if release["draft"] or release["prerelease"]:
+        raise ValueError("Latest must be a published full release")
+    return release
 
 
 def _summary_body(value, max_chars):
@@ -173,7 +196,7 @@ class GitHubClient:
         self.last_started = None
         self._request_start_lock = Lock()
 
-    def scan(self, task, detection, *, http=None, capture_release_summary=False):
+    def scan(self, task, detection, *, http=None, capture_release_summary=False, select_initial_release=False):
         http = self.client if http is None else http
         self._check_rate_limit(skipped=True)
         token, identity = _credentials(task)
@@ -181,7 +204,7 @@ class GitHubClient:
         kind = detection.kind
         if kind == Detection.Kind.COMMIT:
             ref = quote(f"heads/{detection.rules['branch']}", safe="")
-            payload, _, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity, http)
+            payload, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity, http)
             return payload
 
         endpoint = "releases" if kind == Detection.Kind.RELEASE else "tags"
@@ -189,10 +212,15 @@ class GitHubClient:
         url = f"{root}/{endpoint}?per_page={PAGE_SIZE}"
         visited_urls = set()
         seen = set()
-        records = ReleaseScan() if kind == Detection.Kind.RELEASE else []
+        records = []
+        select_initial_release = (
+            kind == Detection.Kind.RELEASE and select_initial_release
+            and task.notify_on_first_check and not detection.first_check_completed
+        )
         max_chars = None
         if (
-            kind == Detection.Kind.RELEASE and capture_release_summary and detection.initialized_at is not None
+            kind == Detection.Kind.RELEASE and capture_release_summary
+            and (detection.initialized_at is not None or select_initial_release)
             and task.release_summary_enabled and task.release_summary_provider_id is not None
         ):
             max_chars = task.release_summary_provider.max_input_chars
@@ -201,7 +229,7 @@ class GitHubClient:
                 raise GitHubError("pagination", "GitHub list scan incomplete: repeated page URL")
             visited_urls.add(url)
             try:
-                page, url, fresh = self._fetch(httpx.URL(url), kind, token, identity, http, max_chars=max_chars)
+                page, url = self._fetch(httpx.URL(url), kind, token, identity, http, max_chars=max_chars)
             except GitHubError as exc:
                 raise GitHubError(
                     exc.category,
@@ -209,8 +237,6 @@ class GitHubClient:
                     exc.retry_at,
                     skipped=exc.skipped,
                 ) from exc
-            if kind == Detection.Kind.RELEASE and fresh:
-                records.has_fresh_response = True
             for record in page:
                 key = record[identifier]
                 if key in seen:
@@ -218,8 +244,34 @@ class GitHubClient:
                 seen.add(key)
                 records.append(record)
             if not url:
+                if select_initial_release:
+                    initial_release_id = self._initial_release_id(root, detection.rules, records, token, identity, http)
+                    return ReleaseScan(records, initial_release_id=initial_release_id)
                 return records
         raise GitHubError("pagination", f"GitHub list scan incomplete: more than {settings.GITHUB_MAX_PAGES} pages")
+
+    def _initial_release_id(self, root, rules, records, token, identity, http):
+        eligible = [record for record in records if github_release_matches(record, rules)]
+        if not eligible or rules.get("include_prereleases"):
+            return newest_github_release_id(eligible)
+
+        url = httpx.URL(f"{root}/releases/latest")
+        key = cache_key([str(url), ACCEPT, API_VERSION, identity])
+        latest, _ = fetch_cached(
+            url, key,
+            request=partial(self._request, http, url, token),
+            parse=_parse_latest,
+            source="GitHub Latest Release",
+            now=self.now,
+        )
+        corresponding = next((record for record in records if record["id"] == latest["id"]), None)
+        if corresponding is None or any(
+            corresponding[field] != latest[field] for field in ("tag", "draft", "prerelease", "upstream_at")
+        ):
+            raise GitHubError("pagination", "GitHub list scan incomplete: Latest release differs from the list")
+        if github_release_matches(corresponding, rules):
+            return corresponding["id"]
+        return newest_github_release_id(eligible)
 
     @staticmethod
     def _repository_url(task):
@@ -249,14 +301,11 @@ class GitHubClient:
         cache_identity = [str(url), ACCEPT, API_VERSION, identity]
         if kind == Detection.Kind.RELEASE:
             cache_identity.append("release-notes-v1")
-        fresh = False
         summary_inputs = {}
 
         def parse(payload, *, cached):
-            nonlocal fresh
             parsed = _parse_payload(kind, payload, cached=cached)
-            fresh = not cached
-            if max_chars is not None and fresh:
+            if max_chars is not None and not cached:
                 for raw, record in zip(payload, parsed):
                     value = raw.get("body")
                     if "body" in raw and not record["draft"] and (isinstance(value, str) or value is None):
@@ -274,13 +323,11 @@ class GitHubClient:
             page_size=PAGE_SIZE,
         )
         # Keep the conditional list cache in its existing excerpt-only format.
-        if max_chars is not None:
+        if summary_inputs:
             for record in payload:
-                if not fresh:
-                    record["_summary_from_cache"] = True
-                elif record["id"] in summary_inputs:
+                if record["id"] in summary_inputs:
                     record["_summary_body"], record["_summary_body_truncated"] = summary_inputs[record["id"]]
-        return payload, next_url, fresh
+        return payload, next_url
 
     def _check_rate_limit(self, *, skipped=False):
         blocked_until = rate_limit_until()

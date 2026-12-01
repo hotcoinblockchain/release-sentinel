@@ -5,7 +5,7 @@ from sentinel.monitoring.models import (
     CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, ReleaseSummary, UpdateEvent, WebhookChannel,
 )
 from sentinel.monitoring.task_config_io import DETECTION_RULES, TARGET_FIELDS
-from sentinel.system_settings.models import ProxyServer
+from sentinel.system_settings.models import LLMProvider, ProxyServer
 
 from .common import batch_limit
 
@@ -59,13 +59,18 @@ def config_schemas():
         for kind, fields in kinds.items():
             rules.setdefault(str(kind), {}).update({name: BOOLEAN if value[1] is bool else TEXT
                                                     for name, value in fields.items()})
+    detection_properties = {kind: obj(fields) for kind, fields in rules.items()}
+    detection_properties["release"]["description"] = "GitHub、GitLab 的 include 和 exclude 按标签名称匹配 glob，排除优先。"
     return {
         "config_id": UUID, "name": TEXT, "software_group": TEXT,
         "source": {**TEXT, "enum": list(MonitorTask.Source.values)},
         "interval_minutes": {**INTEGER, "minimum": 1}, "enabled": BOOLEAN,
         "failure_alerts_enabled": BOOLEAN, "failure_threshold": {**INTEGER, "minimum": 1},
+        "notify_on_first_check": {
+            **BOOLEAN, "description": "仅适用于能选出单个当前值的检测项。新建时省略默认开启，更新时省略保留原值。",
+        },
         "target": {**obj(targets), "description": "按来源校验。相同来源按字段合并，切换来源时提交新目标。"},
-        "detections": {**obj({kind: obj(fields) for kind, fields in rules.items()}),
+        "detections": {**obj(detection_properties),
                        "description": "提供时整体替换检测规则。"},
         "channels": {**array(TEXT), "description": "通知通道别名，提供时整体替换。"},
         "proxy": {**TEXT, "nullable": True, "description": "已启用代理的别名或 null。"},
@@ -181,7 +186,8 @@ def build_schema():
         "errors": DETAIL, "status_code": INTEGER, **receipt,
     }, ("index", "id", "result", "errors"))
     schemas = {
-        "TaskCreate": obj(config, ("name", "source", "target", "detections")),
+        "TaskCreate": obj({**config, "notify_on_first_check": {**config["notify_on_first_check"], "default": True}},
+                          ("name", "source", "target", "detections")),
         "TaskPatch": obj({**config, "config_id": {**UUID, "description": "可提交原 UUID，不可修改。"}}),
         "Task": obj({**config, "id": ID, "runtime": DETAIL,
                      "result": {**TEXT, "enum": ["updated", "unchanged"], "readOnly": True}}),
@@ -220,16 +226,34 @@ def build_schema():
         "wait_seconds": {**INTEGER, "minimum": 1, "maximum": 300, "default": 30},
         "max_input_chars": {**INTEGER, "minimum": 256, "maximum": 200000, "default": 20000},
         "max_output_tokens": {**INTEGER, "minimum": 1, "maximum": 8192, "default": 800},
+        "output_token_parameter": {
+            **choice(LLMProvider.OutputTokenParameter.values),
+            "default": LLMProvider.OutputTokenParameter.MAX_TOKENS,
+            "description": "Chat Completions 只发送所选参数，数值取 max_output_tokens。PATCH 省略时保留原值。",
+        },
     }
     provider_write = {**provider_fields, "api_key": {
         **SECRET, "maxLength": 4096, "description": "可省略或留空，PATCH 显式空字符串清除。",
     }}
+    discovery_fields = {
+        "base_url": provider_write["base_url"],
+        "api_key": {**SECRET, "maxLength": 4096, "description": "空字符串表示本次不使用认证。"},
+        "proxy": provider_write["proxy"],
+        "timeout_seconds": {**INTEGER, "minimum": 1, "maximum": 120},
+    }
     schemas.update({
         "LLMProvider": obj({"id": ID, **provider_fields}),
         "LLMProviderCreate": obj(provider_write, ("name", "alias", "base_url", "model")),
         "LLMProviderPatch": obj(provider_write),
         "LLMTestResult": obj({"ok": BOOLEAN, "text": TEXT, "model": TEXT, "elapsed_ms": INTEGER}),
         "LLMTestError": obj({"ok": BOOLEAN, "category": TEXT, "message": TEXT, "elapsed_ms": INTEGER}),
+        "LLMDiscoverModels": obj({**discovery_fields, "timeout_seconds": provider_write["timeout_seconds"]}, ("base_url",)),
+        "LLMDiscoverOverrides": obj(discovery_fields),
+        "LLMModelList": obj({
+            "ok": {**BOOLEAN, "enum": [True]},
+            "models": array(obj({"id": {**TEXT, "minLength": 1, "maxLength": 200}}, ("id",))),
+            "elapsed_ms": {**INTEGER, "minimum": 0},
+        }, ("ok", "models", "elapsed_ms")),
     })
     ids = {**array(ID), "minItems": 1, "maxItems": batch_limit()}
     write_ids = {**ids, "uniqueItems": True}
@@ -356,12 +380,27 @@ def build_schema():
     operation("/llm-providers/{id}/", "get", "查看 LLM 接入", response=ref("LLMProvider"))
     operation("/llm-providers/{id}/", "patch", "修改或启停 LLM 接入",
               request=ref("LLMProviderPatch"), response=ref("LLMProvider"))
-    operation("/llm-providers/{id}/", "delete", "删除 LLM 接入，被任务引用时返回 409", code=204)
+    operation("/llm-providers/{id}/", "delete", "删除 LLM 接入，被未删除任务引用时返回 409", code=204)
+    paths["/llm-providers/{id}/"]["delete"]["description"] = "仅被已删除任务引用时，解除这些绑定并保留历史。"
+    discover_path = "/llm-providers/discover-models/"
+    saved_models_path = "/llm-providers/{id}/models/"
+    operation(discover_path, "post", "查询尚未保存的接入可用模型",
+              request=ref("LLMDiscoverModels"), response=ref("LLMModelList"))
+    paths[discover_path]["post"]["description"] = "需要 add_llmprovider 权限。只请求模型列表，保存接入前即可查询。"
+    operation(saved_models_path, "post", "查询已保存接入的可用模型",
+              request=ref("LLMDiscoverOverrides"), response=ref("LLMModelList"))
+    saved_models = paths[saved_models_path]["post"]
+    saved_models["requestBody"]["required"] = False
+    saved_models["description"] = (
+        "需要 change_llmprovider 权限。空请求或省略字段使用已保存值。覆盖值仅用于本次查询，"
+        "空 api_key 表示无认证，proxy 为 null 表示直连。"
+    )
     operation("/llm-providers/{id}/test/", "post", "实际调用模型生成短文本", response=ref("LLMTestResult"))
-    for failure_code, description in (("502", "上游调用失败，包含模型 API 认证失败"), ("504", "上游模型请求超时")):
-        paths["/llm-providers/{id}/test/"]["post"]["responses"][failure_code] = {
-            "description": description, "content": {"application/json": {"schema": ref("LLMTestError")}},
-        }
+    for model_path in (discover_path, saved_models_path, "/llm-providers/{id}/test/"):
+        for failure_code, description in (("502", "上游调用失败，包含模型 API 认证失败"), ("504", "上游模型请求超时")):
+            paths[model_path]["post"]["responses"][failure_code] = {
+                "description": description, "content": {"application/json": {"schema": ref("LLMTestError")}},
+            }
     operation("/detections/{id}/rebaseline/", "post", "重建检测项基线")
     operation("/deliveries/{id}/retry/", "post", "排队补发失败通知", code=202, response=ref("DeliveryQueued"))
     operation("/overview/", "get", "查看运行概览")

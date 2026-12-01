@@ -7,7 +7,6 @@ from sentinel.monitoring.configuration import TASK_FIELDS
 from sentinel.monitoring.credentials import decrypt_secret, encrypt_secret
 from sentinel.monitoring.git_remote import _valid_ref, git_transport, normalize_git_remote
 from sentinel.monitoring.models import CredentialReference, Detection, MonitorTask
-from sentinel.monitoring.proxies import proxy_for_alias
 from sentinel.monitoring.registry_config import (
     REGISTRY_SOURCES,
     REGISTRY_TARGET_FIELDS,
@@ -27,10 +26,12 @@ from sentinel.monitoring.task_config_io import (
 from sentinel.monitoring.web_versions import MAX_PATTERN_LENGTH, validate_version_rules
 
 from .backup_codec import BackupError
+from .backup_resources import backup_proxy_for_alias
 
 
 CONFIG_FIELDS = tuple(field for field in TASK_FIELDS if field not in (
-    "enabled", "proxy", "release_summary_enabled", "release_summary_provider", *REGISTRY_TARGET_FIELDS,
+    "enabled", "proxy", "release_summary_enabled", "release_summary_provider", "notify_on_first_check",
+    *REGISTRY_TARGET_FIELDS,
 ))
 ROW_FIELDS = {*CONFIG_FIELDS, "config_id", "channels", "detections"}
 REGISTRY_CONFIG_FIELDS = tuple(field for field in REGISTRY_TARGET_FIELDS if field != "registry_token_encrypted")
@@ -63,6 +64,7 @@ def _task_row(task):
     return {
         **fields,
         "config_id": str(task.config_id),
+        "notify_on_first_check": task.notify_on_first_check,
         "proxy": task.proxy.alias if task.proxy_id else None,
         "channels": sorted(channel.alias for channel in task.channels.all()),
         "detections": [
@@ -198,7 +200,8 @@ def _detections(rows, source):
 
 @sensitive_variables()
 def _prepare_task(row, credentials, channels):
-    if not isinstance(row, dict) or set(row) - {"proxy", "release_summary", *REGISTRY_ROW_FIELDS} != ROW_FIELDS:
+    optional_fields = {"proxy", "release_summary", "notify_on_first_check", *REGISTRY_ROW_FIELDS}
+    if not isinstance(row, dict) or set(row) - optional_fields != ROW_FIELDS:
         raise BackupError("任务配置字段不完整或包含未知字段。")
     raw_id = row["config_id"]
     try:
@@ -216,6 +219,10 @@ def _prepare_task(row, credentials, channels):
         elif type(value) is not FIELD_TYPES.get(name, str) or (isinstance(value, str) and "\x00" in value):
             raise BackupError("任务配置字段类型或内容无效。")
         fields[name] = value
+    if "notify_on_first_check" in row:
+        if type(row["notify_on_first_check"]) is not bool:
+            raise BackupError("首次检查通知当前版本必须为布尔值。")
+        fields["notify_on_first_check"] = row["notify_on_first_check"]
     registry_fields = {}
     if isinstance(fields["source"], str) and fields["source"] in REGISTRY_SOURCES:
         for name in REGISTRY_CONFIG_FIELDS:
@@ -237,10 +244,7 @@ def _prepare_task(row, credentials, channels):
     elif row.keys() & REGISTRY_ROW_FIELDS:
         raise BackupError("任务包含与数据源不相符的仓库配置。")
     alias = row.get("proxy")
-    try:
-        proxy = proxy_for_alias(alias)
-    except ValueError as error:
-        raise BackupError(str(error)) from None
+    proxy = backup_proxy_for_alias(alias)
     try:
         summary = release_summary_fields(row.get("release_summary", {}))
     except ReleaseSummaryConfigError as error:
@@ -291,7 +295,11 @@ def restore_task_rows(rows, credentials, channels) -> int:
     for identity, current in existing.items():
         if current.deleted_at is not None:
             raise BackupError("备份中的任务标识对应已删除的任务。")
-        if _task_row(current) != plans[identity][3]:
+        current_row = _task_row(current)
+        incoming_row = plans[identity][3]
+        if "notify_on_first_check" not in incoming_row:
+            current_row.pop("notify_on_first_check")
+        if current_row != incoming_row:
             raise BackupError("备份中的任务配置与已有同标识任务不一致。")
 
     for identity in existing:

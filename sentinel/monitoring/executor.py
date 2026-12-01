@@ -64,9 +64,7 @@ def unthrottled_tasks(now):
     return tasks
 
 
-def run_cycle(collector, webhook: httpx.Client, summaries=None) -> None:
-    if summaries is not None:
-        summaries.tick()
+def run_cycle(collector, webhook: httpx.Client) -> None:
     now = timezone.now()
     WorkerHeartbeat.objects.update_or_create(pk=1, defaults={"last_seen_at": now})
     monitoring_due = Q(enabled=True) & (Q(next_check_at__lte=now) | Q(check_requested_at__isnull=False))
@@ -88,8 +86,6 @@ def run_cycle(collector, webhook: httpx.Client, summaries=None) -> None:
             check_task(task_id, collector)
             WorkerHeartbeat.objects.filter(pk=1).update(last_check_at=timezone.now())
 
-    if summaries is not None:
-        summaries.tick()
     process_due(webhook, settings.DELIVERY_BATCH_SIZE)
     cleanup_history()
     WorkerHeartbeat.objects.filter(pk=1).update(last_seen_at=timezone.now())

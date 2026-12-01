@@ -4,7 +4,7 @@
 {% block content %}
   {% tab_list "data_maintenance" %}
   <div id="content-main" class="flex flex-col gap-4">
-    <p class="text-subtle">加密备份包含已保存的凭据、通知通道和监控任务配置。依赖环境变量的旧配置会保留变量名，请在还原环境提供对应的值。</p>
+    <p class="text-subtle">备份文件使用独立密码加密。依赖环境变量的旧配置会保留变量名，请在还原环境提供对应的值。</p>
     <div class="grid gap-4 lg:grid-cols-2">
       {% for operation, heading, button_label, form in backup_forms %}
         {% component "unfold/components/card.html" with title=heading %}
@@ -16,7 +16,25 @@
             {% endif %}
             {% include "unfold/helpers/messages/error.html" with errors=form.non_field_errors %}
             {% for field in form %}
-              {% include "unfold/helpers/field.html" with field=field %}
+              {% if field.use_fieldset %}
+                <fieldset class="mb-4 min-w-0"{% if field.help_text %} aria-describedby="{{ field.auto_id }}_helptext"{% endif %}>
+                  <legend class="mb-2 font-semibold text-important">{{ field.label }}</legend>
+                  <div class="flex flex-col gap-2">
+                    {% for option in field %}
+                      <label class="flex items-start gap-2" for="{{ option.id_for_label }}">
+                        {{ option.tag }}
+                        <span class="min-w-0">{{ option.choice_label }}</span>
+                      </label>
+                    {% endfor %}
+                  </div>
+                  {% include "unfold/helpers/form_errors.html" with errors=field.errors %}
+                  {% if field.help_text %}
+                    <p class="mt-2 text-xs leading-relaxed" id="{{ field.auto_id }}_helptext">{{ field.help_text }}</p>
+                  {% endif %}
+                </fieldset>
+              {% else %}
+                {% include "unfold/helpers/field.html" with field=field %}
+              {% endif %}
             {% endfor %}
             {% component "unfold/components/button.html" with submit=1 %}{{ button_label }}{% endcomponent %}
           </form>

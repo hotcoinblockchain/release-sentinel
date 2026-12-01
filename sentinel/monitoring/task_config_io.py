@@ -36,7 +36,7 @@ TARGET_FIELDS = {
 }
 TASK_FIELDS = {
     "config_id", "name", "software_group", "source", "interval_minutes", "failure_alerts_enabled",
-    "failure_threshold", "target", "detections", "channels", "proxy", "release_summary",
+    "failure_threshold", "target", "detections", "channels", "proxy", "release_summary", "notify_on_first_check",
 }
 CREDENTIAL_FIELDS = {
     "token_credential": "token_env",
@@ -45,6 +45,7 @@ CREDENTIAL_FIELDS = {
 }
 COMMIT_RULES = {"branch": ("commit_branch", str)}
 TAG_RULES = {"include": ("tag_include", str), "exclude": ("tag_exclude", str)}
+RELEASE_MATCH_RULES = {"include": ("release_include", str), "exclude": ("release_exclude", str)}
 VERSION_RULES = {
     "pattern": ("version_pattern", str), "strategy": ("version_strategy", str),
     "strip_v": ("version_strip_v", bool), "include": ("version_include", str), "exclude": ("version_exclude", str),
@@ -57,13 +58,14 @@ DETECTION_RULES = {
         Kind.COMMIT: COMMIT_RULES,
         Kind.RELEASE: {
             "include_prereleases": ("include_prereleases", bool),
+            **RELEASE_MATCH_RULES,
             **{key: (key, bool) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS},
         },
         Kind.TAG: TAG_RULES,
     },
     Source.GITLAB: {
         Kind.COMMIT: COMMIT_RULES,
-        Kind.RELEASE: {"include": ("release_include", str), "exclude": ("release_exclude", str)},
+        Kind.RELEASE: RELEASE_MATCH_RULES,
         Kind.TAG: TAG_RULES,
     },
     Source.GIT: {Kind.COMMIT: COMMIT_RULES, Kind.TAG: TAG_RULES},
@@ -179,6 +181,7 @@ def _export_task(task):
         "source": task.source, "interval_minutes": task.interval_minutes, "target": target,
         "detections": rules, "channels": aliases, "proxy": task.proxy.alias if task.proxy_id else None,
         "failure_alerts_enabled": task.failure_alerts_enabled, "failure_threshold": task.failure_threshold,
+        "notify_on_first_check": task.notify_on_first_check,
     }
     if task.release_summary_enabled or task.release_summary_provider_id:
         config["release_summary"] = release_summary_settings(task)
@@ -336,7 +339,7 @@ def _prepare_task(row, form_class):
     values = {"source": source, "enabled": False}
     for key, default in (
         ("name", ""), ("software_group", ""), ("interval_minutes", 15),
-        ("failure_alerts_enabled", False), ("failure_threshold", 3),
+        ("failure_alerts_enabled", False), ("failure_threshold", 3), ("notify_on_first_check", True),
     ):
         value = row.get(key, default)
         if type(value) is not type(default):

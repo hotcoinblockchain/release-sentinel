@@ -47,7 +47,7 @@ class SourceFlowTests(TestCase):
             MonitorTask.Source.GITLAB: {"gitlab_api_url": GITLAB_URL, "gitlab_project": "team/project"},
             MonitorTask.Source.GIT: {"git_remote_url": GIT_URL},
         }
-        task = MonitorTask(**{"name": source, "source": source, **settings[source], **fields})
+        task = MonitorTask(**{"name": source, "source": source, "notify_on_first_check": False, **settings[source], **fields})
         save_task_configuration(task, rules)
         return task
 

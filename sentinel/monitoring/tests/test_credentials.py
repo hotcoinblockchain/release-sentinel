@@ -16,7 +16,7 @@ from sentinel.monitoring.sources import SourceClient
 class CredentialReferenceTests(TestCase):
     @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
     def test_source_reference_changes_cache_without_resetting_baseline(self):
-        task = MonitorTask(name="Project", owner="team", repo="project")
+        task = MonitorTask(name="Project", owner="team", repo="project", notify_on_first_check=False)
         rules = {Detection.Kind.COMMIT: {"branch": "main"}}
         save_task_configuration(task, rules)
         requests = []

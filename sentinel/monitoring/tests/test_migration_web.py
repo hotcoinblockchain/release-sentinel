@@ -18,11 +18,11 @@ from .test_migration_sources import old_digest
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
 class PhaseTwoMigrationTests(TransactionTestCase):
     before = ("monitoring", "0002_monitoring_sources")
-    after = ("monitoring", "0013_release_summaries")
 
     def test_upgrade_retains_legacy_sources_connection_results_and_cache(self):
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([self.before])
         prior = executor.loader.project_state([self.before]).apps
         now = timezone.now()
@@ -85,7 +85,7 @@ class PhaseTwoMigrationTests(TransactionTestCase):
                 key=key, etag=f'"{source}-prior"', payload=[payload],
             )
 
-        MigrationExecutor(connection).migrate([self.after])
+        MigrationExecutor(connection).migrate(latest)
         for source, (old, item_id, observed_id, event_id, delivery_id) in prior_rows.items():
             task = MonitorTask.objects.get(pk=old.pk)
             self.assertEqual(task.source, source)

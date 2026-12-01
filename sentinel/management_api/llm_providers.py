@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Q
 from django.forms.models import model_to_dict
 from django.shortcuts import get_object_or_404
@@ -9,6 +10,7 @@ from rest_framework.response import Response
 
 from sentinel.system_settings.admin import LLMProviderForm
 from sentinel.system_settings.llm import LLMError, probe_provider, save_provider
+from sentinel.system_settings.llm_discovery import discover_provider_models
 from sentinel.system_settings.models import LLMProvider, ProxyServer
 
 from .common import APIBase, require_permissions
@@ -22,7 +24,7 @@ class LLMProviderSerializer(serializers.ModelSerializer):
         model = LLMProvider
         fields = (
             "id", "name", "alias", "enabled", "base_url", "model", "proxy", "timeout_seconds", "wait_seconds",
-            "max_input_chars", "max_output_tokens",
+            "max_input_chars", "max_output_tokens", "output_token_parameter",
         )
 
 
@@ -31,7 +33,7 @@ class LLMProviders(Resource):
     queryset = LLMProvider.objects.select_related("proxy")
     serializer_class = LLMProviderSerializer
     form_class = LLMProviderForm
-    string_fields = ("name", "alias", "base_url", "api_key", "model", "proxy")
+    string_fields = ("name", "alias", "base_url", "api_key", "model", "proxy", "output_token_parameter")
     number_fields = ("timeout_seconds", "wait_seconds", "max_input_chars", "max_output_tokens")
     boolean_fields = ("enabled",)
     nullable_fields = ("proxy",)
@@ -68,6 +70,13 @@ class LLMProviderDetail(ResourceDetailMixin, LLMProviders):
     pass
 
 
+def llm_error_response(error):
+    code = status.HTTP_504_GATEWAY_TIMEOUT if error.category == "timeout" else status.HTTP_502_BAD_GATEWAY
+    return Response({
+        "ok": False, "category": error.category, "message": str(error), "elapsed_ms": error.elapsed_ms,
+    }, status=code)
+
+
 class LLMProviderTest(APIBase):
     def post(self, request, pk):
         require_permissions(request, "system_settings.change_llmprovider")
@@ -76,15 +85,34 @@ class LLMProviderTest(APIBase):
         try:
             result = probe_provider(provider)
         except LLMError as error:
-            code = status.HTTP_504_GATEWAY_TIMEOUT if error.category == "timeout" else status.HTTP_502_BAD_GATEWAY
-            return Response({
-                "ok": False, "category": error.category, "message": str(error), "elapsed_ms": error.elapsed_ms,
-            }, status=code)
+            return llm_error_response(error)
         return Response({"ok": True, "text": result.text, "model": result.model, "elapsed_ms": result.elapsed_ms})
+
+
+class LLMProviderModels(APIBase):
+    @sensitive_variables()
+    def post(self, request, pk=None):
+        provider = None
+        if pk is None:
+            require_permissions(request, "system_settings.add_llmprovider")
+        else:
+            require_permissions(request, "system_settings.change_llmprovider")
+            provider = get_object_or_404(LLMProvider.objects.select_related("proxy"), pk=pk)
+        try:
+            result = discover_provider_models(request.data, provider=provider)
+        except DjangoValidationError as error:
+            raise ValidationError(error.message_dict) from None
+        except LLMError as error:
+            return llm_error_response(error)
+        return Response({
+            "ok": True, "models": [{"id": model_id} for model_id in result.models], "elapsed_ms": result.elapsed_ms,
+        })
 
 
 urlpatterns = [
     path("llm-providers/", LLMProviderList.as_view(), name="llm-provider-list"),
+    path("llm-providers/discover-models/", LLMProviderModels.as_view(), name="llm-provider-discover-models"),
     path("llm-providers/<int:pk>/", LLMProviderDetail.as_view(), name="llm-provider-detail"),
+    path("llm-providers/<int:pk>/models/", LLMProviderModels.as_view(), name="llm-provider-models"),
     path("llm-providers/<int:pk>/test/", LLMProviderTest.as_view(), name="llm-provider-test"),
 ]

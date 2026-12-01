@@ -1,0 +1,28 @@
+{% extends "admin/change_form.html" %}
+{% load static %}
+
+{% block admin_change_form_document_ready %}
+  {{ block.super }}
+  {% if llm_discovery_url %}
+    <template id="llm-model-discovery" data-url="{{ llm_discovery_url }}">
+      <div data-llm-model-picker class="flex flex-col gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <div data-llm-model-control class="flex min-w-0 gap-2">
+            <button id="llm-model-toggle" type="button" aria-label="展开模型列表" aria-controls="llm-model-options" aria-expanded="false"
+                    class="flex shrink-0 cursor-pointer items-center rounded-default border border-base-200 px-3 shadow-xs text-important hover:bg-base-100 dark:border-base-700 dark:hover:bg-base-800">
+              <span class="material-symbols-outlined" aria-hidden="true">expand_more</span>
+            </button>
+          </div>
+          <button id="llm-model-refresh" type="button"
+                  class="cursor-pointer rounded-default border border-base-200 px-3 shadow-xs text-important hover:bg-base-100 dark:border-base-700 dark:hover:bg-base-800">
+            刷新模型列表
+          </button>
+        </div>
+        <ul id="llm-model-options" role="listbox" aria-label="可用模型" tabindex="-1" hidden
+            class="fixed z-50 overflow-auto rounded-default border border-base-200 bg-white text-sm shadow-md dark:border-base-700 dark:bg-base-800"></ul>
+        <p id="llm-model-status" class="text-sm text-base-600 dark:text-base-300" role="status"></p>
+      </div>
+    </template>
+    <script src="{% static 'release_sentinel/llm-model-discovery.js' %}" defer></script>
+  {% endif %}
+{% endblock %}

@@ -11,7 +11,7 @@ from sentinel.presentation_time import local_timestamp
 from .credentials import decrypt_secret, resolve_environment
 from .http_cache import cache_key
 from .http_utils import release_notes_excerpt, retry_after_at
-from .models import CredentialReference, MonitorTask, UpdateEvent, WebhookChannel
+from .models import CredentialReference, Detection, MonitorTask, UpdateEvent, WebhookChannel
 from .registry_config import REGISTRY_SOURCES
 from .source_errors import SourceError
 
@@ -19,8 +19,16 @@ from .source_errors import SourceError
 TELEGRAM_API_BASE = "https://api.telegram.org"
 LARK_MAX_BYTES = 20_000
 TELEGRAM_MAX_CHARACTERS = 4096
+MAX_DETAILS_URL_LENGTH = 2048
 MAX_REPLY_BYTES = 65536
 
+RELEASE_EVENTS = (UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED)
+TAG_EVENTS = (UpdateEvent.Type.TAG_CREATED, UpdateEvent.Type.TAG_TARGET_CHANGED)
+UPDATE_EVENTS = (
+    *RELEASE_EVENTS, *TAG_EVENTS, UpdateEvent.Type.COMMIT_HEAD_CHANGED, UpdateEvent.Type.VERSION_CHANGED,
+    UpdateEvent.Type.VERSION_DISCOVERED, UpdateEvent.Type.DIST_TAG_CHANGED, UpdateEvent.Type.IMAGE_DIGEST_CHANGED,
+    UpdateEvent.Type.INITIAL_OBSERVATION,
+)
 LARK_REJECTIONS = {
     19001: "Webhook 地址无效",
     19021: "签名校验失败或时间戳不在允许范围内",
@@ -150,13 +158,18 @@ def resolve_target(channel):
     return Target(channel.kind, url, cache_key(["webhook", str(url)]), secret, prefix=channel.message_prefix)
 
 
-def _plain(value, limit, *, allow_at=False):
+def _one_line(value, limit):
     if not isinstance(value, str):
         return ""
-    value = " ".join(value.split()).replace("<", "＜").replace(">", "＞")
+    value = " ".join(value.split())
+    return value if len(value) <= limit else f"{value[:limit - 1]}…"
+
+
+def _plain(value, limit, *, allow_at=False):
+    value = _one_line(value, limit).replace("<", "＜").replace(">", "＞")
     if not allow_at:
         value = value.replace("@", "＠")
-    return value if len(value) <= limit else f"{value[:limit - 1]}…"
+    return value
 
 
 def _display_time(value):
@@ -165,18 +178,63 @@ def _display_time(value):
     return timestamp.isoformat(sep=" ") if timestamp is not None else label
 
 
-def _message_heading(event_type):
-    labels = dict(UpdateEvent.Type.choices)
-    label = "测试通知" if event_type == "test" else labels.get(event_type, "监控通知")
-    return f"Release Sentinel · {label}"
+def _event_label(event_type):
+    return "测试通知" if event_type == "test" else dict(UpdateEvent.Type.choices).get(event_type, "监控通知")
 
 
-def _message_text(payload, prefix, *, include_heading=True):
+def _message_heading(payload):
     event_type = payload.get("event_type")
-    lines = [_message_heading(event_type)] if include_heading else []
+    if event_type in UPDATE_EVENTS:
+        version = _one_line(payload.get("new_value"), 260)
+        if event_type in TAG_EVENTS:
+            tag = _one_line((payload.get("details") or {}).get("tag"), 260)
+            if tag:
+                version = tag
+            elif (payload.get("source") != MonitorTask.Source.DOCKER
+                  and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", version, re.IGNORECASE)):
+                version = ""
+        elif event_type == UpdateEvent.Type.COMMIT_HEAD_CHANGED or (
+            event_type == UpdateEvent.Type.INITIAL_OBSERVATION and payload.get("detection_type") == Detection.Kind.COMMIT
+        ):
+            version = version[:8]
+        task = _one_line(payload.get("task_name"), 150) or _one_line(payload.get("repository"), 150) or "Release Sentinel"
+        if version:
+            return f"{task} · {version}(Release Sentinel)"
+    return f"Release Sentinel · {_event_label(event_type)}"
+
+
+def _is_release(payload):
+    event_type = payload.get("event_type")
+    return event_type in RELEASE_EVENTS or (
+        event_type == UpdateEvent.Type.INITIAL_OBSERVATION and payload.get("detection_type") == Detection.Kind.RELEASE
+    )
+
+
+def _details_link(payload):
+    url = payload.get("details_url")
+    if not isinstance(url, str) or not url or len(url) > MAX_DETAILS_URL_LENGTH:
+        return None
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError):
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        return None
+    label = "查看发布详情" if _is_release(payload) else "查看详情"
+    return label, url
+
+
+def _message_text(payload, prefix):
+    event_type = payload.get("event_type")
+    initial = event_type == UpdateEvent.Type.INITIAL_OBSERVATION
+    lines = []
     if prefix:
-        lines.insert(0, prefix.replace("<", "＜").replace(">", "＞"))
+        lines.append(prefix.replace("<", "＜").replace(">", "＞"))
     lines.append(f"事件 ID：{_plain(payload.get('event_id'), 80)}")
+    if event_type in UPDATE_EVENTS:
+        lines.append(f"类型：{_event_label(event_type)}")
+    if initial:
+        lines.append("这是首次正式检查观察到的当前版本。")
     if task := _plain(payload.get("task_name"), 150):
         lines.append(f"任务：{task}")
     if event_type != "test":
@@ -186,18 +244,18 @@ def _message_text(payload, prefix, *, include_heading=True):
         if source in REGISTRY_SOURCES and (target := _plain(payload.get("repository"), 512, allow_at=True)):
             lines.append(f"项目：{target}")
     if observed := _display_time(payload.get("discovered_at")):
-        lines.append(f"发生时间：{observed}")
+        lines.append(f"{'观测时间' if initial else '发生时间'}：{observed}")
+    if initial and (upstream := _display_time(payload.get("upstream_at"))):
+        lines.append(f"{'发布时间' if _is_release(payload) else '上游时间'}：{upstream}")
     if new := _plain(payload.get("new_value"), 260):
         old = _plain(payload.get("old_value"), 260)
-        lines.append(f"变化：{old} → {new}" if old else f"新值：{new}")
+        lines.append(f"变化：{old} → {new}" if old else f"{'当前值' if initial else '新值'}：{new}")
     url = payload.get("details_url")
-    if url and len(url) <= 2048:
-        lines.append(f"详情：{_plain(url, 2048, allow_at=True)}")
-    elif url:
+    if isinstance(url, str) and len(url) > MAX_DETAILS_URL_LENGTH:
         lines.append("详情链接过长，可按事件 ID 查看记录。")
 
     details = payload.get("details") or {}
-    if event_type in (UpdateEvent.Type.IMAGE_DIGEST_CHANGED, UpdateEvent.Type.DIST_TAG_CHANGED):
+    if initial or event_type in (*TAG_EVENTS, UpdateEvent.Type.IMAGE_DIGEST_CHANGED, UpdateEvent.Type.DIST_TAG_CHANGED):
         if tag := _plain(details.get("tag"), 130):
             lines.append(f"标签：{tag}")
     if incident := _plain(payload.get("incident_id"), 80):
@@ -246,19 +304,24 @@ def _ai_summary_text(payload):
 
 
 def _lark_body(payload, target, now):
-    event_type = payload.get("event_type")
     summary = _lark_plain_text("")
     elements = [{"tag": "div", "text": summary}]
-    if event_type in (UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED):
+    if _is_release(payload):
         details = payload.get("details") or {}
         if notes := release_notes_excerpt(details.get("release_notes")):
             elements.extend({"tag": "div", "text": _lark_plain_text(content)} for content in ("Release notes", notes))
+    if link := _details_link(payload):
+        label, url = link
+        elements.append({
+            "tag": "div", "text": _lark_plain_text("详情："),
+            "extra": {"tag": "button", "text": _lark_plain_text(label), "url": url},
+        })
 
     body = {
         "msg_type": "interactive",
         "card": {
             "config": {"wide_screen_mode": True},
-            "header": {"template": "blue", "title": _lark_plain_text(_message_heading(event_type))},
+            "header": {"template": "blue", "title": _lark_plain_text(_message_heading(payload))},
             "elements": elements,
         },
     }
@@ -272,7 +335,7 @@ def _lark_body(payload, target, now):
         summary["content"] = candidate
         return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    text = _message_text(payload, target.prefix, include_heading=False)
+    text = _message_text(payload, target.prefix)
     text = _fit_text(text, lambda candidate: len(encode(candidate)) <= LARK_MAX_BYTES)
     if ai := _ai_summary_text(payload):
         ai_element = {"tag": "div", "text": _lark_plain_text("")}
@@ -289,26 +352,39 @@ def _lark_body(payload, target, now):
     return encode(text)
 
 
+def _utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _telegram_body(payload, target):
     notes_block = ""
-    if (payload.get("source") or MonitorTask.Source.GITHUB) == MonitorTask.Source.GITHUB and payload.get("event_type") in (
-        UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED,
-    ):
+    source = payload.get("source") or MonitorTask.Source.GITHUB
+    if source == MonitorTask.Source.GITHUB and _is_release(payload):
         details = payload.get("details") or {}
         if notes := release_notes_excerpt(details.get("release_notes")):
             notes = notes.replace("<", "＜").replace(">", "＞").replace("@", "＠")
             notes_block = f"\nRelease notes\n{notes}"
 
+    heading = _message_heading(payload)
+    link = _details_link(payload)
+    link_block = f"\n详情：{link[0]}" if link else ""
+
     def fits(candidate):
-        return len((candidate + notes_block).encode("utf-16-le")) // 2 <= TELEGRAM_MAX_CHARACTERS
+        return _utf16_length(f"{heading}\n{candidate}{notes_block}{link_block}") <= TELEGRAM_MAX_CHARACTERS
 
     text = _fit_text(_message_text(payload, target.prefix), fits)
     if ai := _ai_summary_text(payload):
         ai = _fit_text(ai, lambda candidate: fits(f"{text}\n{candidate}"))
         if fits(f"{text}\n{ai}"):
             text += f"\n{ai}"
+    text = f"{heading}\n{text}{notes_block}{link_block}"
+    entities = [{"type": "bold", "offset": 0, "length": _utf16_length(heading)}]
+    if link:
+        label, url = link
+        length = _utf16_length(label)
+        entities.append({"type": "text_link", "offset": _utf16_length(text) - length, "length": length, "url": url})
     chat_id = target.chat_id
-    body = {"text": text + notes_block, "chat_id": chat_id if chat_id.startswith("@") else int(chat_id)}
+    body = {"text": text, "entities": entities, "chat_id": chat_id if chat_id.startswith("@") else int(chat_id)}
     if target.thread_id is not None:
         body["message_thread_id"] = target.thread_id
     return body

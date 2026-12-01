@@ -8,11 +8,11 @@ from ..models import Delivery, MonitorTask, QueueRecord, WebhookChannel
 
 class QueueRecordMigrationTests(TransactionTestCase):
     before = ("monitoring", "0010_registry_sources")
-    after = ("monitoring", "0013_release_summaries")
 
     def test_backfill_only_existing_unfinished_manual_requests(self):
         executor = MigrationExecutor(connection)
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([self.before])
         old = executor.loader.project_state([self.before]).apps
         task_model = old.get_model("monitoring", "MonitorTask")
@@ -32,7 +32,7 @@ class QueueRecordMigrationTests(TransactionTestCase):
         delivery_model.objects.create(channel=channel, payload={"event_type": "test"}, status="sent")
         delivery_model.objects.create(channel=channel, payload={"event_type": "regular"})
 
-        MigrationExecutor(connection).migrate([self.after])
+        MigrationExecutor(connection).migrate(latest)
 
         check, connection_test = QueueRecord.objects.filter(task_id=task.pk).order_by("revision")
         self.assertEqual((check.kind, check.status, check.revision, check.queued_at), ("check", "pending", 4, now))

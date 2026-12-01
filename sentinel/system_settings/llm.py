@@ -1,7 +1,7 @@
 import asyncio
 import json
-from contextlib import closing
-from dataclasses import dataclass, field, replace
+from contextlib import aclosing, closing
+from dataclasses import dataclass, field
 from time import perf_counter
 
 import httpx
@@ -37,12 +37,19 @@ class ModelConfig:
     timeout_seconds: int
     max_input_chars: int
     max_output_tokens: int
+    output_token_parameter: str
 
 
 @dataclass(frozen=True)
 class Completion:
     text: str
     model: str
+    elapsed_ms: int
+
+
+@dataclass(frozen=True)
+class ModelList:
+    models: tuple[str, ...]
     elapsed_ms: int
 
 
@@ -64,6 +71,8 @@ def snapshot_provider(provider):
         validate_llm_base_url(provider.base_url)
     except ValidationError as error:
         raise LLMError("configuration", error.messages[0]) from None
+    if provider.output_token_parameter not in LLMProvider.OutputTokenParameter.values:
+        raise LLMError("configuration", "输出上限参数无效。")
 
     proxy = None
     try:
@@ -81,7 +90,7 @@ def snapshot_provider(provider):
         endpoint = f"{endpoint}/chat/completions"
     return ModelConfig(
         endpoint, provider.model, api_key, proxy, provider.timeout_seconds, provider.max_input_chars,
-        provider.max_output_tokens,
+        provider.max_output_tokens, provider.output_token_parameter,
     )
 
 
@@ -100,25 +109,20 @@ def _check_status(status):
 
 
 @sensitive_variables()
-async def _request(config, system_message, user_message, timeout):
-    options = source_http_options(config.proxy)
+async def _request(method, endpoint, *, proxy, api_key, timeout, **request_options):
+    options = source_http_options(proxy)
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
-    if config.api_key:
-        headers["Authorization"] = f"Bearer {config.api_key}"
-    payload = {
-        "model": config.model,
-        "messages": [{"role": "system", "content": system_message}, {"role": "user", "content": user_message}],
-        "stream": False,
-        "max_tokens": config.max_output_tokens,
-    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=timeout, **options) as http:
-        async with http.stream("POST", config.endpoint, headers=headers, json=payload) as response:
+        async with http.stream(method, endpoint, headers=headers, **request_options) as response:
             _check_status(response.status_code)
             body = bytearray()
-            async for chunk in response.aiter_bytes(chunk_size=8192):
-                body.extend(chunk)
-                if len(body) > MAX_REPLY_BYTES:
-                    raise LLMError("invalid_response", "模型响应超出大小限制。")
+            async with aclosing(response.aiter_bytes(chunk_size=8192)) as chunks:
+                async for chunk in chunks:
+                    body.extend(chunk)
+                    if len(body) > MAX_REPLY_BYTES:
+                        raise LLMError("invalid_response", "模型响应超出大小限制。")
     return body
 
 
@@ -154,16 +158,17 @@ def _safe_text(value, config):
 
 
 @sensitive_variables()
-def generate(config, *, system_message, user_message, timeout_seconds=None):
+def _read_response(method, endpoint, *, proxy, api_key, timeout, parse, **request_options):
     start = perf_counter()
-    timeout = config.timeout_seconds if timeout_seconds is None else min(config.timeout_seconds, timeout_seconds)
     try:
         try:
             if timeout <= 0:
                 raise TimeoutError
             # Closing the loop does not wait for a canceled DNS lookup's executor thread.
             with closing(asyncio.new_event_loop()) as loop:
-                body = loop.run_until_complete(_request(config, system_message, user_message, timeout))
+                body = loop.run_until_complete(_request(
+                    method, endpoint, proxy=proxy, api_key=api_key, timeout=timeout, **request_options,
+                ))
         except (TimeoutError, httpx.TimeoutException):
             raise LLMError("timeout", "模型请求超时。") from None
         except httpx.ProxyError:
@@ -172,16 +177,61 @@ def generate(config, *, system_message, user_message, timeout_seconds=None):
             raise LLMError("network", "无法连接模型服务或读取响应。") from None
         except (ImportError, UnicodeError, ValueError):
             raise LLMError("configuration", "模型连接参数或代理依赖无效。") from None
-        text, model = _read_completion(body, config)
+        parsed = parse(body)
     except SourceError as error:
         failure = error if isinstance(error, LLMError) else LLMError("configuration", "模型连接或代理配置无效。")
         failure.elapsed_ms = round((perf_counter() - start) * 1000)
         raise failure from None
-    return Completion(text, model, round((perf_counter() - start) * 1000))
+    return parsed, round((perf_counter() - start) * 1000)
+
+
+@sensitive_variables()
+def generate(config, *, system_message, user_message, timeout_seconds=None):
+    timeout = config.timeout_seconds if timeout_seconds is None else min(config.timeout_seconds, timeout_seconds)
+    payload = {
+        "model": config.model,
+        "messages": [{"role": "system", "content": system_message}, {"role": "user", "content": user_message}],
+        "stream": False,
+        config.output_token_parameter: config.max_output_tokens,
+    }
+    (text, model), elapsed = _read_response(
+        "POST", config.endpoint, proxy=config.proxy, api_key=config.api_key, timeout=timeout,
+        parse=lambda body: _read_completion(body, config), json=payload,
+    )
+    return Completion(text, model, elapsed)
+
+
+@sensitive_variables()
+def _read_models(body, api_key, proxy):
+    try:
+        entries = json.loads(body)["data"]
+        if not isinstance(entries, list):
+            raise ValueError
+    except (KeyError, RecursionError, TypeError, ValueError):
+        raise LLMError("invalid_response", "模型响应不是有效的模型列表。") from None
+
+    max_length = LLMProvider._meta.get_field("model").max_length
+    secrets = (api_key, proxy.password if proxy else "")
+    models = set()
+    for entry in entries:
+        model = entry.get("id") if isinstance(entry, dict) else None
+        if (isinstance(model, str) and 0 < len(model) <= max_length and model == model.strip()
+                and model.isprintable() and not any(secret and secret in model for secret in secrets)):
+            models.add(model)
+    return tuple(sorted(models, key=lambda model: (model.casefold(), model)))
+
+
+@sensitive_variables()
+def get_model_list(base_url, *, api_key, proxy, timeout_seconds):
+    base = str(httpx.URL(base_url)).rstrip("/").removesuffix("/chat/completions")
+    models, elapsed = _read_response(
+        "GET", f"{base}/models", proxy=proxy, api_key=api_key, timeout=timeout_seconds,
+        parse=lambda body: _read_models(body, api_key, proxy),
+    )
+    return ModelList(models, elapsed)
 
 
 def probe_provider(provider):
-    config = replace(snapshot_provider(provider), max_output_tokens=min(provider.max_output_tokens, 64))
     return generate(
-        config, system_message="请用一句简短的中文回复。", user_message="请确认你可以生成文本。",
+        snapshot_provider(provider), system_message="请用一句简短的中文回复。", user_message="请确认你可以生成文本。",
     )

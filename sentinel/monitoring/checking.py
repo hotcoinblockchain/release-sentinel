@@ -12,9 +12,10 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from .configuration import ALERT_FIELDS, reset_alert, task_status
+from .github import github_release_matches, newest_github_release_id
 from .http_utils import release_notes_excerpt
 from .models import Delivery, Detection, MonitorTask, ObservedObject, QueueRecord, ReleaseSummary, UpdateEvent
-from .release_summaries import prepare_summary
+from .release_summaries import prepare_summary, wake_release_summaries
 from .source_errors import SourceError
 from .sources import task_source
 from .task_queue import (
@@ -35,7 +36,7 @@ def event(item, now, event_type, new_value="", *, old_value="", details=None, ur
     )
 
 
-def store_commit(item, result, now):
+def store_commit(item, result, now, *, notify_initial=False):
     sha = result["sha"]
     branch = item.rules["branch"]
     upstream_at = parse_datetime(result["upstream_at"]) if result["upstream_at"] else None
@@ -48,14 +49,14 @@ def store_commit(item, result, now):
             "first_seen_at": now, "last_seen_at": now,
         },
     )
-    events = []
-    if item.initialized_at is not None and item.last_value["sha"] != sha:
-        events.append(event(
-            item, now, UpdateEvent.Type.COMMIT_HEAD_CHANGED, sha, old_value=item.last_value["sha"],
-            details={"branch": branch, "message": result["message"]},
-            url=result["url"], upstream_at=upstream_at,
-        ))
-    return result, events
+    old = item.last_value["sha"] if item.initialized_at is not None else ""
+    if not notify_initial and (item.initialized_at is None or old == sha):
+        return result, []
+    kind = UpdateEvent.Type.INITIAL_OBSERVATION if notify_initial else UpdateEvent.Type.COMMIT_HEAD_CHANGED
+    return result, [event(
+        item, now, kind, sha, old_value="" if notify_initial else old,
+        details={"branch": branch, "message": result["message"]}, url=result["url"], upstream_at=upstream_at,
+    )]
 
 
 def eligible_records(item, result):
@@ -66,7 +67,7 @@ def eligible_records(item, result):
                     yield str(record["id"]), record
             return
         for record in result:
-            if not record["draft"] and (not record["prerelease"] or item.rules["include_prereleases"]):
+            if github_release_matches(record, item.rules):
                 yield str(record["id"]), record
     else:
         for record in result:
@@ -80,7 +81,7 @@ def matches_patterns(name, rules):
     return (not include or fnmatchcase(name, include)) and not (exclude and fnmatchcase(name, exclude))
 
 
-def release_change(item, now, record, previous, *, capture_summary=False):
+def release_change(item, now, record, previous, *, capture_summary=False, initial_release_id=None):
     upstream_at = parse_datetime(record["upstream_at"]) if record["upstream_at"] else None
     if item.task.source == MonitorTask.Source.GITLAB:
         phase = "scheduled" if upstream_at > now else "published"
@@ -88,19 +89,22 @@ def release_change(item, now, record, previous, *, capture_summary=False):
         phase = "prerelease" if record["prerelease"] else "published"
     seen = list(previous.details["seen_phases"]) if previous else []
     details = {"release_id": record["id"], "title": record["title"], "phase": phase}
-    change = None
+    kind = None
     if phase not in seen:
-        if phase != "scheduled" and item.initialized_at is not None and "published" not in seen:
+        if initial_release_id == record["id"]:
+            kind = UpdateEvent.Type.INITIAL_OBSERVATION
+        elif phase != "scheduled" and item.initialized_at is not None and "published" not in seen:
             kind = UpdateEvent.Type.RELEASE_PRERELEASED if phase == "prerelease" else UpdateEvent.Type.RELEASE_PUBLISHED
-            notes = release_notes_excerpt(record.get("release_notes"))
-            event_details = {**details, "release_notes": notes} if notes else details
-            change = event(
-                item, now, kind, record["tag"], details=event_details,
-                url=record["url"], upstream_at=upstream_at,
-            )
-            if capture_summary:
-                change.summary_input = record.get("_summary_body"), record.get("_summary_body_truncated", False)
         seen.append(phase)
+    change = None
+    if kind is not None:
+        notes = release_notes_excerpt(record.get("release_notes"))
+        event_details = {**details, "release_notes": notes} if notes else details
+        change = event(
+            item, now, kind, record["tag"], details=event_details, url=record["url"], upstream_at=upstream_at,
+        )
+        if capture_summary:
+            change.summary_input = record.get("_summary_body"), record.get("_summary_body_truncated", False)
     return record["tag"], {**details, "seen_phases": seen, "url": record["url"]}, upstream_at, change
 
 
@@ -154,12 +158,26 @@ def store_observed(item, records, now, change_record):
     return events
 
 
-def store_list(item, result, now):
+def store_list(item, result, now, *, notify_initial=False):
     records = dict(eligible_records(item, result))
     if item.kind == Detection.Kind.RELEASE:
-        capture = (item.task.source == MonitorTask.Source.GITHUB and item.task.release_summary_enabled
-                   and getattr(result, "has_fresh_response", True))
-        change_record = partial(release_change, capture_summary=capture)
+        github = item.task.source == MonitorTask.Source.GITHUB
+        initial_id = None
+        if notify_initial:
+            if github:
+                if hasattr(result, "initial_release_id"):
+                    initial_id = result.initial_release_id
+                else:
+                    initial_id = newest_github_release_id(records.values())
+            else:
+                published = (
+                    (parse_datetime(record["upstream_at"]), record["id"]) for record in records.values()
+                )
+                selected = max((candidate for candidate in published if candidate[0] <= now), default=None)
+                initial_id = selected[1] if selected else None
+        change_record = partial(
+            release_change, capture_summary=github and item.task.release_summary_enabled, initial_release_id=initial_id,
+        )
     else:
         change_record = tag_change
     events = store_observed(item, records, now, change_record)
@@ -168,7 +186,7 @@ def store_list(item, result, now):
     return {"count": len(records), "sample": sample}, events
 
 
-def store_versions(item, result, now):
+def store_versions(item, result, now, *, notify_initial=False):
     records = {record["version"]: record for record in result["versions"]}
     final_url = result["final_url"]
     discover = result["strategy"] == "all"
@@ -183,13 +201,17 @@ def store_versions(item, result, now):
             "source_url": item.task.web_url, "final_url": final_url,
         }
         change = None
-        if item.initialized_at is not None:
-            url = next(iter(record["links"]), final_url)
+        url = next(iter(record["links"]), final_url)
+        if notify_initial and not discover:
+            change = event(item, now, UpdateEvent.Type.INITIAL_OBSERVATION, version, details=details, url=url)
+        elif item.initialized_at is not None:
             if discover and previous is None:
                 change = event(item, now, UpdateEvent.Type.VERSION_DISCOVERED, version, details=details, url=url)
-            if not discover and item.last_value["version"] != version:
+            old = (item.last_value or {}).get("version")
+            if not discover and old != version:
+                kind = UpdateEvent.Type.VERSION_CHANGED if old is not None else UpdateEvent.Type.VERSION_DISCOVERED
                 change = event(
-                    item, now, UpdateEvent.Type.VERSION_CHANGED, version, old_value=item.last_value["version"],
+                    item, now, kind, version, old_value=old or "",
                     details=details, url=url,
                 )
         return version, details, None, change
@@ -200,7 +222,7 @@ def store_versions(item, result, now):
     return {"version": next(iter(records)), "final_url": final_url}, events
 
 
-def store_registry_versions(item, result, now):
+def store_registry_versions(item, result, now, *, notify_initial=False):
     mode = result["mode"]
     collection = mode == "new"
     records = {record["key"] if collection else record["value"]: record for record in result["records"]}
@@ -213,7 +235,11 @@ def store_registry_versions(item, result, now):
         if tag:
             details["tag"] = tag
         change = None
-        if item.initialized_at is not None:
+        if notify_initial and not collection:
+            change = event(
+                item, now, UpdateEvent.Type.INITIAL_OBSERVATION, value, details=details, url=url, upstream_at=upstream_at,
+            )
+        elif item.initialized_at is not None:
             if collection and previous is None:
                 kind = UpdateEvent.Type.TAG_CREATED if item.task.source == MonitorTask.Source.DOCKER else UpdateEvent.Type.VERSION_DISCOVERED
                 change = event(item, now, kind, value, details=details, url=url, upstream_at=upstream_at)
@@ -258,8 +284,8 @@ def record_failure(item, now, error):
 
 def notification_payload(update, rules):
     payload = update.webhook_payload()
-    if update.source == MonitorTask.Source.GITHUB and update.event_type in (
-        UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED,
+    if update.source == MonitorTask.Source.GITHUB and update.kind == Detection.Kind.RELEASE and update.event_type in (
+        UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED, UpdateEvent.Type.INITIAL_OBSERVATION,
     ):
         details = dict(payload["details"])
         if not rules.get("notify_release_title", True):
@@ -274,10 +300,12 @@ def persist_events(item, events):
     if not events:
         return
     UpdateEvent.objects.bulk_create(events)
-    ReleaseSummary.objects.bulk_create([
+    summaries = ReleaseSummary.objects.bulk_create([
         prepare_summary(update, item.task.release_summary_provider, *update.summary_input)
         for update in events if hasattr(update, "summary_input")
     ])
+    if any(summary.status == ReleaseSummary.Status.PENDING for summary in summaries):
+        transaction.on_commit(wake_release_summaries)
     bound = item.task.channels.all()
     channels = list(bound.filter(enabled=True).values_list("pk", "target_revision"))
     deliveries = []
@@ -315,18 +343,21 @@ def save_result(snapshot, result=None, *, error=None):
         persist_events(item, events)
         return len(events)
 
+    first_check = not item.first_check_completed
+    # A switch turned off during a check can still suppress the initial event.
+    notify_initial = first_check and snapshot.task.notify_on_first_check and item.task.notify_on_first_check
+    has_baseline = True
     if item.task.is_registry_source:
-        item.last_value, events = store_registry_versions(item, result, now)
-        item.initialized_at = item.initialized_at or now
+        item.last_value, events = store_registry_versions(item, result, now, notify_initial=notify_initial)
         fields.append("last_notice")
     elif item.kind == Detection.Kind.VERSION:
-        item.last_value, events = store_versions(item, result, now)
-        if result["versions"] or result["strategy"] == "all":
-            item.initialized_at = item.initialized_at or now
+        item.last_value, events = store_versions(item, result, now, notify_initial=notify_initial)
+        has_baseline = first_check or bool(result["versions"]) or result["strategy"] == "all"
         fields.append("last_notice")
     else:
         store = store_commit if item.kind == Detection.Kind.COMMIT else store_list
-        item.last_value, events = store(item, result, now)
+        item.last_value, events = store(item, result, now, notify_initial=notify_initial)
+    if has_baseline:
         item.initialized_at = item.initialized_at or now
     if item.incident_id is not None:
         events.insert(0, alert_event(item, now, UpdateEvent.Type.SOURCE_RECOVERED))
@@ -334,7 +365,8 @@ def save_result(snapshot, result=None, *, error=None):
     item.last_success_at = now
     item.consecutive_failures = 0
     item.error_category = item.last_error = ""
-    item.save(update_fields=[*fields, "last_value", "initialized_at", "last_success_at"])
+    item.first_check_completed = True
+    item.save(update_fields=[*fields, "last_value", "initialized_at", "last_success_at", "first_check_completed"])
     persist_events(item, events)
     return len(events)
 
@@ -390,7 +422,7 @@ def check_task(task_id, collector):
     successes = event_count = 0
     errors = []
     with tracked_task_attempt(record_id), task_source(
-        collector, task, capture_release_summary=task.release_summary_enabled,
+        collector, task, capture_release_summary=task.release_summary_enabled, select_initial_release=True,
     ) as source:
         for item in detections:
             try:

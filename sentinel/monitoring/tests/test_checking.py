@@ -42,7 +42,7 @@ class CheckTaskTests(TestCase):
         first = WebhookChannel.objects.create(name="Enabled", url_env="HOOK_ONE")
         second = WebhookChannel.objects.create(name="Also enabled", url_env="HOOK_TWO")
         disabled = WebhookChannel.objects.create(name="Disabled", url_env="HOOK_THREE", enabled=False)
-        self.task = MonitorTask(name="Project", owner="o", repo="r")
+        self.task = MonitorTask(name="Project", owner="o", repo="r", notify_on_first_check=False)
         save_task_configuration(self.task, RULES)
         self.task.channels.add(first, second, disabled)
         self.results = {COMMIT: commit("a"), RELEASE: [release(11, "v2")], TAG: [tag("v2", "a")]}

@@ -6,16 +6,17 @@
 
 ## 任务配置
 
-所有任务写入入口共用同一结构。新建需提供 `name`、`source`、`target` 和 `detections`。可选字段为 `config_id`、`software_group`、`enabled`、`interval_minutes`、`failure_alerts_enabled`、`failure_threshold`、`channels`、`proxy` 和 `release_summary`。任务详情添加 `id` 和只读的 `runtime`，包括检查时间、连接状态、错误及预览。`release_summary` 的别名引用及局部更新规则见 [GitHub Release Notes 摘要](#github-release-notes-摘要)。
+所有任务写入入口共用同一结构。新建需提供 `name`、`source`、`target` 和 `detections`。可选字段为 `config_id`、`software_group`、`enabled`、`interval_minutes`、`notify_on_first_check`、`failure_alerts_enabled`、`failure_threshold`、`channels`、`proxy` 和 `release_summary`。任务详情添加 `id` 和只读的 `runtime`，包括检查时间、连接状态、错误及预览。`release_summary` 的别名引用及局部更新规则见 [GitHub Release Notes 摘要](#github-release-notes-摘要)。
 
 - 单条创建可省略 `config_id`，由服务端生成。批量新增更新须为每项提供稳定的 UUID。一个仓库可用不同 UUID 创建多个任务。保存 UUID 并在重试时复用。
 - 新建默认暂停。新建省略 `channels` 会绑定全局默认通道，`[]` 表示不发通知。通道列表提供时整体替换，元素为通道别名。可用 `proxy: null` 切回直连，或提供代理别名。共享凭据也按别名引用。
+- `notify_on_first_check` 为布尔值，列表、详情及任务配置导出均返回该字段。单条创建、upsert 新建和配置导入新建时省略为 `true`。PATCH 和 upsert 更新省略时保留原值。显式 `false` 让首轮静默建基线，旧任务升级后为 `false`。仅保存或预检查配置时不会排队或通知。
 - 更新省略的字段保持原值。相同数据源的 `target` 按字段合并，切换数据源时提交新 `target` 和 `detections`。提供 `detections` 时整体替换。可选目标字符串以空字符串清空。未知字段返回位置和错误。
 - Docker Hub 和 npm 的 `target.registry_token`、共享凭据及通道的秘密字段可写。读取接口返回配置及关联标识。
 
 | `source` | `target` 主要字段 | `detections` 主要字段 |
 | --- | --- | --- |
-| `github` | `owner`、`repo`、可选 `token_credential` | `commit.branch`，`release.include_prereleases`、`release.notify_release_title`、`release.notify_release_notes`，`tag.include`／`exclude` |
+| `github` | `owner`、`repo`、可选 `token_credential` | `commit.branch`，`release.include_prereleases`、`release.include`／`exclude`、`release.notify_release_title`、`release.notify_release_notes`，`tag.include`／`exclude` |
 | `gitlab` | `gitlab_project`，可选 `gitlab_api_url`、`token_credential` | `commit.branch`，`release` 和 `tag` 的 `include`／`exclude` |
 | `git` | `git_remote_url`、`git_auth`，按方式引用 `git_username_credential`、`token_credential` 或 `ssh_key_credential` | `commit.branch`，`tag.include`／`exclude` |
 | `web` | `web_url` | `version.pattern`、`strategy`、`strip_v`、`include`、`exclude` |
@@ -26,6 +27,8 @@
 | `maven` | `maven_group` 和 `registry_target` | `version` 的 `include`、`exclude` |
 
 官网和下载目录的版本正则需要命名组 `(?P<version>...)`。通用 Git 的 `git_auth` 支持 `anonymous`、`https_token`、`ssh_agent`、`ssh_key`。检查具体字段及类型时可参照 OpenAPI。
+
+首次观测适用于 GitHub／GitLab Release、三种 Git 来源的 Commit、官网或目录 `single`／`max`、npm `dist_tag` 和 Docker Hub `digest`。GitHub 和 GitLab 的 Release 筛选匹配 `tag_name`，`include`、`exclude` 分别接受区分大小写的 glob，排除优先。集合型检测首轮静默建基线。有效空结果也会结束首轮处理。已结束首次处理的检测项不会因 PATCH、upsert、重启或重建基线补发。
 
 ## 单条操作
 
@@ -45,10 +48,11 @@ created=$(api -X POST "$BASE/tasks/" -d '{
   "source":"github",
   "target":{"owner":"example","repo":"project"},
   "detections":{"release":{"notify_release_title":true}},
+  "notify_on_first_check":true,
   "channels":[]
 }')
 task_id=$(printf '%s' "$created" | jq -er '.id')
-api -X PATCH "$BASE/tasks/$task_id/" -d '{"interval_minutes":30}'
+api -X PATCH "$BASE/tasks/$task_id/" -d '{"interval_minutes":30,"notify_on_first_check":false}'
 api "$BASE/tasks/$task_id/"
 ```
 
@@ -77,6 +81,7 @@ api "$BASE/tasks/?ids=12,15,18&source=github&enabled=true&page_size=2"
       "source": "github",
       "target": {"owner": "example", "repo": "project"},
       "detections": {"release": {}},
+      "notify_on_first_check": false,
       "channels": []
     },
     {
@@ -218,6 +223,7 @@ jq -nc --arg credential "$credential_alias" --arg proxy "$proxy_alias" --arg cha
 | `wait_seconds` | 事件等待摘要上限，整数 1–300，默认 30 |
 | `max_input_chars` | Release 正文输入上限，整数 256–200000，默认 20000 |
 | `max_output_tokens` | 模型输出请求上限，整数 1–8192，默认 800 |
+| `output_token_parameter` | 发送输出上限时使用的参数名，`max_tokens`（默认）或 `max_completion_tokens` |
 
 下例复用前面的 `api` 函数。联调实际网关时，把 `model_base_url` 换成网关的 HTTPS 地址，例如 `https://models.example.org/v1`，填写网关提供的模型名称，再输入模型服务的 Key。无需认证的服务可跳过读取 Key 的命令并设 `model_key=''`。`127.0.0.1` 仅适用于模型服务和 Release Sentinel 进程处于同一网络环境的部署。
 
@@ -231,12 +237,37 @@ provider=$(printf '%s' "$model_key" | jq -Rs --arg url "$model_base_url" --arg m
 unset model_key
 provider_id=$(jq -er '.id' <<< "$provider")
 api "$BASE/llm-providers/?id=$provider_id&alias=release-summary&enabled=true"
+# 如果目标接口要求 max_completion_tokens，可修改接入配置
+api -X PATCH "$BASE/llm-providers/$provider_id/" -d '{"output_token_parameter":"max_completion_tokens"}'
 api -X POST "$BASE/llm-providers/$provider_id/test/"
 ```
 
-`GET llm-providers/` 使用常规分页，`id`、`alias`、`enabled` 取交集，ID 和别名为等值匹配。详情和修改使用 `GET`、`PATCH llm-providers/{id}/`。API 读取不返回模型 Key，PATCH 省略 `api_key` 保留已有值。删除使用 `DELETE llm-providers/{id}/`，被任务引用时返回 `409`，包括摘要开关已关闭的任务。各接口检查 `system_settings` 下相应的 `view_llmprovider`、`add_llmprovider`、`change_llmprovider`、`delete_llmprovider` 权限。
+`GET llm-providers/` 使用常规分页，`id`、`alias`、`enabled` 取交集，ID 和别名为等值匹配。详情和修改使用 `GET`、`PATCH llm-providers/{id}/`。API 读取不返回模型 Key，PATCH 省略 `api_key` 或 `output_token_parameter` 时保留该字段。输出参数名非法时返回字段级 `400`。各接口检查 `system_settings` 下相应的 `view_llmprovider`、`add_llmprovider`、`change_llmprovider`、`delete_llmprovider` 权限。
+
+`DELETE llm-providers/{id}/` 在仍有未删除任务引用接入时返回 `409`，暂停任务和关闭摘要但保留选项的任务也计入。仅有已删除任务引用时，同一事务内解除这些绑定并删除接入，保留任务及历史事件、摘要、观测和投递记录。
 
 `POST llm-providers/{id}/test/` 需要 `system_settings.change_llmprovider`，可测试已停用的接入。它同步发出一次真实短文本请求，可能产生费用。成功为 `200` 与 `{ok:true,text,model,elapsed_ms}`。模型超时为 `504`，模型认证失败、限流或无效响应等为 `502`，返回 `ok`、`category`、`message` 和 `elapsed_ms`。Release Sentinel 自身的 Bearer Key 无效时返回 `401`。保存和查询接入不发起测试。
+
+测试和自动摘要各自只发送所选的输出参数，数值取 `max_output_tokens`。此选项用于适配 Chat Completions 的参数差异，模型和网关的具体支持情况请通过「测试模型」确认。
+
+### 获取可用模型
+
+在后台填写或修改连接信息后会自动获取列表，可编辑的已有接入打开时也会查询一次。可搜索并选择返回的 ID，也可直接输入列表外的 ID。刷新、空列表或查询失败均保留当前模型，是否改选由用户决定。
+
+- `POST llm-providers/discover-models/` 使用尚未保存的连接信息，需要 `system_settings.add_llmprovider` 权限。`base_url` 必填，`api_key` 可省略或为空，`proxy` 可选已启用代理别名或 `null`，`timeout_seconds` 可选 1 至 120 的整数，默认 20 秒。无需提供接入 ID、名称、别名或模型。
+- `POST llm-providers/{id}/models/` 需要 `system_settings.change_llmprovider` 权限。空请求使用已保存配置。提供任一连接字段只覆盖本次查询，字段省略时使用已保存值。`api_key: ""` 表示本次无认证，`proxy: null` 表示本次直连。
+
+```bash
+api -X POST "$BASE/llm-providers/discover-models/" \
+  -d '{"base_url":"http://127.0.0.1:1234/v1","proxy":null}'
+api -X POST "$BASE/llm-providers/$provider_id/models/"
+api -X POST "$BASE/llm-providers/$provider_id/models/" \
+  -d '{"api_key":"","proxy":null,"timeout_seconds":10}'
+```
+
+成功返回 `200` 与 `{"ok":true,"models":[{"id":"model-a"}],"elapsed_ms":120}`。无可选项时 `models` 为空数组。无效连接参数返回 `400`，管理 API Key 无效返回 `401`，权限不足返回 `403`。上游认证失败、接口不支持或响应格式无效返回 `502`，上游超时返回 `504`。两种上游错误都返回 `ok: false`、`category`、`message` 和 `elapsed_ms`。
+
+查询请求使用 OpenAI-compatible `GET /models`，保留 Base URL 的路径前缀。若地址以 `/chat/completions` 结尾，会查询同一前缀下的 `/models`。返回的可用 ID 会去重并稳定排序。列表查询只读连接和模型数据。选中的模型是否支持摘要使用的 Chat Completions，由显式「测试模型」验证。
 
 ### 配置任务的摘要开关
 
@@ -283,11 +314,11 @@ api "$BASE/events/$event_id/" | jq '.release_summary'
 | `failed` | 调用失败、超出等待期限或执行在重启时中断。原因见 `error` |
 | `canceled` | 任务或接入配置在处理期间失效，例如关闭摘要或停用接入 |
 
-自动摘要仅在检测到符合条件的新 GitHub 发布或预发布时调用模型。首次基线、无变化或全为 304 的检查、普通连接测试、配置保存、预检查、浏览历史、投递重试与人工补发均不调用模型。摘要用独立的正文上限，`input_truncated` 表示采用了截断输入。通知是否显示 256 字符的原文摘录仍由 `detections.release.notify_release_notes` 控制。
+正式检查产生符合条件的 GitHub Release、预发布或首次观测事件时会安排自动摘要。首轮只为选中的 Release 安排一次摘要，各通道共用。HTTP 304 的有效缓存也可产生事件。缓存只有摘录时，摘要按 Release ID 补取正文。静默建基线、无新事件的检查、连接测试、配置保存、预检查、浏览历史、投递重试与人工补发均不调用模型。`input_truncated` 表示摘要采用截断输入。通知是否显示 256 字符的原文摘录仍由 `detections.release.notify_release_notes` 控制。
 
 各通道等待该事件的摘要结果或回退决定。成功时 Telegram 和飞书／Lark 添加「AI 摘要」，通用 Webhook 增加独立的 `release_summary`。原 Release 链接照常保留。摘要为空、失败、超时或停用时按原通知配置继续投递，GitHub 检测结果照常保存。
 
-Worker 单并发处理摘要，每条事件自动尝试一次。重启后，仍在期限内的 `pending` 记录可以继续，`running` 记录以执行中断结束。关闭或停用会取消本次等待并继续发送原通知，任务删除执行原投递取消规则。迟到结果不改变已确定的内容。重试和补发复用既有内容，已生成的摘要随事件保留。
+Worker 在独立的处理线程内安排摘要，每条事件自动尝试一次，最多同时调用一个模型。等待期限从发现事件开始计算，包含排队时间。模型在期限内完成且事件尚未回退或取消时，即使短暂的数据库写入延迟跨过期限，也会采用摘要。实际超过期限时按原内容回退。回退、取消或删除之后返回的结果不改变已确定的内容。重启后，仍在期限内的 `pending` 记录可以继续，`running` 记录以执行中断结束。重试和补发复用既有内容，已生成的摘要随事件保留。
 
 ## 查询本次排队结果
 
@@ -392,10 +423,11 @@ PY
 | `events/` | `events/{uuid}/` | `task_id`、`detection_id`、`event_type`、`source`、`kind` | `id`（UUID）、`task_id`、`config_id`、`task_name`、`repository`、`detection_id`、`source`、`kind`、`event_type`、`incident_id`、`old_value`、`new_value`、`details`、`url`、`discovered_at`、`upstream_at` |
 | `deliveries/` | `deliveries/{id}/` | `task_id`、`event_id`（UUID）、`channel_id`、`status` | `id`、`task_id`、`task_name`、`config_id`、`event_id`、`channel_id`、`status`、`attempts`、`cycle_attempts`、`manual_retries`、`last_manual_retry_at`、`next_attempt_at`、`last_error`、`response_status`、`created_at`、`updated_at` |
 
-事件可按发布（`release_published`）、故障（`source_failed`）、恢复（`source_recovered`）等类型筛选，完整枚举见 OpenAPI。事件由 Worker 产生。投递状态包括 `pending`、`retry`、`sent`、`failed`、`canceled`。通知通道测试的投递可无事件和任务，按 `channel_id` 或本次测试的队列记录定位。
+事件可按首次观测（`initial_observation`）、发布（`release_published`）、故障（`source_failed`）、恢复（`source_recovered`）等类型筛选，完整枚举见 OpenAPI。首次观测事件包含观测时的当前值，旧值为空，发现时间和上游时间独立记录。事件由 Worker 产生。投递状态包括 `pending`、`retry`、`sent`、`failed`、`canceled`。通知通道测试的投递可无事件和任务，按 `channel_id` 或本次测试的队列记录定位。
 
 ```bash
 api "$BASE/events/?task_id=17&event_type=release_published"
+api "$BASE/events/?task_id=17&event_type=initial_observation"
 api "$BASE/deliveries/?task_id=17&channel_id=12&status=failed"
 api "$BASE/deliveries/56/"
 api "$BASE/overview/"
@@ -407,4 +439,4 @@ api -X POST "$BASE/deliveries/56/retry/"
 
 ## 升级
 
-升级前停止旧 Web 和 Worker，备份原 SQLite 文件，更新安装并保留原数据库路径和凭据密钥。执行 `release-sentinel migrate --noinput` 后启动服务。首次部署管理 API 时由超级管理员创建 Key。LLM 增量迁移保留已有任务 ID、基线、事件和投递历史，旧任务的摘要开关默认为关闭。
+升级前停止旧 Web 和 Worker，备份原 SQLite 文件，更新安装并保留原数据库路径和凭据密钥。执行 `release-sentinel migrate --noinput` 后启动服务。首次部署管理 API 时由超级管理员创建 Key。输出参数迁移为已有 LLM 接入填入 `max_tokens`。`monitoring.0015_initial_observation` 将现有任务的首次通知开关关闭，并结束全部现有检测项的首次资格，包括仍未成功检查的旧检测项。原基线、事件、绑定、缓存与投递记录继续保留。

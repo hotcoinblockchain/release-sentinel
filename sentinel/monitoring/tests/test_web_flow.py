@@ -23,8 +23,9 @@ DIRECTORY_RULES = {
 
 
 class WebVersionFlowTests(TestCase):
-    def task(self, source, url, rules, *, enabled=True):
-        task = MonitorTask(name="Project", source=source, web_url=url, enabled=enabled)
+    def task(self, source, url, rules, *, enabled=True, notify_on_first_check=True):
+        task = MonitorTask(name="Project", source=source, web_url=url, enabled=enabled,
+                           notify_on_first_check=notify_on_first_check)
         save_task_configuration(task, {VERSION: rules})
         task.channels.add(WebhookChannel.objects.create(name="Local", url_env="WEB_TEST_RECEIVER"))
         return task
@@ -41,14 +42,16 @@ class WebVersionFlowTests(TestCase):
             return task.detections.get()
 
         empty = check("Current: v9.0 ../other")
-        self.assertIsNone(empty.initialized_at)
+        self.assertIsNotNone(empty.initialized_at)
+        self.assertTrue(empty.first_check_completed)
         self.assertFalse(empty.last_error)
         self.assertEqual(empty.last_notice, "无符合条件版本")
+        self.assertFalse(UpdateEvent.objects.exists())
         baseline = check("Current: v1.9 ../files/A")
         self.assertEqual(baseline.last_value["version"], "1.9")
         self.assertIsNotNone(baseline.initialized_at)
         unchanged = check("New formatting <div>Current: v1.9 ../files/A</div>")
-        self.assertFalse(UpdateEvent.objects.exists())
+        self.assertEqual(UpdateEvent.objects.count(), 1)
 
         failed = check("Login required")
         self.assertTrue(failed.last_error)
@@ -63,13 +66,14 @@ class WebVersionFlowTests(TestCase):
 
         events = UpdateEvent.objects.order_by("discovered_at")
         self.assertEqual(list(events.values_list("event_type", "old_value", "new_value")),
-                         [("version_changed", "1.9", "1.10"), ("version_changed", "1.10", "1.9")])
+                         [("version_discovered", "", "1.9"), ("version_changed", "1.9", "1.10"),
+                          ("version_changed", "1.10", "1.9")])
         latest = events.last()
         self.assertEqual(latest.url, "https://downloads.example/files/A")
         self.assertEqual(latest.details["raw_versions"], ["v1.9"])
         self.assertEqual(latest.repository, SITE)
         self.assertIsNone(latest.upstream_at)
-        self.assertEqual(Delivery.objects.count(), 2)
+        self.assertEqual(Delivery.objects.count(), 3)
         self.assertEqual(Delivery.objects.get(event=latest).payload["source"], "web")
 
     def test_directory_uses_cumulative_identity_and_keeps_event_snapshots(self):
@@ -130,7 +134,7 @@ class WebVersionFlowTests(TestCase):
         self.assertFalse(UpdateEvent.objects.exists())
 
     def test_rules_change_expires_preview_and_rejects_old_results(self):
-        task = self.task("web", SITE, PAGE_RULES)
+        task = self.task("web", SITE, PAGE_RULES, notify_on_first_check=False)
         collector = Mock()
         previous = extract_versions("Current: v1.9 ./A", SITE, task.source, PAGE_RULES)
         collector.scan.return_value = collector.preview.return_value = previous

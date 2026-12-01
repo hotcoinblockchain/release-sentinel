@@ -22,11 +22,11 @@ def old_digest(parts):
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
 class ExistingGitHubMigrationTests(TransactionTestCase):
     before = ("monitoring", "0001_initial")
-    after = ("monitoring", "0013_release_summaries")
 
     def test_upgrade_preserves_github_business_state_and_conditional_cache(self):
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([self.before])
         old = executor.loader.project_state([self.before]).apps
         now = timezone.now()
@@ -87,7 +87,7 @@ class ExistingGitHubMigrationTests(TransactionTestCase):
             )
             original_deliveries[delivery.pk] = (channel.pk, state, payload, index, delivery.next_attempt_at)
 
-        MigrationExecutor(connection).migrate([self.after])
+        MigrationExecutor(connection).migrate(latest)
         upgraded = MonitorTask.objects.get(pk=task.pk)
         self.assertEqual((upgraded.source, upgraded.status, upgraded.interval_minutes), ("github", "ok", 23))
         self.assertEqual(upgraded.check_requested_at, now)

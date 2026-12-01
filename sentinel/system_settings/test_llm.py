@@ -6,12 +6,14 @@ import httpx
 from cryptography.fernet import Fernet
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 
 from sentinel.monitoring.credentials import decrypt_secret, encrypt_secret
 
-from .llm import Completion, LLMError, generate, snapshot_provider
+from .llm import Completion, LLMError, generate, probe_provider, snapshot_provider
 from .models import LLMProvider, ProxyServer
 
 
@@ -49,8 +51,32 @@ class LLMClientTests(SimpleTestCase):
         self.assertFalse(client.call_args.kwargs["follow_redirects"])
         self.assertFalse(client.call_args.kwargs["trust_env"])
 
+    def test_completion_token_parameter_applies_to_generation_and_model_test(self):
+        self.provider.output_token_parameter = "max_completion_tokens"
+        self.provider.max_output_tokens = 900
+        payloads = []
+
+        def handle(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "发布摘要"}}]})
+
+        self.send(handle)
+        client = httpx.AsyncClient
+        with patch("sentinel.system_settings.llm.httpx.AsyncClient", side_effect=lambda **options: client(
+            transport=httpx.MockTransport(handle), **options,
+        )):
+            probe_provider(self.provider)
+
+        self.assertEqual(len(payloads), 2)
+        for payload in payloads:
+            self.assertEqual(payload.get("max_completion_tokens"), 900)
+            self.assertNotIn("max_tokens", payload)
+            self.assertFalse(payload["stream"])
+
     def test_model_rejections_and_invalid_responses_are_single_safe_attempts(self):
+        self.provider.output_token_parameter = "max_completion_tokens"
         for status, payload, category in (
+            (400, {}, "http"),
             (401, {"error": "never surface upstream error body"}, "authorization"),
             (429, {}, "rate_limited"),
             (302, {}, "redirect"),
@@ -63,6 +89,9 @@ class LLMClientTests(SimpleTestCase):
                 def handle(request):
                     calls.append(request)
                     self.assertNotIn("Authorization", request.headers)
+                    body = json.loads(request.content)
+                    self.assertEqual(body["max_completion_tokens"], 800)
+                    self.assertNotIn("max_tokens", body)
                     return httpx.Response(status, json=payload, headers={"Location": "http://other.local"})
 
                 with self.assertRaises(LLMError) as raised:
@@ -98,16 +127,20 @@ class LLMProviderAdminTests(TestCase):
         fields = {
             "name": "Local model", "alias": "local", "base_url": "http://localhost:8080/v1", "model": "local",
             "api_key": "probe-secret", "timeout_seconds": 20, "wait_seconds": 30, "max_input_chars": 20000,
-            "max_output_tokens": 800,
+            "max_output_tokens": 800, "output_token_parameter": "max_completion_tokens",
         }
         response = self.client.post(add, fields)
         self.assertRedirects(response, listing)
         provider = LLMProvider.objects.get()
         self.assertFalse(provider.enabled)
+        self.assertEqual(provider.output_token_parameter, "max_completion_tokens")
         self.assertEqual(decrypt_secret(provider.encrypted_api_key), "probe-secret")
         self.assertNotIn("probe-secret", provider.encrypted_api_key)
         edit = reverse("admin:system_settings_llmprovider_change", args=[provider.pk])
-        self.assertContains(self.client.get(edit), 'value="probe-secret"')
+        page = self.client.get(edit)
+        self.assertContains(page, 'value="probe-secret"')
+        self.assertContains(page, "输出上限参数")
+        self.assertContains(page, 'value="max_completion_tokens" selected')
         self.assertContains(self.client.get(listing), 'data-bulk-action="test_model"')
         probe.assert_not_called()
 
@@ -123,3 +156,22 @@ class LLMProviderAdminTests(TestCase):
         self.client.force_login(viewer)
         self.assertNotContains(self.client.get(edit), "probe-secret")
         self.assertNotContains(self.client.get(listing), 'data-bulk-action="test_model"')
+
+
+class LLMOutputParameterMigrationTests(TransactionTestCase):
+    def test_legacy_provider_uses_max_tokens_with_its_existing_budget(self):
+        before = [("system_settings", "0004_llm_provider")]
+        executor = MigrationExecutor(connection)
+        current = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(current))
+        executor.migrate(before)
+        old_provider = executor.loader.project_state(before).apps.get_model("system_settings", "LLMProvider")
+        record = old_provider.objects.create(
+            name="Legacy model", alias="legacy", base_url="http://localhost:9001/v1", model="sample",
+            max_output_tokens=937,
+        )
+
+        MigrationExecutor(connection).migrate(current)
+
+        config = snapshot_provider(LLMProvider.objects.get(pk=record.pk))
+        self.assertEqual((config.output_token_parameter, config.max_output_tokens), ("max_tokens", 937))

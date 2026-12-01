@@ -15,7 +15,9 @@ from ..sources import SourceClient
 class TaskSourceProxyTests(TestCase):
     def setUp(self):
         self.proxy = ProxyServer.objects.create(name="Relay", alias="relay", host="127.0.0.1", port=8081)
-        self.task = MonitorTask(name="Repository", owner="team", repo="project", proxy=self.proxy)
+        self.task = MonitorTask(
+            name="Repository", owner="team", repo="project", proxy=self.proxy, notify_on_first_check=False,
+        )
         self.rules = {Detection.Kind.COMMIT: {"branch": "main"}, Detection.Kind.TAG: {"include": "", "exclude": ""}}
         save_task_configuration(self.task, self.rules)
 

@@ -6,13 +6,12 @@ from sentinel.monitoring.models import CredentialReference, Delivery, WebhookCha
 
 
 class ManagedCredentialsMigrationTests(TransactionTestCase):
-    latest = ("monitoring", "0013_release_summaries")
-
     def test_legacy_credential_keeps_id_environment_and_task_binding(self):
         before = ("monitoring", "0005_default_notification_channel")
         after = ("monitoring", "0006_managed_credentials")
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.latest]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([before])
         old = executor.loader.project_state([before]).apps
         legacy = old.get_model("monitoring", "CredentialReference").objects.create(
@@ -35,9 +34,9 @@ class ManagedCredentialsMigrationTests(TransactionTestCase):
 
     def test_channel_secrets_migration_preserves_legacy_reference_and_queued_target(self):
         before = ("monitoring", "0006_managed_credentials")
-        after = self.latest
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([after]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([before])
         old = executor.loader.project_state([before]).apps
         reference = old.get_model("monitoring", "CredentialReference").objects.create(
@@ -51,7 +50,7 @@ class ManagedCredentialsMigrationTests(TransactionTestCase):
             channel_id=channel.pk, status="retry", target_revision=2, payload={"event_type": "version_changed"},
         )
 
-        MigrationExecutor(connection).migrate([after])
+        MigrationExecutor(connection).migrate(latest)
 
         upgraded = WebhookChannel.objects.get(pk=channel.pk)
         self.assertEqual(upgraded.url_credential_id, reference.pk)
@@ -65,8 +64,9 @@ class ManagedCredentialsMigrationTests(TransactionTestCase):
 
     def test_existing_direct_url_with_a_legacy_signer_keeps_compatible_reading(self):
         before = ("monitoring", "0007_channel_webhook_secrets")
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.latest]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([before])
         old = executor.loader.project_state([before]).apps
         channels = old.get_model("monitoring", "WebhookChannel").objects
@@ -76,7 +76,7 @@ class ManagedCredentialsMigrationTests(TransactionTestCase):
         )
         telegram = channels.create(name="Legacy Telegram", kind="telegram", bot_token_env="LEGACY_BOT")
 
-        MigrationExecutor(connection).migrate([self.latest])
+        MigrationExecutor(connection).migrate(latest)
 
         self.assertTrue(WebhookChannel.objects.get(pk=direct.pk).direct_webhook_config)
         upgraded = WebhookChannel.objects.get(pk=mixed.pk)

@@ -11,8 +11,9 @@ class DefaultChannelMigrationTests(TransactionTestCase):
     after = ("monitoring", "0005_default_notification_channel")
 
     def test_upgrade_leaves_channels_unmarked_and_preserves_bindings_state_and_outbox(self):
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([("monitoring", "0013_release_summaries")]))
         executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([self.before])
         original = executor.loader.project_state([self.before]).apps
 

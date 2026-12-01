@@ -120,6 +120,10 @@ def validate_llm_base_url(value):
 
 
 class LLMProvider(models.Model):
+    class OutputTokenParameter(models.TextChoices):
+        MAX_TOKENS = "max_tokens", "max_tokens"
+        MAX_COMPLETION_TOKENS = "max_completion_tokens", "max_completion_tokens"
+
     name = models.CharField("名称", max_length=150)
     alias = models.SlugField("唯一别名", max_length=100, unique=True, help_text="用于监控任务引用。")
     enabled = models.BooleanField("启用", default=True)
@@ -143,6 +147,9 @@ class LLMProvider(models.Model):
     )
     max_output_tokens = models.PositiveSmallIntegerField(
         "生成上限（tokens）", default=800, validators=[MinValueValidator(1), MaxValueValidator(8192)],
+    )
+    output_token_parameter = models.CharField(
+        "输出上限参数", max_length=21, choices=OutputTokenParameter, default=OutputTokenParameter.MAX_TOKENS,
     )
 
     class Meta:

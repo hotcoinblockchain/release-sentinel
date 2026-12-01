@@ -6,6 +6,7 @@ from django.utils import timezone
 
 from sentinel.system_settings.models import LLMProvider, ProxyServer
 
+from ..admin import FIRST_CHECK_NOTIFICATION_MARKER
 from ..models import CredentialReference, MonitorTask
 
 
@@ -80,6 +81,27 @@ class TaskLayoutAdminTests(TestCase):
         task.refresh_from_db()
         self.assertFalse(task.release_summary_enabled)
         self.assertEqual(task.release_summary_provider, provider)
+
+    def test_first_check_field_shows_for_single_current_values_and_preserves_unchecked_post(self):
+        field = "notify_on_first_check"
+        new_page = self.client.get(self.add, {"source": "web"})
+        self.assertNotIn(field, new_page.context["inactive_task_fields"])
+        self.assertIs(new_page.context["adminform"].form[field].value(), True)
+        for data, visible in (
+            ({"checks": ["release"]}, True), ({"checks": ["commit"]}, True), ({"checks": ["tag"]}, False),
+            ({"source": "web"}, True), ({"source": "web", "version_strategy": "all"}, False),
+            ({"source": "directory"}, False), ({"source": "directory", "version_strategy": "max"}, True),
+            ({"source": "npm", "registry_mode": "dist_tag"}, True), ({"source": "npm"}, False),
+            ({"source": "docker", "registry_mode": "digest"}, True), ({"source": "pypi"}, False),
+        ):
+            with self.subTest(data=data):
+                response = self.client.post(self.add, {**self.data, **data, "name": "", FIRST_CHECK_NOTIFICATION_MARKER: "1"})
+                self.assertEqual(field not in response.context["inactive_task_fields"], visible)
+                self.assertIs(response.context["adminform"].form[field].value(), not visible)
+        self.assertRedirects(self.client.post(self.add, {
+            **self.data, "checks": ["release"], FIRST_CHECK_NOTIFICATION_MARKER: "1",
+        }), self.list)
+        self.assertFalse(MonitorTask.objects.get().notify_on_first_check)
 
     def test_invalid_post_keeps_selected_source_and_checks_without_validating_hidden_rows(self):
         response = self.client.post(self.add, {

@@ -29,7 +29,8 @@ def head(sha=FIRST):
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
 class HealthAlertTests(TestCase):
     def setUp(self):
-        self.task = MonitorTask(name="Project", owner="team", repo="project", failure_alerts_enabled=True, failure_threshold=2)
+        self.task = MonitorTask(name="Project", owner="team", repo="project", failure_alerts_enabled=True,
+                                failure_threshold=2, notify_on_first_check=False)
         save_task_configuration(self.task, RULES)
         self.channel = WebhookChannel.objects.create(name="Local", url_env="ALERT_TEST_URL")
         self.task.channels.add(self.channel)
@@ -119,7 +120,8 @@ class HealthAlertTests(TestCase):
             check_task(task.pk, collector)
         item = task.detections.get()
         self.assertEqual(item.last_notice, "无符合条件版本")
-        self.assertIsNone(item.initialized_at)
+        self.assertIsNotNone(item.initialized_at)
+        self.assertTrue(item.first_check_completed)
         self.assertEqual(item.consecutive_failures, 0)
         self.assertCountEqual(UpdateEvent.objects.values_list("event_type", flat=True), [FAILED, RECOVERED])
 

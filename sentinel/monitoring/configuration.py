@@ -16,7 +16,7 @@ TASK_FIELDS = (
     "gitlab_api_url", "gitlab_project", "git_remote_url", "web_url", "git_auth", "git_username_env",
     "ssh_key_env", "token_env", "auth_scope", "token_credential", "git_username_credential",
     "ssh_key_credential", "failure_alerts_enabled", "failure_threshold", "proxy", *REGISTRY_TARGET_FIELDS,
-    "release_summary_enabled", "release_summary_provider",
+    "release_summary_enabled", "release_summary_provider", "notify_on_first_check",
 )
 ALERT_FIELDS = ("alert_failure_count", "first_failed_at", "incident_id")
 BASELINE_FIELDS = ("generation", "initialized_at", "last_value", "last_checked_at",
@@ -120,7 +120,7 @@ def detection_scope(source, kind, rules):
         return {"include": "", "exclude": "", **rules}
     if source == MonitorTask.Source.GITHUB and kind == Detection.Kind.RELEASE:
         return {
-            "include_prereleases": False,
+            "include_prereleases": False, "include": "", "exclude": "",
             **{key: value for key, value in rules.items() if key not in GITHUB_RELEASE_NOTIFICATION_FIELDS},
         }
     return rules
@@ -310,7 +310,8 @@ def rebaseline_detections(detection_ids):
         for item in items:
             item.revision += 1
             reset_baseline(item)
-            item.save(update_fields=("revision", *BASELINE_FIELDS))
+            item.first_check_completed = True
+            item.save(update_fields=("revision", "first_check_completed", *BASELINE_FIELDS))
         cancel_alert_deliveries([item.pk for item in items])
         task = MonitorTask.objects.get(pk=task_id)
         task.status = task_status(task.enabled, task.detections.all())

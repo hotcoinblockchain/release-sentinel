@@ -135,6 +135,56 @@ class TaskAPITests(TestCase):
         self.assertFalse(UpdateEvent.objects.exists())
         self.assertFalse(Delivery.objects.exists())
 
+    def test_first_check_notification_defaults_and_updates_without_changing_runtime(self):
+        schema = self.client.get("/api/v1/openapi.json").json()["components"]["schemas"]
+        self.assertIs(schema["TaskCreate"]["properties"]["notify_on_first_check"]["default"], True)
+        self.assertNotIn("default", schema["TaskPatch"]["properties"]["notify_on_first_check"])
+        self.assertIn("initial_observation", schema["Event"]["properties"]["event_type"]["enum"])
+        created = self.post(TASKS, github(enabled=True), 201)
+        self.assertIs(created["notify_on_first_check"], True)
+        pk = created["id"]
+        task = MonitorTask.objects.get(pk=pk)
+        task.detections.update(initialized_at=timezone.now(), first_check_completed=True, last_value={"count": 2})
+        before = list(task.detections.values())
+        schedule = (task.next_check_at, task.schedule_revision, task.request_revision)
+        path = f"{TASKS}bulk-upsert/"
+        update = {"config_id": created["config_id"], "notify_on_first_check": False}
+        self.assertIn("notify_on_first_check", self.patch(pk, {"notify_on_first_check": "false"}, 400))
+        self.assertIn("first_check_completed", self.patch(pk, {"first_check_completed": False}, 400))
+        preview = self.post(path, {"items": [update, github()], "dry_run": True}, 200)
+        self.assertEqual(preview["summary"], {"created": 1, "updated": 1, "unchanged": 0, "failed": 0})
+        self.assertEqual(MonitorTask.objects.count(), 1)
+        self.assertTrue(MonitorTask.objects.get(pk=pk).notify_on_first_check)
+        self.assertEqual(self.post(path, {"items": [update]}, 200)["items"][0]["result"], "updated")
+        self.assertEqual(self.post(path, {"items": [{"config_id": created["config_id"]}]}, 200)["items"][0]["result"],
+                         "unchanged")
+        self.assertIs(self.patch(pk, {"name": "Renamed"}, 200)["notify_on_first_check"], False)
+        self.assertIs(self.client.get(f"{TASKS}{pk}/").json()["notify_on_first_check"], False)
+        self.assertIs(self.client.get(TASKS).json()["results"][0]["notify_on_first_check"], False)
+        task.refresh_from_db()
+        self.assertEqual((task.next_check_at, task.schedule_revision, task.request_revision), schedule)
+        self.assertEqual(list(task.detections.values()), before)
+        self.assertFalse(QueueRecord.objects.exists())
+        self.assertFalse(UpdateEvent.objects.exists())
+        self.assertFalse(Delivery.objects.exists())
+
+    def test_github_release_filters_accept_globs_and_normalize_blank_rules(self):
+        created = self.post(TASKS, github(), 201)
+        task = MonitorTask.objects.get(pk=created["id"])
+        item = task.detections.get()
+        item.rules = {}  # Previously saved rules could omit optional defaults.
+        item.initialized_at = timezone.now()
+        item.save(update_fields=["rules", "initialized_at"])
+        blank = self.patch(task.pk, {"detections": {"release": {"include": "", "exclude": ""}}}, 200)
+        self.assertEqual(blank["result"], "unchanged")
+        self.assertIsNotNone(task.detections.get().initialized_at)
+
+        rules = {"include": "v1.*", "exclude": "*-rc*"}
+        filtered = self.patch(task.pk, {"detections": {"release": rules}}, 200)
+        self.assertEqual(filtered["result"], "updated")
+        self.assertEqual({key: filtered["detections"]["release"][key] for key in rules}, rules)
+        self.assertIsNone(task.detections.get().initialized_at)
+
     def test_batch_prep_failure_isolation_dry_run_and_normalized_no_op(self):
         good = github(enabled=True, channels=[], target={"owner": "fixture", "repo": "sample"})
         bad = github(detections={"commit": {"branch": ""}})

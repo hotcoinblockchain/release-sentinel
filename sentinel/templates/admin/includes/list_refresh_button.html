@@ -1,0 +1,5 @@
+{% load unfold %}
+{% component "unfold/components/button.html" with href=request.get_full_path variant="default" class="text-sm" extra_attrs="data-list-refresh" %}
+  <span class="material-symbols-outlined md-18" aria-hidden="true">refresh</span>
+  刷新
+{% endcomponent %}

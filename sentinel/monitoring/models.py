@@ -22,6 +22,17 @@ def credential_alias():
     return f"credential-{uuid.uuid4().hex}"
 
 
+def protect_live_summary_provider_references(collector, field, tasks, using):
+    live_tasks = tasks.filter(deleted_at__isnull=True)
+    if live_tasks.exists():
+        models.PROTECT(collector, field, live_tasks, using)
+    # Django applies the unlink in the same transaction as the provider deletion.
+    collector.add_field_update(field, None, tasks.filter(deleted_at__isnull=False))
+
+
+protect_live_summary_provider_references.lazy_sub_objs = True
+
+
 class CredentialReference(models.Model):
     class Kind(models.TextChoices):
         TOKEN = "token", "API Token"
@@ -185,10 +196,14 @@ class MonitorTask(models.Model):
         "连续失败阈值", default=3, validators=[MinValueValidator(1), MaxValueValidator(1000)],
     )
     channels = models.ManyToManyField(WebhookChannel, verbose_name="通知通道", blank=True)
+    notify_on_first_check = models.BooleanField(
+        "首次检查通知当前版本", default=True,
+        help_text="首次正式检查成功后，通知当前选中的版本，同时将其他已存在的版本建立为基线。后续仅通知实际变化。",
+    )
     release_summary_enabled = models.BooleanField("启用 AI 摘要", default=False)
     release_summary_provider = models.ForeignKey(
         "system_settings.LLMProvider", verbose_name="LLM 接入配置", null=True, blank=True,
-        on_delete=models.PROTECT, related_name="monitor_tasks",
+        on_delete=protect_live_summary_provider_references, related_name="monitor_tasks",
     )
     status = models.CharField("汇总状态", max_length=16, choices=Status, default=Status.PENDING)
     next_check_at = models.DateTimeField("下次检查", default=timezone.now, db_index=True)
@@ -260,6 +275,7 @@ class Detection(models.Model):
     revision = models.PositiveIntegerField(default=0)
     generation = models.PositiveIntegerField("基线代次", default=1)
     initialized_at = models.DateTimeField("基线建立时间", null=True, blank=True)
+    first_check_completed = models.BooleanField(default=False, editable=False)
     last_value = models.JSONField("最近有效观测", null=True, blank=True)
     last_checked_at = models.DateTimeField("最近检查", null=True, blank=True)
     last_success_at = models.DateTimeField("最近成功", null=True, blank=True)
@@ -325,6 +341,7 @@ class GitLabThrottle(models.Model):
 
 class UpdateEvent(models.Model):
     class Type(models.TextChoices):
+        INITIAL_OBSERVATION = "initial_observation", "首次观测"
         COMMIT_HEAD_CHANGED = "commit_head_changed", "分支 HEAD 变化"
         RELEASE_PUBLISHED = "release_published", "正式发布"
         RELEASE_PRERELEASED = "release_prereleased", "预发布"
@@ -381,7 +398,7 @@ class UpdateEvent(models.Model):
             "discovered_at": self.discovered_at.isoformat(),
             "upstream_at": self.upstream_at.isoformat() if self.upstream_at else None,
         }
-        if self.source != MonitorTask.Source.GITHUB:
+        if self.source != MonitorTask.Source.GITHUB or self.event_type == self.Type.INITIAL_OBSERVATION:
             payload["source"] = self.source
         if self.incident_id is not None:
             payload.update(source=self.source, incident_id=str(self.incident_id), new_value=None)

@@ -6,6 +6,5 @@
     {% url 'admin:monitoring_queuerecord_changelist' as queue_url %}
     {% component "unfold/components/button.html" with href=queue_url variant="default" %}全部记录{% endcomponent %}
   {% endif %}
-  {% component "unfold/components/button.html" with href=request.get_full_path variant="default" %}刷新{% endcomponent %}
   {{ block.super }}
 {% endblock %}

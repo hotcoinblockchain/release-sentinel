@@ -26,6 +26,6 @@ release-sentinel = "sentinel.cli:main"
 include = ["sentinel*"]
 
 [tool.setuptools.package-data]
-"sentinel" = ["locale/*/LC_MESSAGES/django.po", "locale/*/LC_MESSAGES/django.mo", "templates/**/*.html", "static/**/*.css"]
+"sentinel" = ["locale/*/LC_MESSAGES/django.po", "locale/*/LC_MESSAGES/django.mo", "templates/**/*.html", "static/**/*.css", "static/**/*.js"]
 "sentinel.monitoring" = ["templates/**/*.html"]
 "sentinel.system_settings" = ["templates/**/*.html"]

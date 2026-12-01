@@ -5,8 +5,9 @@ from django.utils import timezone
 from sentinel.monitoring.credentials import decrypt_secret, encrypt_managed_credential, encrypt_secret, read_managed_credential
 from sentinel.monitoring.models import CredentialReference, Delivery, Detection, MonitorTask, UpdateEvent, WebhookChannel
 
-from .backup_codec import BackupError
+from .backup_codec import BackupError, read_backup, seal_backup
 from .backup_config import RestoreResult, create_backup, restore_backup
+from .models import LLMProvider, ProxyServer
 
 
 @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
@@ -122,3 +123,95 @@ class ConfigurationBackupTests(TestCase):
         self.assertTrue(UpdateEvent.objects.filter(pk=self.event.pk).exists())
         self.assertTrue(Delivery.objects.filter(event_id=self.event.pk).exists())
         self.assertTrue(MonitorTask.objects.get(pk=self.task.pk).enabled)
+
+    def test_portable_restore_includes_proxy_and_llm_auth_and_restores_paused_task_bindings(self):
+        proxy_password = "isolated-proxy-password"
+        model_key = "isolated-model-service-key"
+        proxy = ProxyServer.objects.create(
+            name="Proxy", alias="test-proxy", scheme="socks5", host="proxy.example.test", port=1080,
+            auth="password", username="fixture", encrypted_password=encrypt_secret(proxy_password), enabled=False,
+        )
+        provider = LLMProvider.objects.create(
+            name="Model service", alias="test-llm", model="fixture-model", base_url="https://llm.example.test/v1",
+            output_token_parameter="max_completion_tokens", proxy=proxy, encrypted_api_key=encrypt_secret(model_key),
+        )
+        task = MonitorTask.objects.create(
+            name="Summarized", owner="team", repo="project", proxy=proxy,
+            release_summary_provider=provider, release_summary_enabled=True,
+        )
+        task.detections.create(kind="release")
+
+        backup = create_backup(self.password)
+        for value in (model_key, proxy_password, "fixture-model"):
+            self.assertNotIn(value.encode(), backup)
+        task.delete()
+        provider.delete()
+        proxy.delete()
+        with self.assertRaises(BackupError):
+            restore_backup(backup, "incorrect-backup-password")
+        self.assertFalse(ProxyServer.objects.exists())
+        # This target has its own encryption key and no preexisting configuration.
+        Delivery.objects.all().delete()
+        UpdateEvent.objects.all().delete()
+        MonitorTask.objects.all().delete()
+        WebhookChannel.objects.all().delete()
+        CredentialReference.objects.all().delete()
+        with override_settings(CREDENTIAL_KEY=Fernet.generate_key()):
+            self.assertEqual(restore_backup(backup, self.password), RestoreResult(3, 3, 2, proxies=1, llm_providers=1))
+            restored = MonitorTask.objects.get(config_id=task.config_id)
+            self.assertFalse(restored.enabled)
+            self.assertFalse(restored.proxy.enabled)
+            self.assertEqual(restored.proxy.alias, "test-proxy")
+            self.assertNotEqual(restored.proxy.encrypted_password, proxy.encrypted_password)
+            self.assertEqual(decrypt_secret(restored.proxy.encrypted_password), proxy_password)
+            self.assertTrue(restored.release_summary_enabled)
+            model = restored.release_summary_provider
+            self.assertEqual(model.proxy, restored.proxy)
+            self.assertEqual(model.output_token_parameter, "max_completion_tokens")
+            self.assertNotEqual(model.encrypted_api_key, provider.encrypted_api_key)
+            self.assertEqual(decrypt_secret(model.encrypted_api_key), model_key)
+            self.assertEqual(restore_backup(backup, self.password), RestoreResult(0, 0, 0))
+
+    def test_sections_are_independent_and_restored_tasks_use_existing_dependencies(self):
+        self.task.channels.remove(self.telegram)
+        backup = create_backup(self.password, sections=["tasks"])
+        document = read_backup(backup, self.password)
+        self.assertEqual(document["format_version"], 2)
+        self.assertEqual(len(document["tasks"]), 1)
+        for section in ("credentials", "channels", "proxies", "llm_providers"):
+            self.assertEqual(document[section], [])
+        Delivery.objects.all().delete()
+        UpdateEvent.objects.all().delete()
+        MonitorTask.objects.all().delete()
+        self.assertEqual(restore_backup(backup, self.password), RestoreResult(0, 0, 1))
+        restored = MonitorTask.objects.get(config_id=self.task.config_id)
+        self.assertEqual(restored.token_credential_id, self.token_credential.pk)
+        self.assertEqual(restored.channels.get().pk, self.lark.pk)
+
+        legacy_channels = create_backup(self.password, sections=["channels"])
+        self.legacy_channel.delete()
+        self.assertEqual(restore_backup(legacy_channels, self.password), RestoreResult(0, 1, 0))
+        self.assertEqual(WebhookChannel.objects.get(alias="legacy-hook").url_credential_id, self.legacy_credential.pk)
+
+    def test_missing_dependency_rolls_back_and_legacy_backup_can_still_restore(self):
+        channels_only = create_backup(self.password, sections=["channels"])
+        legacy_document = read_backup(create_backup(self.password), self.password)
+        legacy_document = {key: legacy_document[key] for key in ("credentials", "channels", "tasks")}
+        legacy_file = seal_backup({"format_version": 1, **legacy_document}, self.password)
+        Delivery.objects.all().delete()
+        UpdateEvent.objects.all().delete()
+        MonitorTask.objects.all().delete()
+        WebhookChannel.objects.all().delete()
+        CredentialReference.objects.all().delete()
+        with self.assertRaisesRegex(BackupError, "通道凭据引用缺失"):
+            restore_backup(channels_only, self.password)
+        self.assertFalse(WebhookChannel.objects.exists())
+        self.assertEqual(restore_backup(legacy_file, self.password), RestoreResult(3, 3, 1))
+
+    def test_invalid_selection_and_omitted_secrets_are_not_read(self):
+        for sections in ([], ["unexpected"]):
+            with self.subTest(sections=sections), self.assertRaises(BackupError):
+                create_backup(self.password, sections=sections)
+        CredentialReference.objects.filter(pk=self.token_credential.pk).update(encrypted_data="unreadable")
+        backup = create_backup(self.password, sections=["tasks"])
+        self.assertEqual(read_backup(backup, self.password)["credentials"], [])

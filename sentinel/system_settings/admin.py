@@ -2,17 +2,21 @@ import re
 
 from django import forms
 from django.contrib import admin, messages
+from django.contrib.admin.actions import delete_selected as confirm_delete_selected
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import router, transaction
 from django.db.models import Count, Q
-from django.http import Http404, HttpResponse, HttpResponseBadRequest, HttpResponseRedirect
+from django.http import Http404, HttpResponse, HttpResponseBadRequest, HttpResponseRedirect, JsonResponse
+from django.shortcuts import get_object_or_404
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.decorators import method_decorator
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
-from django.views.decorators.http import require_http_methods
+from django.views.decorators.http import require_http_methods, require_POST
 from unfold.admin import ModelAdmin
 from unfold.widgets import (
-    UnfoldAdminFileFieldWidget, UnfoldAdminIntegerFieldWidget, UnfoldAdminPasswordWidget,
+    UnfoldAdminCheckboxSelectMultipleWidget, UnfoldAdminFileFieldWidget,
+    UnfoldAdminIntegerFieldWidget, UnfoldAdminPasswordWidget,
     UnfoldAdminSelectWidget, UnfoldAdminTextInputWidget,
 )
 
@@ -21,8 +25,9 @@ from sentinel.monitoring.proxy_probe import probe_proxy
 from sentinel.monitoring.source_errors import SourceError
 
 from .backup_codec import MAX_BACKUP_BYTES, MAX_BACKUP_PASSWORD_LENGTH, MIN_BACKUP_PASSWORD_LENGTH, BackupError
-from .backup_config import create_backup, restore_backup
+from .backup_config import BACKUP_SECTIONS, create_backup, restore_backup
 from .llm import LLMError, probe_provider, save_provider
+from .llm_discovery import discover_provider_models
 from .models import (
     MAX_RETENTION_DAYS, ConfigurationBackup, LLMProvider, LogRetentionSettings, ProxyServer, validate_proxy_credentials,
 )
@@ -158,9 +163,10 @@ class LLMProviderForm(forms.ModelForm):
     class Meta:
         model = LLMProvider
         fields = (
-            "name", "alias", "enabled", "base_url", "api_key", "model", "proxy", "timeout_seconds", "wait_seconds",
-            "max_input_chars", "max_output_tokens",
+            "name", "alias", "enabled", "base_url", "api_key", "proxy", "model", "timeout_seconds", "wait_seconds",
+            "max_input_chars", "max_output_tokens", "output_token_parameter",
         )
+        help_texts = {"model": "可搜索列表，也可直接输入模型 ID。"}
 
     @sensitive_variables()
     def __init__(self, *args, keep_api_key=False, **kwargs):
@@ -190,11 +196,71 @@ class LLMProviderForm(forms.ModelForm):
 @admin.register(LLMProvider)
 class LLMProviderAdmin(ModelAdmin):
     form = LLMProviderForm
+    change_form_template = "admin/system_settings/llmprovider/change_form.html"
     list_display = ("name", "alias", "model", "enabled", "proxy")
     list_filter = ("enabled",)
     list_select_related = ("proxy",)
     search_fields = ("name", "alias", "model")
-    actions = ("test_model",)
+    actions = ("test_model", "delete_selected")
+
+    def get_urls(self):
+        view = self.admin_site.admin_view(self.discover_models_view)
+        return [
+            path("discover-models/", view, name="system_settings_llmprovider_discover_models"),
+            path("<int:object_id>/models/", view, name="system_settings_llmprovider_models"),
+            *super().get_urls(),
+        ]
+
+    def render_change_form(self, request, context, add=False, change=False, form_url="", obj=None):
+        if add and self.has_add_permission(request):
+            context["llm_discovery_url"] = reverse(
+                "admin:system_settings_llmprovider_discover_models", current_app=self.admin_site.name,
+            )
+        elif obj is not None and self.has_change_permission(request, obj):
+            context["llm_discovery_url"] = reverse(
+                "admin:system_settings_llmprovider_models", args=(obj.pk,), current_app=self.admin_site.name,
+            )
+        return super().render_change_form(request, context, add, change, form_url, obj)
+
+    @method_decorator(require_POST)
+    @method_decorator(sensitive_post_parameters("api_key"))
+    @sensitive_variables()
+    def discover_models_view(self, request, object_id=None):
+        provider = None
+        if object_id is None:
+            if not self.has_add_permission(request):
+                raise PermissionDenied
+        else:
+            provider = get_object_or_404(self.get_queryset(request).select_related("proxy"), pk=object_id)
+            if not self.has_change_permission(request, provider):
+                raise PermissionDenied
+
+        payload = request.POST.dict()
+        payload.pop("csrfmiddlewaretoken", None)
+        try:
+            if "proxy" in payload:
+                proxy_field = forms.ModelChoiceField(ProxyServer.objects.all(), required=False)
+                try:
+                    proxy = proxy_field.clean(payload["proxy"])
+                except ValidationError:
+                    raise ValidationError({"proxy": ["请选择有效的代理。"]}) from None
+                payload["proxy"] = proxy.alias if proxy is not None else None
+            if "timeout_seconds" in payload:
+                try:
+                    payload["timeout_seconds"] = int(payload["timeout_seconds"])
+                except ValueError:
+                    pass  # The shared validation reports the invalid field.
+            result = discover_provider_models(payload, provider=provider)
+        except ValidationError as error:
+            return JsonResponse({
+                "ok": False, "category": "validation", "message": "请检查连接配置。", "errors": error.message_dict,
+            }, status=400)
+        except LLMError as error:
+            return JsonResponse({
+                "ok": False, "category": error.category, "message": str(error), "elapsed_ms": error.elapsed_ms,
+            }, status=504 if error.category == "timeout" else 502)
+        return JsonResponse({"ok": True, "models": [{"id": model} for model in result.models],
+                             "elapsed_ms": result.elapsed_ms})
 
     def get_fieldsets(self, request, obj=None):
         fields = self.form.Meta.fields[:7]
@@ -211,6 +277,13 @@ class LLMProviderAdmin(ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         save_provider(obj)
+
+    @admin.action(permissions=["delete"], description=confirm_delete_selected.short_description)
+    def delete_selected(self, request, queryset):
+        if request.POST.get("post"):
+            with transaction.atomic(using=router.db_for_write(self.model)):
+                return confirm_delete_selected(self, request, queryset)
+        return confirm_delete_selected(self, request, queryset)
 
     @admin.action(permissions=["change"], description="测试模型")
     def test_model(self, request, queryset):
@@ -313,7 +386,22 @@ class LogRetentionAdmin(ModelAdmin):
             obj.save(update_fields=("retention_days", "last_cleanup_at"))
 
 
+BACKUP_SECTION_LABELS = {
+    "proxies": "代理（含用户名和密码）",
+    "llm_providers": "LLM 接入（含 API Key）",
+    "credentials": "访问凭据（含已保存的值）",
+    "channels": "通知通道（含 Webhook URL、Bot Token 和签名密钥）",
+    "tasks": "监控任务（含包仓库认证信息）",
+}
+
+
 class BackupExportForm(forms.Form):
+    sections = forms.MultipleChoiceField(
+        label="备份内容", choices=[(key, BACKUP_SECTION_LABELS[key]) for key in BACKUP_SECTIONS],
+        initial=BACKUP_SECTIONS, widget=UnfoldAdminCheckboxSelectMultipleWidget,
+        help_text="勾选项会备份整类配置和已保存的认证信息。恢复时，未随备份导出的引用需要在目标设备有相同别名的配置。",
+        error_messages={"required": "请至少选择一项备份内容。"},
+    )
     password = forms.CharField(
         label="备份密码", min_length=MIN_BACKUP_PASSWORD_LENGTH, max_length=MAX_BACKUP_PASSWORD_LENGTH,
         strip=False, widget=UnfoldAdminPasswordWidget(attrs={"autocomplete": "new-password"}),
@@ -389,7 +477,9 @@ class ConfigurationBackupAdmin(ModelAdmin):
         )
         if action == "export" and export_form.is_valid():
             try:
-                file_bytes = create_backup(export_form.cleaned_data["password"])
+                file_bytes = create_backup(
+                    export_form.cleaned_data["password"], sections=export_form.cleaned_data["sections"],
+                )
             except BackupError as error:
                 export_form.add_error(None, str(error))
             else:
@@ -405,7 +495,8 @@ class ConfigurationBackupAdmin(ModelAdmin):
             else:
                 self.message_user(
                     request,
-                    f"还原完成。新增凭据 {result.credentials} 项、通知通道 {result.channels} 个、监控任务 {result.tasks} 个。",
+                    f"还原完成。新增代理 {result.proxies} 个、LLM 接入 {result.llm_providers} 个、"
+                    f"凭据 {result.credentials} 项、通知通道 {result.channels} 个、监控任务 {result.tasks} 个。",
                     messages.SUCCESS,
                 )
                 return HttpResponseRedirect(reverse(

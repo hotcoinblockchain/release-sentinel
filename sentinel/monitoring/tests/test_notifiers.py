@@ -14,7 +14,9 @@ from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from ..credentials import encrypt_secret
 from ..delivery import enqueue_test, process_due, retry_failed
 from ..models import CredentialReference, Delivery, DeliveryCooldown, Detection, MonitorTask, UpdateEvent, WebhookChannel
-from ..notifiers import LARK_MAX_BYTES, TELEGRAM_MAX_CHARACTERS, _display_time, normalize_telegram_chat_id
+from ..notifiers import (
+    LARK_MAX_BYTES, TELEGRAM_MAX_CHARACTERS, Target, _display_time, normalize_telegram_chat_id, post_notification,
+)
 
 
 class NotificationTimeDisplayTests(SimpleTestCase):
@@ -26,6 +28,83 @@ class NotificationTimeDisplayTests(SimpleTestCase):
         self.assertEqual(_display_time("2026-11-25T08:00:00"), "2026-11-25T08:00:00")
         self.assertEqual(_display_time("旧记录\n<时间>"), "旧记录 ＜时间＞")
         self.assertEqual(_display_time(None), "")
+
+
+class NotificationPresentationTests(SimpleTestCase):
+    def render(self, payload, prefix=""):
+        bodies = []
+
+        def receive(request):
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"code": 0, "ok": True})
+
+        with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+            for kind in (WebhookChannel.Kind.LARK, WebhookChannel.Kind.TELEGRAM):
+                target = Target(kind, httpx.URL("https://receiver.example/hook"), kind, chat_id="123", prefix=prefix)
+                result = post_notification(client, target, payload, datetime(2026, 11, 25, 8, tzinfo=UTC))
+                self.assertEqual(result.error, "")
+        return bodies
+
+    def test_release_title_and_links_keep_special_characters_and_utf16_offsets(self):
+        task_name = "钱包 & <冷链> (香港) 🚀"
+        url = "https://releases.example/发布(v1.8.0)?ref=(最新)&from=飞书#说明"
+        title = f"{task_name} · v1.8.0(Release Sentinel)"
+        prefix = "发布🔔"
+        lark, telegram = self.render({
+            "task_name": task_name, "repository": "org/repo", "event_type": "release_published",
+            "new_value": "v1.8.0", "details_url": url, "details": {"title": "上游 Release 标题"},
+        }, prefix)
+
+        self.assertEqual(lark["card"]["header"]["title"], {"tag": "plain_text", "content": title})
+        summary, = [item["text"]["content"] for item in lark["card"]["elements"] if "extra" not in item]
+        detail, = [item for item in lark["card"]["elements"] if "extra" in item]
+        self.assertEqual(detail["tag"], "div")
+        self.assertEqual(detail["text"]["content"], "详情：")
+        self.assertEqual(detail["extra"]["tag"], "button")
+        self.assertEqual(detail["extra"]["text"]["content"], "查看发布详情")
+        self.assertEqual(detail["extra"]["url"], url)
+        self.assertTrue(summary.startswith(f"{prefix}\n"))
+        self.assertIn("类型：正式发布", summary)
+        self.assertIn("上游 Release 标题", summary)
+        self.assertNotIn(url, summary)
+
+        text = telegram["text"]
+        self.assertTrue(text.startswith(f"{title}\n{prefix}\n"))
+        self.assertTrue(text.endswith("详情：查看发布详情"))
+        self.assertIn("类型：正式发布", text)
+        self.assertIn("上游 Release 标题", text)
+        self.assertNotIn("parse_mode", telegram)
+        self.assertNotIn(url, text)
+        bold, link = telegram["entities"]
+        self.assertEqual(bold, {"type": "bold", "offset": 0, "length": len(title.encode("utf-16-le")) // 2})
+        self.assertEqual(link, {
+            "type": "text_link", "url": url,
+            "offset": len(text.removesuffix("查看发布详情").encode("utf-16-le")) // 2,
+            "length": len("查看发布详情"),
+        })
+
+    def test_headings_for_other_versions_and_events_without_url(self):
+        cases = (
+            ("tag_created", "payroll", "0123456789abcdef", {"tag": "v4.2"}, "payroll · v4.2(Release Sentinel)"),
+            ("tag_target_changed", "payroll", "0123456789abcdef", {"tag": "v4.2"}, "payroll · v4.2(Release Sentinel)"),
+            ("commit_head_changed", "payroll", "0123456789abcdef", {}, "payroll · 01234567(Release Sentinel)"),
+            ("version_discovered", None, "v4.3", {}, "org/repo · v4.3(Release Sentinel)"),
+            ("source_failed", "payroll", None, {}, "Release Sentinel · 运行故障"),
+            ("source_recovered", "payroll", None, {}, "Release Sentinel · 运行恢复"),
+            ("test", None, None, {}, "Release Sentinel · 测试通知"),
+        )
+        for kind, task_name, new_value, details, expected in cases:
+            with self.subTest(event_type=kind):
+                lark, telegram = self.render({
+                    "task_name": task_name, "event_type": kind, "new_value": new_value,
+                    "details": details, "repository": "org/repo" if kind != "test" else None,
+                })
+                self.assertEqual(lark["card"]["header"]["title"]["content"], expected)
+                self.assertEqual(telegram["text"].splitlines()[0], expected)
+                self.assertNotIn("查看详情", telegram["text"])
+                self.assertFalse(any(item["type"] == "text_link" for item in telegram.get("entities", ())))
+                self.assertTrue(all("extra" not in item for item in lark["card"]["elements"]))
+                self.assertNotIn("None", telegram["text"])
 
 
 class NotificationTests(TransactionTestCase):
@@ -66,7 +145,7 @@ class NotificationTests(TransactionTestCase):
         self.assertEqual(card["header"]["title"]["tag"], "plain_text")
         for element in card["elements"]:
             self.assertEqual((element["tag"], element["text"]["tag"]), ("div", "plain_text"))
-        return [element["text"]["content"] for element in card["elements"]]
+        return [element["text"]["content"] for element in card["elements"] if "extra" not in element]
 
     @override_settings(SYSTEM_TIME_ZONE=ZoneInfo("Asia/Singapore"))
     @patch.dict(os.environ, {
@@ -283,8 +362,12 @@ class NotificationTests(TransactionTestCase):
             signatures.append((timestamp, body["sign"]))
             message, = self.lark_contents(body)
             self.assertTrue(message.startswith("发布  监控\n"))
-            for essential in (str(event.pk), "2.0 → 1.9", "https://releases.example/v1.9"):
+            for essential in (str(event.pk), "2.0 → 1.9"):
                 self.assertIn(essential, message)
+            detail, = [item["extra"] for item in body["card"]["elements"] if "extra" in item]
+            self.assertEqual(detail["text"]["content"], "查看详情")
+            self.assertEqual(detail["url"], event.url)
+            self.assertNotIn(event.url, message)
             self.assertNotIn("<at", message)
             self.assertTrue(message.endswith("…"))
             return httpx.Response(200, json={"code": 11232 if len(signatures) == 1 else 0})
@@ -327,10 +410,12 @@ class NotificationTests(TransactionTestCase):
             self.assertNotIn("sign", body)
             self.assertNotIn("timestamp", body)
             summary, *notes = self.lark_contents(body)
-            event_id = summary.splitlines()[0].removeprefix("事件 ID：")
+            event_id = next(line.removeprefix("事件 ID：") for line in summary.splitlines() if line.startswith("事件 ID："))
             excerpt = expected.pop(event_id)
             self.assertEqual(notes, ["Release notes", excerpt] if excerpt else [])
-            self.assertIn("https://releases.example/v1.9", summary)
+            detail, = [item["extra"] for item in body["card"]["elements"] if "extra" in item]
+            self.assertEqual(detail["url"], "https://releases.example/v1.9")
+            self.assertNotIn(detail["url"], summary)
             return httpx.Response(200, json={"code": 0})
 
         self.assertEqual(self.tick(self.now, lark), len(cases))
@@ -380,6 +465,7 @@ class NotificationTests(TransactionTestCase):
         sent_later = self.queue(event, first)
         held = self.queue(event, second)
         unrelated = self.queue(event, third)
+        MonitorTask.objects.filter(id=event.detection.task_id).update(name="Later renamed task")
         calls = []
 
         def post(request):
@@ -391,7 +477,8 @@ class NotificationTests(TransactionTestCase):
             self.assertEqual(request.url.path, "/bot123:LOCAL_TEST_TOKEN/sendMessage")
             self.assertNotIn("parse_mode", body)
             self.assertLessEqual(len(body["text"].encode("utf-16-le")) // 2, TELEGRAM_MAX_CHARACTERS)
-            self.assertNotIn("<at", body["text"])
+            self.assertNotIn("<at", body["text"].partition("\n")[2])
+            self.assertNotIn("Later renamed task", body["text"])
             self.assertIn(str(event.pk), body["text"])
             self.assertIn("1.9", body["text"])
             chat = body["chat_id"]

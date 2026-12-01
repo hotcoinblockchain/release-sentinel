@@ -22,6 +22,7 @@ class NotificationChannelFlowTests(TestCase):
     def setUp(self):
         self.task = MonitorTask(
             name="Project", owner="team", repo="project", failure_alerts_enabled=True, failure_threshold=1,
+            notify_on_first_check=False,
         )
         save_task_configuration(self.task, {Detection.Kind.COMMIT: {"branch": "main"}})
         self.default = WebhookChannel.objects.create(name="Default", url_env="TEST_CHANNEL_DEFAULT")

@@ -16,7 +16,8 @@ from ..sources import SourceClient
 
 class RegistryFlowTests(TestCase):
     def task(self, source, target, rules, *, enabled=True, **options):
-        task = MonitorTask(name=target, source=source, registry_target=target, enabled=enabled, **options)
+        task = MonitorTask(name=target, source=source, registry_target=target, enabled=enabled,
+                           notify_on_first_check=False, **options)
         save_task_configuration(task, {Detection.Kind.VERSION: rules})
         task.channels.add(WebhookChannel.objects.create(name=target))
         return task

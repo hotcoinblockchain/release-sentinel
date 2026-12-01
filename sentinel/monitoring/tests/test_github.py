@@ -20,8 +20,8 @@ def commit(sha):
     }
 
 
-def release(release_id):
-    return {"id": release_id, "tag_name": f"v{release_id}", "draft": False, "prerelease": False}
+def release(release_id, **overrides):
+    return {"id": release_id, "tag_name": f"v{release_id}", "draft": False, "prerelease": False, **overrides}
 
 
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0, GITHUB_MAX_PAGES=10)
@@ -119,6 +119,103 @@ class GitHubClientTests(TestCase):
                 github.scan(self.task, self.release)
         self.assertEqual(len(calls), 7)
 
+    def test_first_full_release_uses_latest_semantics_and_conditional_cache(self):
+        latest = release(5, published_at="2026-11-01T00:00:00Z")
+        newer = release(8, published_at="2026-11-06T12:00:00Z")
+        url = "https://api.github.com/repositories/51/releases?per_page=100&page=2"
+        github, calls = self.make_client(
+            httpx.Response(200, json=[newer], headers={"ETag": '"first"', "Link": f'<{url}>; rel="next"'}),
+            httpx.Response(200, json=[latest], headers={"ETag": '"second"'}),
+            httpx.Response(304),
+            httpx.Response(304),
+            httpx.Response(200, json=latest, headers={"ETag": '"latest"'}),
+            httpx.Response(304),
+            httpx.Response(304),
+            httpx.Response(304),
+            httpx.Response(304),
+            httpx.Response(304),
+        )
+        self.task.token_env = "RS_TEST_FIRST_RELEASE_TOKEN"
+        with patch.dict(os.environ, {self.task.token_env: "test-token"}):
+            preview = github.scan(self.task, self.release)
+            first = github.scan(self.task, self.release, select_initial_release=True)
+            restarted = GitHubClient(github.client)
+            retried = restarted.scan(self.task, self.release, select_initial_release=True)
+            self.release.first_check_completed = True
+            later = restarted.scan(self.task, self.release, select_initial_release=True)
+
+        self.assertEqual([record["id"] for record in first], [8, 5])
+        self.assertEqual(first.initial_release_id, 5)
+        self.assertEqual(retried.initial_release_id, 5)
+        self.assertEqual(first, preview)
+        self.assertEqual(first, later)
+        self.assertEqual(len(calls), 10)
+        latest_calls = [call for call in calls if call.url.path.endswith("/latest")]
+        self.assertEqual(latest_calls, [calls[4], calls[7]])
+        self.assertEqual(latest_calls[0].headers["Authorization"], "Bearer test-token")
+        self.assertEqual(latest_calls[0].headers["Accept"], ACCEPT)
+        self.assertEqual(latest_calls[0].headers["X-GitHub-Api-Version"], API_VERSION)
+        self.assertEqual(latest_calls[1].headers["If-None-Match"], '"latest"')
+        self.assertEqual(calls[2].headers["If-None-Match"], '"first"')
+        self.assertEqual(calls[3].headers["If-None-Match"], '"second"')
+
+    def test_first_release_with_prereleases_ranks_publication_time_and_id(self):
+        github, calls = self.make_client(httpx.Response(200, json=[
+            release(4, published_at="2026-11-06T12:00:00+01:00"),
+            release(55, published_at="2026-11-01T00:00:00Z"),
+            release(8, published_at="2026-11-06T11:00:00Z", prerelease=True),
+            release(9, published_at="2026-11-07T12:00:00Z", draft=True),
+        ]))
+        self.release.rules = {"include_prereleases": True}
+        result = github.scan(self.task, self.release, select_initial_release=True)
+        self.assertEqual(result.initial_release_id, 8)
+        self.assertEqual(len(calls), 1)
+
+    def test_first_release_ranks_matching_full_releases_when_latest_is_excluded(self):
+        latest = release(1, tag_name="drop-me", published_at="2026-11-01T00:00:00Z")
+        github, calls = self.make_client(
+            httpx.Response(200, json=[
+                release(5, published_at="2026-11-03T11:00:00Z"),
+                latest,
+                release(9, published_at="2026-11-05T11:00:00Z"),
+                release(20, published_at="2026-11-06T11:00:00Z", prerelease=True),
+            ]),
+            httpx.Response(200, json=latest),
+        )
+        self.release.rules = {"include": "v*"}
+        result = github.scan(self.task, self.release, select_initial_release=True)
+        self.assertEqual(result.initial_release_id, 9)
+        self.assertTrue(calls[-1].url.path.endswith("/releases/latest"))
+
+    def test_first_release_fails_when_latest_is_invalid_or_differs_from_complete_list(self):
+        candidate = release(1, published_at="2026-11-01T00:00:00Z")
+        scenarios = (
+            (httpx.Response(200, json=release(2)), "pagination"),
+            (httpx.Response(200, json={**candidate, "tag_name": "another-tag"}), "pagination"),
+            (httpx.Response(200, json={**candidate, "prerelease": True}), "parse"),
+            (httpx.Response(200, json=[]), "parse"),
+            (httpx.Response(404), "resource"),
+            (httpx.Response(500), "upstream"),
+        )
+        for response, category in scenarios:
+            with self.subTest(category=category, response=response):
+                github, _ = self.make_client(httpx.Response(200, json=[candidate]), response)
+                with self.assertRaises(GitHubError) as raised:
+                    github.scan(self.task, self.release, select_initial_release=True)
+                self.assertEqual(raised.exception.category, category)
+
+    def test_first_release_skips_latest_without_eligible_release_or_with_switch_off(self):
+        github, calls = self.make_client(
+            httpx.Response(200, json=[release(1, draft=True), release(2, prerelease=True)]),
+            httpx.Response(200, json=[release(3)]),
+        )
+        first = github.scan(self.task, self.release, select_initial_release=True)
+        self.assertIsNone(first.initial_release_id)
+        self.task.notify_on_first_check = False
+        silent = github.scan(self.task, self.release, select_initial_release=True)
+        self.assertEqual([record["id"] for record in silent], [3])
+        self.assertEqual(len(calls), 2)
+
     def test_release_notes_refresh_legacy_cache_and_survive_304(self):
         url = "https://api.github.com/repos/team/project/releases?per_page=100"
         legacy_identity = cache_key(["", "", ""])
@@ -163,7 +260,6 @@ class GitHubClientTests(TestCase):
         self.assertNotIn("_summary_body", connection[0])
 
         live = github.scan(self.task, self.release, capture_release_summary=True)
-        self.assertTrue(live.has_fresh_response)
         self.assertEqual(live[0]["release_notes"], notes[:256] + "…")
         self.assertEqual(live[0]["_summary_body"], notes[:350])
         self.assertTrue(live[0]["_summary_body_truncated"])
@@ -173,8 +269,7 @@ class GitHubClientTests(TestCase):
 
         cached = github.scan(self.task, self.release, capture_release_summary=True)
         self.assertEqual(calls[-1].headers["If-None-Match"], '"updated-notes"')
-        self.assertFalse(cached.has_fresh_response)
-        self.assertTrue(cached[0]["_summary_from_cache"])
+        self.assertEqual(cached[0]["release_notes"], notes[:256] + "…")
         self.assertNotIn("_summary_body", cached[0])
 
     def test_summary_fallback_fetches_exact_id_with_scoped_validators(self):

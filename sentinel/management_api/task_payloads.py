@@ -33,6 +33,7 @@ SCALAR_DEFAULTS = {
     "interval_minutes": 15,
     "failure_alerts_enabled": False,
     "failure_threshold": 3,
+    "notify_on_first_check": True,
 }
 
 

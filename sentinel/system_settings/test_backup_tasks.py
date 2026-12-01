@@ -12,6 +12,21 @@ from .models import LLMProvider
 
 
 class TaskBackupTests(TestCase):
+    def test_first_check_option_round_trips_and_legacy_rows_preserve_current_setting(self):
+        task = MonitorTask.objects.create(name="Quiet", owner="team", repo="project", notify_on_first_check=False)
+        row, = export_task_rows()
+        self.assertIs(row["notify_on_first_check"], False)
+        legacy = {name: value for name, value in row.items() if name != "notify_on_first_check"}
+        self.assertEqual(restore_task_rows([legacy], {}, {}), 0)
+        task.refresh_from_db()
+        self.assertFalse(task.notify_on_first_check)
+        task.delete()
+        self.assertEqual(restore_task_rows([row], {}, {}), 1)
+        self.assertFalse(MonitorTask.objects.get().notify_on_first_check)
+        MonitorTask.objects.all().delete()
+        self.assertEqual(restore_task_rows([legacy], {}, {}), 1)
+        self.assertTrue(MonitorTask.objects.get().notify_on_first_check)
+
     def test_summary_backup_preserves_alias_and_can_restore_a_suspended_provider_link(self):
         provider = LLMProvider.objects.create(name="Summary", alias="summarizer", model="model", enabled=False,
                                               base_url="http://127.0.0.1:8001/v1", encrypted_api_key="not-exported")

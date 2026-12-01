@@ -97,6 +97,7 @@ API_SOURCES = ("github", "gitlab")
 REPOSITORY_SOURCES = (*API_SOURCES, "git")
 TASK_WEB_GROUP = ("web",), ("directory",)
 RELEASE_NOTIFICATION_MARKER = "release_notification_fields_present"
+FIRST_CHECK_NOTIFICATION_MARKER = "first_check_notification_field_present"
 REGISTRY_LABELS = {
     "docker": {"target": "Docker Hub 镜像仓库", "mode": "新 Tag", "tag": "目标 Tag",
                "auth": "用户名 + Personal Access Token", "token": "Personal Access Token",
@@ -126,7 +127,9 @@ TASK_FIELDSETS = (
         "registry_include_prereleases", "registry_include_yanked",
     )}),
     ("检查与网络", {"fields": ("interval_minutes", "proxy", "auth_scope")}),
-    ("通知与故障告警", {"fields": ("channels", "failure_alerts_enabled", "failure_threshold")}),
+    ("通知与故障告警", {"fields": (
+        "channels", "notify_on_first_check", "failure_alerts_enabled", "failure_threshold",
+    )}),
     ("AI 摘要", {"fields": ("release_summary_enabled", "release_summary_provider"),
                  "classes": ("release-summary-settings",)}),
 )
@@ -144,8 +147,7 @@ TASK_FIELD_CONDITIONS = {
     "commit_branch": (("commit",),),
     "include_prereleases": (("github", "release"),),
     **dict.fromkeys(GITHUB_RELEASE_NOTIFICATION_FIELDS, (("github", "release"),)),
-    "release_include": (("gitlab", "release"),),
-    "release_exclude": (("gitlab", "release"),),
+    **dict.fromkeys(("release_include", "release_exclude"), tuple((source, "release") for source in API_SOURCES)),
     "tag_include": (("tag",),),
     "tag_exclude": (("tag",),),
     **dict.fromkeys(("entry_type", "entry_include", "entry_exclude"), (("directory",),)),
@@ -165,6 +167,12 @@ TASK_FIELD_CONDITIONS = {
     "registry_include_yanked": (("pypi", "new"),),
     "extraction_preview": (*TASK_WEB_GROUP, *REGISTRY_SOURCE_GROUPS),
     "auth_scope": (("github", "token"), ("gitlab", "token"), ("github", "legacy"), ("gitlab", "legacy")),
+    "notify_on_first_check": (
+        *((source, "release") for source in API_SOURCES),
+        *((source, "commit") for source in REPOSITORY_SOURCES),
+        *((source, strategy) for source in ("web", "directory") for strategy in ("single", "max")),
+        ("docker", "digest"), ("npm", "dist_tag"),
+    ),
     "failure_threshold": (("failure-alerts",),),
     "release_summary_enabled": (("github", "release"),),
     "release_summary_provider": (("github", "release", "release-summary"),),
@@ -304,11 +312,11 @@ class MonitorTaskForm(forms.ModelForm):
     notify_release_title = forms.BooleanField(label="通知中显示 Release 标题", required=False, initial=True)
     notify_release_notes = forms.BooleanField(label="通知中显示 Release notes", required=False, initial=True)
     release_include = forms.CharField(
-        label="GitLab Release 包含模式", max_length=255, required=False,
+        label="Release 包含模式", max_length=255, required=False,
         help_text="匹配 Release 的标签名，区分大小写。留空可包含所有标签。",
     )
     release_exclude = forms.CharField(
-        label="GitLab Release 排除模式", max_length=255, required=False,
+        label="Release 排除模式", max_length=255, required=False,
         help_text="排除优先。例如使用 *-rc* 排除常见的 RC 标签。",
     )
     tag_include = forms.CharField(
@@ -370,6 +378,7 @@ class MonitorTaskForm(forms.ModelForm):
             "token_env", "auth_scope", "channels", "token_credential", "git_username_credential", "ssh_key_credential",
             "failure_alerts_enabled", "failure_threshold", "proxy", "registry_target", "maven_group", "registry_url",
             "registry_auth", "registry_username", "release_summary_enabled", "release_summary_provider",
+            "notify_on_first_check",
         )
         help_texts = {
             "channels": "新建任务会预选默认通道，可增加、取消或清空。清空后仍执行监控并保存历史，但不为后续事件生成通知投递。",
@@ -461,6 +470,12 @@ class MonitorTaskForm(forms.ModelForm):
                 self.data.pop(self.add_prefix(field), None)
             if self.add_prefix("proxy") not in self.data and self.instance.proxy_id is not None:
                 self.data[self.add_prefix("proxy")] = str(self.instance.proxy_id)
+            first_check_field = self.add_prefix("notify_on_first_check")
+            if "notify_on_first_check" in self.fields and (
+                "notify_on_first_check" in self.inactive_task_fields
+                or (first_check_field not in self.data and self.add_prefix(FIRST_CHECK_NOTIFICATION_MARKER) not in self.data)
+            ):
+                self.data[first_check_field] = self.instance.notify_on_first_check
 
     def setup_api_access(self):
         has_legacy_token = bool(self.instance.token_env and not self.instance.token_credential_id)
@@ -487,6 +502,8 @@ class MonitorTaskForm(forms.ModelForm):
             state.add(self.task_value("api_access", "anonymous"))
         elif source == "git":
             state.add(self.task_value("git_auth", self.instance.git_auth))
+        elif source in WEB_SOURCES:
+            state.add(self.task_value("version_strategy", "all" if source == "directory" else "single"))
         elif source in REGISTRY_LABELS:
             state.add(self.task_value("registry_mode", "new") if source in ("docker", "npm") else "new")
             if self.task_value("registry_auth", "anonymous") == "token":
@@ -846,6 +863,8 @@ class MonitorTaskForm(forms.ModelForm):
             return {Detection.Kind.VERSION: self.registry_rules}
         release_rules = {"include_prereleases": cleaned["include_prereleases"]}
         if cleaned["source"] == MonitorTask.Source.GITHUB and Detection.Kind.RELEASE in cleaned["checks"]:
+            release_rules.update({rule: cleaned[f"release_{rule}"] for rule in ("include", "exclude")
+                                  if cleaned[f"release_{rule}"]})
             release_rules.update(self.saved_release_notification_settings)
             use_checkboxes = self.add_prefix(RELEASE_NOTIFICATION_MARKER) in self.data
             for name in GITHUB_RELEASE_NOTIFICATION_FIELDS:
@@ -1001,6 +1020,7 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, Mo
                 "registries": REGISTRY_LABELS,
             },
             release_notification_marker=form.add_prefix(RELEASE_NOTIFICATION_MARKER),
+            first_check_notification_marker=form.add_prefix(FIRST_CHECK_NOTIFICATION_MARKER),
         )
         if obj is not None and not context.get("is_popup"):
             context["tab_list"] = [*context.get("tab_list", []), {

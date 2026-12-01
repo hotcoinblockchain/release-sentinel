@@ -64,3 +64,17 @@
     outline: 2px solid var(--bulk-focus);
     outline-offset: 2px;
 }
+
+[data-llm-model-control] {
+    flex: 1 1 min(16rem, 100%);
+}
+
+[data-llm-model-control] #id_model {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+}
+
+[data-llm-model-picker] :is(#id_model, #llm-model-toggle, #llm-model-refresh) {
+    height: 2.5rem;
+}

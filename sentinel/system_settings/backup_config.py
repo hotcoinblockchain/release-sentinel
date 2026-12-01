@@ -16,10 +16,13 @@ from sentinel.monitoring.notifiers import normalize_telegram_bot_token, normaliz
 from sentinel.monitoring.source_errors import SourceError
 
 from .backup_codec import BackupError, read_backup, seal_backup
-from .backup_tasks import export_task_rows, restore_task_rows
+from .backup_resources import export_provider_rows, export_proxy_rows, restore_provider_rows, restore_proxy_rows
+from .backup_tasks import REFERENCE_KINDS, export_task_rows, restore_task_rows
 
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+LEGACY_SECTIONS = ("credentials", "channels", "tasks")
+BACKUP_SECTIONS = ("proxies", "llm_providers", *LEGACY_SECTIONS)
 CREDENTIAL_FIELDS = ("alias", "name", "kind", "env_name", "description")
 CHANNEL_TEXT_FIELDS = ("alias", "name", "kind", "url_env", "signing_secret_env", "bot_token_env", "message_prefix", "chat_id")
 CHANNEL_BOOLEAN_FIELDS = ("enabled", "is_default", "direct_webhook_config")
@@ -41,6 +44,8 @@ class RestoreResult:
     credentials: int
     channels: int
     tasks: int
+    proxies: int = 0
+    llm_providers: int = 0
 
 
 @sensitive_variables()
@@ -62,23 +67,40 @@ def _channel_row(channel):
     return row
 
 
+@sensitive_variables()
+def _export_credentials():
+    return [_credential_row(credential) for credential in CredentialReference.objects.order_by("alias")]
+
+
+@sensitive_variables()
+def _export_channels():
+    return [_channel_row(channel) for channel in WebhookChannel.objects.select_related(*CHANNEL_REFERENCES).order_by("alias")]
+
+
 @transaction.atomic
 @sensitive_variables()
-def _configuration_document():
+def _configuration_document(sections):
+    exporters = {
+        "proxies": export_proxy_rows,
+        "llm_providers": export_provider_rows,
+        "credentials": _export_credentials,
+        "channels": _export_channels,
+        "tasks": export_task_rows,
+    }
     return {
         "format_version": FORMAT_VERSION,
-        "credentials": [_credential_row(row) for row in CredentialReference.objects.order_by("alias")],
-        "channels": [
-            _channel_row(row) for row in WebhookChannel.objects.select_related(*CHANNEL_REFERENCES).order_by("alias")
-        ],
-        "tasks": export_task_rows(),
+        **{name: export() if name in sections else [] for name, export in exporters.items()},
     }
 
 
 @sensitive_variables()
-def create_backup(password: str) -> bytes:
+def create_backup(password: str, *, sections=None) -> bytes:
+    if sections is None:
+        sections = BACKUP_SECTIONS
+    if not sections or any(name not in BACKUP_SECTIONS for name in sections):
+        raise BackupError("请选择至少一项有效的备份内容。")
     try:
-        document = _configuration_document()
+        document = _configuration_document(sections)
     except SourceError:
         raise BackupError("无法读取数据库中已加密的配置，请检查当前服务的凭据加密密钥。") from None
     return seal_backup(document, password)
@@ -187,19 +209,42 @@ def _restore_channels(rows, credentials):
     return channels, created
 
 
+def _add_existing_references(model, records, aliases):
+    missing = {alias for alias in aliases if isinstance(alias, str) and alias} - records.keys()
+    records.update(model.objects.in_bulk(missing, field_name="alias"))
+
+
+@sensitive_variables()
+def _restore_associations(document):
+    credentials, credential_count = _restore_credentials(document["credentials"])
+    task_rows = [row for row in document["tasks"] if isinstance(row, dict)]
+    channel_rows = [row for row in document["channels"] if isinstance(row, dict)]
+    _add_existing_references(CredentialReference, credentials, (
+        row.get(field) for rows, fields in ((task_rows, REFERENCE_KINDS), (channel_rows, CHANNEL_REFERENCES))
+        for row in rows for field in fields
+    ))
+    channels, channel_count = _restore_channels(document["channels"], credentials)
+    _add_existing_references(WebhookChannel, channels, (
+        alias for row in task_rows if isinstance(row.get("channels"), list) for alias in row["channels"]
+    ))
+    task_count = restore_task_rows(document["tasks"], credentials, channels)
+    return credential_count, channel_count, task_count
+
+
 @transaction.atomic
 @sensitive_variables()
 def _restore_document(document):
+    version = document.get("format_version")
+    sections = LEGACY_SECTIONS if version == 1 else BACKUP_SECTIONS
     if (
-        set(document) != {"format_version", "credentials", "channels", "tasks"}
-        or type(document["format_version"]) is not int or document["format_version"] != FORMAT_VERSION
-        or any(not isinstance(document[group], list) for group in ("credentials", "channels", "tasks"))
+        type(version) is not int or version not in (1, FORMAT_VERSION)
+        or document.keys() != {"format_version", *sections}
+        or any(not isinstance(document[group], list) for group in sections)
     ):
         raise BackupError("备份配置格式或版本无效。")
-    credentials, credential_count = _restore_credentials(document["credentials"])
-    channels, channel_count = _restore_channels(document["channels"], credentials)
-    task_count = restore_task_rows(document["tasks"], credentials, channels)
-    return RestoreResult(credential_count, channel_count, task_count)
+    proxy_count = restore_proxy_rows(document.get("proxies", []))
+    provider_count = restore_provider_rows(document.get("llm_providers", []))
+    return RestoreResult(*_restore_associations(document), proxies=proxy_count, llm_providers=provider_count)
 
 
 @sensitive_variables()
