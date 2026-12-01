@@ -30,7 +30,9 @@ python -m pip install -e .
 
 ### 首次配置
 
-在运行目录生成 `.env`。已有部署继续使用原有密钥。命令在 `.env` 已存在时会保留该文件。
+在运行目录生成 `.env`。源码安装可用 `cp -n .env.example .env` 复制模板，再按注释生成并填写两个密钥。已有部署继续使用原有密钥。 [环境变量模板](.env.example)
+
+也可运行以下命令生成最小配置。`.env` 已存在时会保留原文件。
 
 ```bash
 (
@@ -75,6 +77,19 @@ source ./.env
 set +a
 release-sentinel monitor_worker
 ```
+
+#### 在后台运行
+
+初始化完成后，可从原运行目录用 [后台脚本](scripts/run-background.sh) 启停 Web 和 Worker。脚本读取当前目录的 `.env`，优先使用 `.venv` 中安装的 `release-sentinel`。需要 Bash、`flock` 和 `curl`。
+
+```bash
+bash scripts/run-background.sh start
+bash scripts/run-background.sh status
+tail -f .release-sentinel/web.log .release-sentinel/worker.log
+bash scripts/run-background.sh stop
+```
+
+默认使用内置 Web 服务，监听 `127.0.0.1:8000`。可通过 `SENTINEL_WEB_BIND` 改端口或监听地址。退出 SSH 后进程会继续运行。脚本会检查现有数据库和迁移状态，日志和进程记录放在当前目录的 `.release-sentinel/`。
 
 调试单个启用的任务时，先停止 worker，再同步执行一次检测。任务 ID 可从后台任务详情页的 URL 读取。该命令保存检测结果和新增待投递记录，投递由 worker 处理。
 
