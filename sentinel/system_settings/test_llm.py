@@ -73,6 +73,17 @@ class LLMClientTests(SimpleTestCase):
             self.assertNotIn("max_tokens", payload)
             self.assertFalse(payload["stream"])
 
+    def test_generation_rejects_responses_above_512_kib(self):
+        def handle(_request):
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "发布摘要"}}],
+                "extra": "x" * (512 * 1024),
+            })
+
+        with self.assertRaisesMessage(LLMError, "模型响应超出大小限制") as error:
+            self.send(handle)
+        self.assertEqual(error.exception.category, "invalid_response")
+
     def test_model_rejections_and_invalid_responses_are_single_safe_attempts(self):
         self.provider.output_token_parameter = "max_completion_tokens"
         for status, payload, category in (

@@ -18,6 +18,7 @@ from .models import LLMProvider, validate_llm_base_url
 
 
 MAX_REPLY_BYTES = 512 * 1024
+MAX_MODEL_LIST_BYTES = 4 * 1024 * 1024
 MAX_TEXT_CHARS = 32000
 
 
@@ -109,7 +110,7 @@ def _check_status(status):
 
 
 @sensitive_variables()
-async def _request(method, endpoint, *, proxy, api_key, timeout, **request_options):
+async def _request(method, endpoint, *, proxy, api_key, timeout, max_reply_bytes, **request_options):
     options = source_http_options(proxy)
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
     if api_key:
@@ -120,9 +121,9 @@ async def _request(method, endpoint, *, proxy, api_key, timeout, **request_optio
             body = bytearray()
             async with aclosing(response.aiter_bytes(chunk_size=8192)) as chunks:
                 async for chunk in chunks:
-                    body.extend(chunk)
-                    if len(body) > MAX_REPLY_BYTES:
+                    if len(body) + len(chunk) > max_reply_bytes:
                         raise LLMError("invalid_response", "模型响应超出大小限制。")
+                    body.extend(chunk)
     return body
 
 
@@ -158,7 +159,7 @@ def _safe_text(value, config):
 
 
 @sensitive_variables()
-def _read_response(method, endpoint, *, proxy, api_key, timeout, parse, **request_options):
+def _read_response(method, endpoint, *, proxy, api_key, timeout, max_reply_bytes, parse, **request_options):
     start = perf_counter()
     try:
         try:
@@ -167,7 +168,8 @@ def _read_response(method, endpoint, *, proxy, api_key, timeout, parse, **reques
             # Closing the loop does not wait for a canceled DNS lookup's executor thread.
             with closing(asyncio.new_event_loop()) as loop:
                 body = loop.run_until_complete(_request(
-                    method, endpoint, proxy=proxy, api_key=api_key, timeout=timeout, **request_options,
+                    method, endpoint, proxy=proxy, api_key=api_key, timeout=timeout,
+                    max_reply_bytes=max_reply_bytes, **request_options,
                 ))
         except (TimeoutError, httpx.TimeoutException):
             raise LLMError("timeout", "模型请求超时。") from None
@@ -196,7 +198,7 @@ def generate(config, *, system_message, user_message, timeout_seconds=None):
     }
     (text, model), elapsed = _read_response(
         "POST", config.endpoint, proxy=config.proxy, api_key=config.api_key, timeout=timeout,
-        parse=lambda body: _read_completion(body, config), json=payload,
+        max_reply_bytes=MAX_REPLY_BYTES, parse=lambda body: _read_completion(body, config), json=payload,
     )
     return Completion(text, model, elapsed)
 
@@ -226,7 +228,7 @@ def get_model_list(base_url, *, api_key, proxy, timeout_seconds):
     base = str(httpx.URL(base_url)).rstrip("/").removesuffix("/chat/completions")
     models, elapsed = _read_response(
         "GET", f"{base}/models", proxy=proxy, api_key=api_key, timeout=timeout_seconds,
-        parse=lambda body: _read_models(body, api_key, proxy),
+        max_reply_bytes=MAX_MODEL_LIST_BYTES, parse=lambda body: _read_models(body, api_key, proxy),
     )
     return ModelList(models, elapsed)
 

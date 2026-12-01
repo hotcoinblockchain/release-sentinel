@@ -7,7 +7,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 
 from sentinel.monitoring.credentials import encrypt_secret
 
-from .llm import MAX_REPLY_BYTES, LLMError
+from .llm import MAX_MODEL_LIST_BYTES, MAX_REPLY_BYTES, LLMError
 from .llm_discovery import discover_provider_models
 from .models import LLMProvider, ProxyServer
 
@@ -53,12 +53,31 @@ class ModelDiscoveryTransportTests(SimpleTestCase):
             self.assertEqual(transport.call_args.kwargs["timeout"], 20)
         self.assertEqual(len(requests), 3)
 
+    def test_discovers_large_catalog_with_model_metadata(self):
+        model_ids = tuple(f"vendor/model-{index:03d}" for index in range(437))
+        response = httpx.Response(200, json={
+            "data": [{"id": model_id, "description": "x" * 1900} for model_id in model_ids],
+        })
+        self.assertGreater(len(response.content), MAX_REPLY_BYTES)
+        with intercepted_client(lambda _: response):
+            self.assertEqual(discover_provider_models({"base_url": "https://models.example/v1"}).models, model_ids)
+
+    def test_catalog_limit_accepts_the_boundary_and_rejects_one_extra_byte(self):
+        prefix, suffix = b'{"data":[{"id":"sample","description":"', b'"}]}'
+        body = prefix + b"x" * (MAX_MODEL_LIST_BYTES - len(prefix) - len(suffix)) + suffix
+        payload = {"base_url": "https://models.example/v1"}
+        with intercepted_client(lambda _: httpx.Response(200, content=body)):
+            self.assertEqual(discover_provider_models(payload).models, ("sample",))
+        with intercepted_client(lambda _: httpx.Response(200, content=body + b" ")):
+            with self.assertRaisesMessage(LLMError, "模型响应超出大小限制") as error:
+                discover_provider_models(payload)
+        self.assertEqual(error.exception.category, "invalid_response")
+
     def test_distinguishes_empty_invalid_and_rejected_lists_without_exposing_bodies(self):
         payload = {"base_url": "https://models.example/v1", "api_key": "very-secret-token"}
         cases = (
             (httpx.Response(401, text="upstream private error"), "authorization"),
             (httpx.Response(200, json={"data": "upstream private error"}), "invalid_response"),
-            (httpx.Response(200, content=b"x" * (MAX_REPLY_BYTES + 1)), "invalid_response"),
         )
         with intercepted_client(lambda _: httpx.Response(200, json={"data": []})):
             self.assertEqual(discover_provider_models(payload).models, ())

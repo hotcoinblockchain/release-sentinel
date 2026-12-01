@@ -267,7 +267,7 @@ api -X POST "$BASE/llm-providers/$provider_id/models/" \
 
 成功返回 `200` 与 `{"ok":true,"models":[{"id":"model-a"}],"elapsed_ms":120}`。无可选项时 `models` 为空数组。无效连接参数返回 `400`，管理 API Key 无效返回 `401`，权限不足返回 `403`。上游认证失败、接口不支持或响应格式无效返回 `502`，上游超时返回 `504`。两种上游错误都返回 `ok: false`、`category`、`message` 和 `elapsed_ms`。
 
-查询请求使用 OpenAI-compatible `GET /models`，保留 Base URL 的路径前缀。若地址以 `/chat/completions` 结尾，会查询同一前缀下的 `/models`。返回的可用 ID 会去重并稳定排序。列表查询只读连接和模型数据。选中的模型是否支持摘要使用的 Chat Completions，由显式「测试模型」验证。
+查询请求使用 OpenAI-compatible `GET /models`，保留 Base URL 的路径前缀。若地址以 `/chat/completions` 结尾，会查询同一前缀下的 `/models`。模型列表的响应体上限为解压后的 4 MiB。返回的可用 ID 会去重并稳定排序。列表查询只读连接和模型数据。选中的模型是否支持摘要使用的 Chat Completions，由显式「测试模型」验证。
 
 ### 配置任务的摘要开关
 
