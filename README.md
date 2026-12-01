@@ -494,6 +494,7 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 | `SENTINEL_DEBUG` | `1` | 本地开发调试模式。 |
 | `SENTINEL_SECRET_KEY` | 开发用内置值 | 设置 `SENTINEL_DEBUG=0` 时必填。 |
 | `SENTINEL_ALLOWED_HOSTS` | `127.0.0.1,localhost,[::1]` | 允许的 Django 主机名，以逗号分隔。 |
+| `SENTINEL_CSRF_TRUSTED_ORIGINS` | 空 | HTTPS 在反向代理终止时允许提交表单的浏览器端来源，以逗号分隔。填写带协议的来源，例如 `https://release-sentinel.example.com`，自定义端口也要包含在内。 |
 | `SENTINEL_GITHUB_MAX_PAGES` | `100` | GitHub 每种分页检测的页数上限。 |
 | `SENTINEL_GITHUB_MIN_REQUEST_INTERVAL` | `1.0` | GitHub 请求的全局最小间隔，单位为秒。 |
 | `SENTINEL_GITHUB_TIMEOUT` | `10.0` | GitHub 请求的 HTTPX 超时，单位为秒。 |

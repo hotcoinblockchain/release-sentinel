@@ -28,6 +28,9 @@ CREDENTIAL_KEY = os.environ.get("SENTINEL_CREDENTIAL_KEY", "")
 
 ALLOWED_HOSTS = os.environ.get("SENTINEL_ALLOWED_HOSTS", "127.0.0.1,localhost,[::1]").split(",")
 ALLOWED_HOSTS = [host.strip() for host in ALLOWED_HOSTS if host.strip()]
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in os.environ.get("SENTINEL_CSRF_TRUSTED_ORIGINS", "").split(",") if origin.strip()
+]
 INSTALLED_APPS = [
     "unfold.apps.BasicAppConfig",
     "sentinel.admin_site.ReleaseSentinelAdminConfig",
