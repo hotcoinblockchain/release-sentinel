@@ -2,7 +2,10 @@ import json
 from dataclasses import dataclass
 from uuid import UUID
 
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+
+from sentinel.system_settings.models import LLMProvider
 
 from .configuration import GITHUB_RELEASE_NOTIFICATION_FIELDS, save_task_configuration
 from .models import CredentialReference, Detection, MonitorTask, WebhookChannel
@@ -33,7 +36,7 @@ TARGET_FIELDS = {
 }
 TASK_FIELDS = {
     "config_id", "name", "software_group", "source", "interval_minutes", "failure_alerts_enabled",
-    "failure_threshold", "target", "detections", "channels", "proxy",
+    "failure_threshold", "target", "detections", "channels", "proxy", "release_summary",
 }
 CREDENTIAL_FIELDS = {
     "token_credential": "token_env",
@@ -80,6 +83,47 @@ DETECTION_RULES = {
 
 class TaskConfigError(ValueError):
     pass
+
+
+class ReleaseSummaryConfigError(TaskConfigError):
+    def __init__(self, field, message):
+        self.field = field
+        super().__init__(message)
+
+
+def release_summary_settings(task):
+    return {
+        "enabled": task.release_summary_enabled,
+        "provider": task.release_summary_provider.alias if task.release_summary_provider_id else None,
+    }
+
+
+def release_summary_fields(value, *, original=None):
+    if not isinstance(value, dict):
+        raise ReleaseSummaryConfigError("release_summary", "摘要配置必须为 JSON 对象。")
+    if unknown := value.keys() - {"enabled", "provider"}:
+        name = sorted(unknown)[0]
+        raise ReleaseSummaryConfigError(f"release_summary.{name}", "不支持的摘要配置字段。")
+    enabled = value.get("enabled", original.release_summary_enabled if original is not None else False)
+    if type(enabled) is not bool:
+        raise ReleaseSummaryConfigError("release_summary.enabled", "必须为布尔值。")
+    provider = value.get("provider")
+    provider_id = None
+    if "provider" not in value and original is not None:
+        provider_id = original.release_summary_provider_id
+    elif provider is not None:
+        alias_field = LLMProvider._meta.get_field("alias")
+        if not isinstance(provider, str) or not provider:
+            raise ReleaseSummaryConfigError("release_summary.provider", "必须为有效的接入别名或 null。")
+        try:
+            alias_field.run_validators(provider)
+        except ValidationError:
+            raise ReleaseSummaryConfigError("release_summary.provider", "必须为有效的接入别名或 null。") from None
+        try:
+            provider_id = LLMProvider.objects.values_list("pk", flat=True).get(alias=provider)
+        except (LLMProvider.DoesNotExist, LLMProvider.MultipleObjectsReturned):
+            raise ReleaseSummaryConfigError("release_summary.provider", "LLM 接入别名不存在或不唯一。") from None
+    return {"release_summary_enabled": enabled, "release_summary_provider": provider_id}
 
 
 @dataclass(frozen=True)
@@ -130,17 +174,20 @@ def _export_task(task):
     aliases = sorted(channel.alias for channel in task.channels.all())
     if not all(aliases):
         raise TaskConfigError("选中任务绑定的通道缺少别名。")
-    return {
+    config = {
         "config_id": str(task.config_id), "name": task.name, "software_group": task.software_group,
         "source": task.source, "interval_minutes": task.interval_minutes, "target": target,
         "detections": rules, "channels": aliases, "proxy": task.proxy.alias if task.proxy_id else None,
         "failure_alerts_enabled": task.failure_alerts_enabled, "failure_threshold": task.failure_threshold,
     }
+    if task.release_summary_enabled or task.release_summary_provider_id:
+        config["release_summary"] = release_summary_settings(task)
+    return config
 
 
 def export_task_configs(queryset):
     tasks = list(
-        queryset.select_related(*CREDENTIAL_FIELDS, "proxy")
+        queryset.select_related(*CREDENTIAL_FIELDS, "proxy", "release_summary_provider")
         .prefetch_related("detections", "channels")[:MAX_TASKS + 1]
     )
     if not tasks:
@@ -172,6 +219,18 @@ def _reject_json_constant(value):
     raise TaskConfigError("JSON 包含不支持的数值。")
 
 
+def decode_json(raw):
+    try:
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
+        # Escaped lone surrogates cannot be stored as UTF-8 by SQLite.
+        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return data
+    except TaskConfigError:
+        raise
+    except (ValueError, RecursionError):
+        raise TaskConfigError("配置必须是有效的 UTF-8 JSON。") from None
+
+
 def parse_task_configs(raw):
     if not isinstance(raw, (str, bytes)):
         raise TaskConfigError("请选择 UTF-8 JSON 文件或粘贴 JSON。")
@@ -180,9 +239,7 @@ def parse_task_configs(raw):
             raw = raw.encode("utf-8")
         if len(raw) > MAX_BYTES:
             raise TaskConfigError(f"配置文件超过 {MAX_BYTES // 1024} KiB。")
-        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs, parse_constant=_reject_json_constant)
-        # JSON escapes can encode lone surrogates that SQLite cannot store as UTF-8.
-        json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        data = decode_json(raw)
     except TaskConfigError:
         raise
     except (ValueError, RecursionError):
@@ -287,6 +344,7 @@ def _prepare_task(row, form_class):
         values[key] = value
     values.update(_target_data(row.get("target"), source))
     values.update(_detection_data(row.get("detections"), source))
+    values.update(release_summary_fields(row.get("release_summary", {})))
     channels = _channels(row.get("channels", []))
     try:
         proxy = proxy_for_alias(row.get("proxy"))

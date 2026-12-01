@@ -16,7 +16,7 @@ class Command(BaseCommand):
     def handle(self, *args, task_id, **options):
         try:
             with executor_lock():
-                task = MonitorTask.objects.filter(pk=task_id).only("enabled").first()
+                task = MonitorTask.objects.filter(pk=task_id, deleted_at__isnull=True).only("enabled").first()
                 if task is None:
                     raise CommandError(f"Monitor task {task_id} does not exist.")
                 if not task.enabled:

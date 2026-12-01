@@ -8,7 +8,7 @@ from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import Delivery, DeliveryCooldown, QueueRecord, UpdateEvent, WebhookChannel
+from .models import Delivery, DeliveryCooldown, QueueRecord, ReleaseSummary, UpdateEvent, WebhookChannel
 from .notifiers import Outcome, post_notification, resolve_target
 from .source_errors import SourceError
 
@@ -61,6 +61,7 @@ def retry_failed(delivery_ids, *, batch_id=None) -> int:
         pk__in=delivery_ids,
         status=Delivery.Status.FAILED,
         channel__target_revision=F("target_revision"),
+        event__detection__task__deleted_at__isnull=True,
     )
     selected = list(candidates.values_list("pk", "manual_retries", "channel__name", "event__detection__task_id"))
     if not selected:
@@ -98,6 +99,7 @@ def _active_delivery(delivery):
     return Delivery.objects.filter(
         pk=delivery.pk, status__in=ACTIVE_STATUSES, manual_retries=delivery.manual_retries,
         cycle_attempts=delivery.cycle_attempts,
+        event__detection__task__deleted_at__isnull=True,
     )
 
 
@@ -112,11 +114,15 @@ def _track_explicit_delivery(delivery):
     return delivery.event_id is None or delivery.manual_retries > 0
 
 
+@transaction.atomic
 def _start_queue_attempt(delivery):
+    if not _active_delivery(delivery).exists():
+        return False
     if _track_explicit_delivery(delivery):
         _active_queue_records(delivery).update(
             status=QueueRecord.Status.RUNNING, started_at=Coalesce("started_at", timezone.now()), result="", error="",
         )
+    return True
 
 
 def process_due(client: httpx.Client, limit: int) -> int:
@@ -131,6 +137,9 @@ def process_due(client: httpx.Client, limit: int) -> int:
         Q(channel__enabled=True) | Q(allow_disabled=True),
         status__in=ACTIVE_STATUSES,
         next_attempt_at__lte=timezone.now(),
+        event__detection__task__deleted_at__isnull=True,
+    ).exclude(
+        event__release_summary__status__in=(ReleaseSummary.Status.PENDING, ReleaseSummary.Status.RUNNING),
     ).annotate(
         unresolved_fault=Exists(unresolved_fault),
     ).exclude(
@@ -158,7 +167,8 @@ def _deliver(client: httpx.Client, delivery: Delivery) -> bool:
     try:
         target = resolve_target(delivery.channel)
     except SourceError as error:
-        _start_queue_attempt(delivery)
+        if not _start_queue_attempt(delivery):
+            return False
         _record_outcome(delivery, Outcome(None, f"{error.category}: {error}"))
         return True
 
@@ -180,7 +190,8 @@ def _deliver(client: httpx.Client, delivery: Delivery) -> bool:
                 "incident_active": delivery.event.detection.incident_id == delivery.event.incident_id,
             },
         }
-    _start_queue_attempt(delivery)
+    if not _start_queue_attempt(delivery):
+        return False
     result = post_notification(client, target, payload, now)
     _record_outcome(delivery, result, target.cooldown_key)
     return True

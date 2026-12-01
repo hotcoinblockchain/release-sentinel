@@ -4,10 +4,12 @@ from unittest.mock import patch
 
 import httpx
 from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from ..github import ACCEPT, API_VERSION, GitHubClient, GitHubError, rate_limit_until
 from ..http_cache import cache_key
 from ..models import Detection, MonitorTask, RequestCache
+from ..sources import SourceClient
 
 
 def commit(sha):
@@ -141,6 +143,71 @@ class GitHubClientTests(TestCase):
         restarted, calls = self.make_client(httpx.Response(304))
         self.assertEqual(restarted.scan(self.task, self.release), result)
         self.assertEqual(calls[0].headers["If-None-Match"], '"with-notes"')
+
+    def test_summary_body_is_bounded_separately_and_list_cache_keeps_only_the_excerpt(self):
+        from sentinel.system_settings.models import LLMProvider
+
+        self.task.release_summary_enabled = True
+        self.task.release_summary_provider = LLMProvider(pk=1, max_input_chars=350)
+        notes = "a" * 270 + "\nFull notes beyond the notification excerpt. " + "b" * 300
+        github, calls = self.make_client(
+            httpx.Response(200, json=[{**release(5), "body": notes}], headers={"ETag": '"with-notes"'}),
+            httpx.Response(200, json=[{**release(5), "body": notes}], headers={"ETag": '"with-notes"'}),
+            httpx.Response(200, json=[{**release(6), "body": notes}], headers={"ETag": '"updated-notes"'}),
+            httpx.Response(304),
+        )
+        baseline = github.scan(self.task, self.release, capture_release_summary=True)
+        self.assertNotIn("_summary_body", baseline[0])
+        self.release.initialized_at = timezone.now()
+        connection = github.scan(self.task, self.release)
+        self.assertNotIn("_summary_body", connection[0])
+
+        live = github.scan(self.task, self.release, capture_release_summary=True)
+        self.assertTrue(live.has_fresh_response)
+        self.assertEqual(live[0]["release_notes"], notes[:256] + "…")
+        self.assertEqual(live[0]["_summary_body"], notes[:350])
+        self.assertTrue(live[0]["_summary_body_truncated"])
+        self.assertEqual(RequestCache.objects.get().payload, [{
+            key: value for key, value in live[0].items() if not key.startswith("_summary_")
+        }])
+
+        cached = github.scan(self.task, self.release, capture_release_summary=True)
+        self.assertEqual(calls[-1].headers["If-None-Match"], '"updated-notes"')
+        self.assertFalse(cached.has_fresh_response)
+        self.assertTrue(cached[0]["_summary_from_cache"])
+        self.assertNotIn("_summary_body", cached[0])
+
+    def test_summary_fallback_fetches_exact_id_with_scoped_validators(self):
+        self.task.token_env = "TEST_SENTINEL_GITHUB_TOKEN"
+        notes = "notes " * 85
+        github, calls = self.make_client(
+            httpx.Response(200, json={"id": 7, "body": notes}, headers={"ETag": '"with-body"'}),
+            httpx.Response(304),
+            httpx.Response(200, json={"id": 17, "body": "Wrong ID"}),
+        )
+        source = SourceClient(github.client)
+        source.github = github
+        with patch.dict(os.environ, {self.task.token_env: "token-one"}):
+            args = {"max_chars": 300, "timeout_seconds": 5}
+            self.assertEqual(source.release_summary_body(self.task, 7, **args), (notes[:300], True))
+            self.assertEqual(source.release_summary_body(self.task, 7, **args), (notes[:300], True))
+        with patch.dict(os.environ, {self.task.token_env: "token-two"}):
+            with self.assertRaises(GitHubError) as raised:
+                source.release_summary_body(self.task, 7, **args)
+        self.assertEqual(raised.exception.category, "parse")
+        self.assertEqual({str(call.url) for call in calls}, {"https://api.github.com/repos/team/project/releases/7"})
+        self.assertEqual(calls[0].headers["Authorization"], "Bearer token-one")
+        self.assertEqual(calls[1].headers["If-None-Match"], '"with-body"')
+        self.assertEqual(calls[2].headers["Authorization"], "Bearer token-two")
+        self.assertNotIn("If-None-Match", calls[2].headers)
+        self.assertLessEqual(calls[0].extensions["timeout"]["read"], 5)
+
+    def test_summary_fallback_checks_its_budget_before_requesting(self):
+        github, calls = self.make_client(monotonic=lambda: 1)
+        with self.assertRaises(GitHubError) as raised:
+            github.release_summary_body(self.task, 7, max_chars=300, timeout_seconds=0)
+        self.assertEqual(raised.exception.category, "network")
+        self.assertEqual(calls, [])
 
     def test_cache_isolated_when_token_or_scope_changes(self):
         self.task.token_env = "TEST_SENTINEL_GITHUB_TOKEN"

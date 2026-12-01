@@ -1,6 +1,7 @@
 import time
 from datetime import datetime, timedelta
 from functools import partial
+from threading import Lock
 from urllib.parse import quote
 
 import httpx
@@ -23,6 +24,12 @@ API_VERSION = "2026-03-10"
 ACCEPT = "application/vnd.github+json"
 USER_AGENT = "release-sentinel/0.1"
 PAGE_SIZE = 100
+
+
+class ReleaseScan(list):
+    def __init__(self):
+        super().__init__()
+        self.has_fresh_response = False
 
 
 def rate_limit_until() -> datetime | None:
@@ -74,6 +81,30 @@ def _release_record(record, cached):
         "upstream_at": _date(record.get("upstream_at" if cached else "published_at")),
         "release_notes": release_notes_excerpt(record.get("release_notes" if cached else "body")),
     }
+
+
+def _summary_body(value, max_chars):
+    if value is None:
+        return "", False
+    if not isinstance(value, str):
+        raise ValueError("Invalid release body")
+    body = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    bounded = body[:max_chars].encode("utf-8", errors="replace").decode("utf-8")
+    return bounded, len(body) > max_chars
+
+
+def _release_detail_body(payload, *, cached, release_id, max_chars):
+    record = _object(payload)
+    if cached:
+        if not isinstance(record.get("body"), str) or type(record.get("input_truncated")) is not bool:
+            raise ValueError("Invalid cached release body")
+        if len(record["body"]) > max_chars:
+            raise ValueError("Cached release body exceeds its limit")
+        return record
+    if type(record.get("id")) is not int or record["id"] != release_id or "body" not in record:
+        raise ValueError("Invalid release detail")
+    body, truncated = _summary_body(record["body"], max_chars)
+    return {"body": body, "input_truncated": truncated}
 
 
 def _tag_record(record, cached):
@@ -140,18 +171,17 @@ class GitHubClient:
         self.sleep = sleep
         self.monotonic = monotonic
         self.last_started = None
+        self._request_start_lock = Lock()
 
-    def scan(self, task, detection, *, http=None):
+    def scan(self, task, detection, *, http=None, capture_release_summary=False):
         http = self.client if http is None else http
         self._check_rate_limit(skipped=True)
         token, identity = _credentials(task)
-        owner = quote(task.owner, safe="")
-        repo = quote(task.repo, safe="")
-        root = f"https://{API_HOST}/repos/{owner}/{repo}"
+        root = self._repository_url(task)
         kind = detection.kind
         if kind == Detection.Kind.COMMIT:
             ref = quote(f"heads/{detection.rules['branch']}", safe="")
-            payload, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity, http)
+            payload, _, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity, http)
             return payload
 
         endpoint = "releases" if kind == Detection.Kind.RELEASE else "tags"
@@ -159,13 +189,19 @@ class GitHubClient:
         url = f"{root}/{endpoint}?per_page={PAGE_SIZE}"
         visited_urls = set()
         seen = set()
-        records = []
+        records = ReleaseScan() if kind == Detection.Kind.RELEASE else []
+        max_chars = None
+        if (
+            kind == Detection.Kind.RELEASE and capture_release_summary and detection.initialized_at is not None
+            and task.release_summary_enabled and task.release_summary_provider_id is not None
+        ):
+            max_chars = task.release_summary_provider.max_input_chars
         for page_number in range(1, settings.GITHUB_MAX_PAGES + 1):
             if url in visited_urls:
                 raise GitHubError("pagination", "GitHub list scan incomplete: repeated page URL")
             visited_urls.add(url)
             try:
-                page, url = self._fetch(httpx.URL(url), kind, token, identity, http)
+                page, url, fresh = self._fetch(httpx.URL(url), kind, token, identity, http, max_chars=max_chars)
             except GitHubError as exc:
                 raise GitHubError(
                     exc.category,
@@ -173,6 +209,8 @@ class GitHubClient:
                     exc.retry_at,
                     skipped=exc.skipped,
                 ) from exc
+            if kind == Detection.Kind.RELEASE and fresh:
+                records.has_fresh_response = True
             for record in page:
                 key = record[identifier]
                 if key in seen:
@@ -183,39 +221,94 @@ class GitHubClient:
                 return records
         raise GitHubError("pagination", f"GitHub list scan incomplete: more than {settings.GITHUB_MAX_PAGES} pages")
 
-    def _fetch(self, url, kind, token, identity, http):
+    @staticmethod
+    def _repository_url(task):
+        owner = quote(task.owner, safe="")
+        repo = quote(task.repo, safe="")
+        return f"https://{API_HOST}/repos/{owner}/{repo}"
+
+    def release_summary_body(self, task, release_id, *, max_chars, timeout_seconds=None, http=None):
+        if type(release_id) is not int or release_id <= 0:
+            raise GitHubError("configuration", "GitHub release identifier is invalid")
+        deadline = self.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        self._check_rate_limit(skipped=True)
+        token, identity = _credentials(task)
+        url = httpx.URL(f"{self._repository_url(task)}/releases/{release_id}")
+        key = cache_key([str(url), ACCEPT, API_VERSION, identity, "release-summary-body-v1", max_chars])
+        result, _ = fetch_cached(
+            url, key,
+            request=partial(self._request, self.client if http is None else http, url, token, deadline=deadline),
+            parse=partial(_release_detail_body, release_id=release_id, max_chars=max_chars),
+            source="GitHub release details",
+            now=self.now,
+        )
+        return result["body"], result["input_truncated"]
+
+    def _fetch(self, url, kind, token, identity, http, *, max_chars=None):
         paginated = kind != Detection.Kind.COMMIT
         cache_identity = [str(url), ACCEPT, API_VERSION, identity]
         if kind == Detection.Kind.RELEASE:
             cache_identity.append("release-notes-v1")
-        return fetch_cached(
+        fresh = False
+        summary_inputs = {}
+
+        def parse(payload, *, cached):
+            nonlocal fresh
+            parsed = _parse_payload(kind, payload, cached=cached)
+            fresh = not cached
+            if max_chars is not None and fresh:
+                for raw, record in zip(payload, parsed):
+                    value = raw.get("body")
+                    if "body" in raw and not record["draft"] and (isinstance(value, str) or value is None):
+                        summary_inputs[record["id"]] = _summary_body(value, max_chars)
+            return parsed
+
+        payload, next_url = fetch_cached(
             url, cache_key(cache_identity),
             request=partial(self._request, http, url, token),
-            parse=partial(_parse_payload, kind),
+            parse=parse,
             source="GitHub",
             now=self.now,
             next_page=_response_next if paginated else None,
             validate_next=_next_page_url if paginated else None,
             page_size=PAGE_SIZE,
         )
+        # Keep the conditional list cache in its existing excerpt-only format.
+        if max_chars is not None:
+            for record in payload:
+                if not fresh:
+                    record["_summary_from_cache"] = True
+                elif record["id"] in summary_inputs:
+                    record["_summary_body"], record["_summary_body_truncated"] = summary_inputs[record["id"]]
+        return payload, next_url, fresh
 
     def _check_rate_limit(self, *, skipped=False):
         blocked_until = rate_limit_until()
         if blocked_until and blocked_until > self.now():
             raise GitHubError("rate_limit", "GitHub requests are deferred by a rate limit", blocked_until, skipped=skipped)
 
-    def _request(self, http, url, token, conditional):
+    def _request(self, http, url, token, conditional, *, deadline=None):
         self._check_rate_limit()
-        if self.last_started is not None:
-            wait = settings.GITHUB_MIN_REQUEST_INTERVAL - (self.monotonic() - self.last_started)
-            if wait > 0:
-                self.sleep(wait)
         headers = {"User-Agent": USER_AGENT, "Accept": ACCEPT, "X-GitHub-Api-Version": API_VERSION, **conditional}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        self.last_started = self.monotonic()
+        # Coordinate request starts with the executor's background release-detail lookup.
+        with self._request_start_lock:
+            now = self.monotonic()
+            wait = 0 if self.last_started is None else max(0, self.last_started + settings.GITHUB_MIN_REQUEST_INTERVAL - now)
+            if deadline is not None and now + wait >= deadline:
+                raise GitHubError("network", "GitHub release details request timed out")
+            if wait:
+                self.sleep(wait)
+            self.last_started = self.monotonic()
+        timeout = settings.GITHUB_TIMEOUT
+        if deadline is not None:
+            remaining = deadline - self.monotonic()
+            if remaining <= 0:
+                raise GitHubError("network", "GitHub release details request timed out")
+            timeout = min(timeout, remaining)
         try:
-            response = http.get(url, headers=headers, timeout=settings.GITHUB_TIMEOUT, follow_redirects=False)
+            response = http.get(url, headers=headers, timeout=timeout, follow_redirects=False)
         except httpx.ProxyError:
             raise GitHubError("proxy", PROXY_CONNECTION_ERROR) from None
         except httpx.TimeoutException as exc:
@@ -223,6 +316,8 @@ class GitHubClient:
         except httpx.RequestError as exc:
             raise GitHubError("network", "GitHub connection failed") from exc
         self._check_status(response)
+        if deadline is not None and self.monotonic() >= deadline:
+            raise GitHubError("network", "GitHub release details request timed out")
         return response
 
     def _check_status(self, response):

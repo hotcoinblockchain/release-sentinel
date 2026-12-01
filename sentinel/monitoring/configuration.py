@@ -6,9 +6,9 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from .delivery import cancel_deliveries
-from .models import CredentialReference, Delivery, Detection, MonitorTask, UpdateEvent, WebhookChannel
+from .models import CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, UpdateEvent, WebhookChannel
 from .registry_config import DEFAULT_NPM_REGISTRY, REGISTRY_SOURCES, REGISTRY_TARGET_FIELDS, normalize_registry_rules
-from .task_queue import CHECK, CONNECTION_TEST, enqueue_tasks, sync_paused_check
+from .task_queue import CHECK, CONNECTION_TEST, active_task_queue, enqueue_tasks, sync_paused_check
 
 
 TASK_FIELDS = (
@@ -16,6 +16,7 @@ TASK_FIELDS = (
     "gitlab_api_url", "gitlab_project", "git_remote_url", "web_url", "git_auth", "git_username_env",
     "ssh_key_env", "token_env", "auth_scope", "token_credential", "git_username_credential",
     "ssh_key_credential", "failure_alerts_enabled", "failure_threshold", "proxy", *REGISTRY_TARGET_FIELDS,
+    "release_summary_enabled", "release_summary_provider",
 )
 ALERT_FIELDS = ("alert_failure_count", "first_failed_at", "incident_id")
 BASELINE_FIELDS = ("generation", "initialized_at", "last_value", "last_checked_at",
@@ -143,7 +144,7 @@ def save_task_configuration(task, rules):
         )
         return
 
-    current = MonitorTask.objects.get(pk=task.pk)
+    current = MonitorTask.objects.get(pk=task.pk, deleted_at__isnull=True)
     previous_preview_source = current.uses_version_detection
     items = {item.kind: item for item in current.detections.all()}
     source_changed = source_scope(current) != source_scope(task)
@@ -154,6 +155,13 @@ def save_task_configuration(task, rules):
     alert_change = alert_toggle or current.failure_threshold != task.failure_threshold
     connection_changed = source_changed or auth_changed or proxy_changed
     reschedule = connection_changed or eligibility_changed or current.interval_minutes != task.interval_minutes
+    if current.release_summary_enabled and (
+        not task.release_summary_enabled or current.release_summary_provider_id != task.release_summary_provider_id
+        or source_changed or Detection.Kind.RELEASE not in rules
+    ):
+        from .release_summaries import cancel_task_summaries
+
+        cancel_task_summaries(task.pk, "任务的 AI 摘要配置已变更。")
     canceled_ids = []
     for kind in Detection.Kind:
         item = items.get(kind)
@@ -226,8 +234,46 @@ def save_task_configuration(task, rules):
 
 
 @transaction.atomic
+def delete_monitor_task(task_id):
+    task = MonitorTask.objects.select_for_update().filter(pk=task_id).first()
+    if task is None:
+        return "not_found"
+    if task.deleted_at is not None:
+        return "unchanged"
+
+    now = timezone.now()
+    task.deleted_at = now
+    task.enabled = False
+    task.status = MonitorTask.Status.PAUSED
+    task.check_requested_at = None
+    task.connection_requested_at = None
+    task.schedule_revision += 1
+    task.request_revision += 1
+    task.connection_request_revision += 1
+    task.save(update_fields=(
+        "deleted_at", "enabled", "status", "check_requested_at", "connection_requested_at",
+        "schedule_revision", "request_revision", "connection_request_revision", "updated_at",
+    ))
+    task.detections.update(revision=F("revision") + 1)
+    reason = "监控任务已删除。"
+    from .release_summaries import cancel_task_summaries
+
+    cancel_task_summaries(task.pk, reason)
+    active_task_queue(task=task, kind__in=(CHECK, CONNECTION_TEST)).update(
+        status=QueueRecord.Status.CANCELED, finished_at=now, result="", error=reason,
+    )
+    cancel_deliveries(
+        Delivery.objects.filter(
+            event__detection__task=task, status__in=(Delivery.Status.PENDING, Delivery.Status.RETRY),
+        ),
+        reason,
+    )
+    return "deleted"
+
+
+@transaction.atomic
 def set_tasks_enabled(task_ids, enabled):
-    tasks = list(MonitorTask.objects.filter(pk__in=task_ids).exclude(enabled=enabled))
+    tasks = list(MonitorTask.objects.filter(pk__in=task_ids, deleted_at__isnull=True).exclude(enabled=enabled))
     now = timezone.now()
     for task in tasks:
         task.detections.update(revision=F("revision") + 1)
@@ -242,14 +288,14 @@ def set_tasks_enabled(task_ids, enabled):
 
 def queue_checks(task_ids, *, batch_id=None):
     return enqueue_tasks(
-        MonitorTask.objects.filter(pk__in=task_ids, enabled=True),
+        MonitorTask.objects.filter(pk__in=task_ids, enabled=True, deleted_at__isnull=True),
         CHECK, "check_requested_at", "request_revision", batch_id=batch_id,
     )
 
 
 def queue_connection_tests(task_ids, *, batch_id=None):
     return enqueue_tasks(
-        MonitorTask.objects.filter(pk__in=task_ids),
+        MonitorTask.objects.filter(pk__in=task_ids, deleted_at__isnull=True),
         CONNECTION_TEST, "connection_requested_at", "connection_request_revision", batch_id=batch_id,
     )
 
@@ -257,7 +303,7 @@ def queue_connection_tests(task_ids, *, batch_id=None):
 @transaction.atomic
 def rebaseline_detections(detection_ids):
     selected = defaultdict(list)
-    for item in Detection.objects.filter(pk__in=detection_ids):
+    for item in Detection.objects.filter(pk__in=detection_ids, task__deleted_at__isnull=True):
         selected[item.task_id].append(item)
 
     for task_id, items in selected.items():
@@ -376,7 +422,7 @@ def save_credential_configuration(reference, *, preserve_material=False):
         if existing.env_name != reference.env_name:
             targets_using_reference(reference.pk).update(target_revision=F("target_revision") + 1)
         if credential_material(existing) != credential_material(reference):
-            tasks = tasks_using_reference(reference.pk)
+            tasks = tasks_using_reference(reference.pk).filter(deleted_at__isnull=True)
             Detection.objects.filter(task__in=tasks).update(revision=F("revision") + 1)
             tasks.update(
                 schedule_revision=F("schedule_revision") + 1, next_check_at=timezone.now(),

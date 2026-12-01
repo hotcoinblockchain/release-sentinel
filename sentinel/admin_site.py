@@ -51,10 +51,11 @@ class ReleaseSentinelAdminSite(UnfoldAdminSite):
         from django.contrib.auth import get_user_model
         from django.contrib.auth.models import Group
 
+        from .management_api.models import APIKey
         from .monitoring.models import CredentialReference, Delivery, MonitorTask, QueueRecord, UpdateEvent, WebhookChannel
         from .monitoring.ops_overview import can_view_overview
         from .system_settings.admin import can_view_backup_tab, can_view_log_retention_tab
-        from .system_settings.models import ProxyServer
+        from .system_settings.models import LLMProvider, ProxyServer
 
         def item(title, icon, url_name):
             return {"title": title, "icon": icon, "link": reverse(f"{self.name}:{url_name}")}
@@ -91,7 +92,9 @@ class ReleaseSentinelAdminSite(UnfoldAdminSite):
             )),
             ("系统设置", (
                 model_item("代理管理", "lan", ProxyServer),
+                model_item("LLM 接入", "psychology", LLMProvider),
                 model_item("访问凭据", "key", CredentialReference),
+                model_item("API 管理", "api", APIKey),
                 account, maintenance, item(ABOUT_TITLE, "info", "system_settings_about"),
             )),
         ):

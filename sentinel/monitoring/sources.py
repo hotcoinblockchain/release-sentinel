@@ -61,17 +61,22 @@ class SourceClient:
         self.github = GitHubClient(http)
 
     @contextmanager
-    def for_task(self, task):
+    def for_task(self, task, *, capture_release_summary=False):
         with ExitStack() as resources:
             try:
-                source = self._task_source(task, resources)
+                source = self._task_source(task, resources, capture_release_summary=capture_release_summary)
             except SourceError as error:
                 source = _TaskSource(error=error)
             except ImportError:
                 source = _TaskSource(error=SourceError("configuration", SOCKS_DEPENDENCY_ERROR))
             yield source
 
-    def _task_source(self, task, resources):
+    def _task_http(self, proxy, resources):
+        if proxy is None and self.http is not None:
+            return self.http
+        return resources.enter_context(httpx.Client(**source_http_options(proxy)))
+
+    def _task_source(self, task, resources, *, capture_release_summary):
         proxy = get_proxy_config(task)
         if task.source == MonitorTask.Source.GIT:
             return _TaskSource(GitRemoteClient(proxy=proxy).scan)
@@ -79,11 +84,9 @@ class SourceClient:
             web = WebSourceClient(http_options=source_http_options(proxy))
             return _TaskSource(web.scan, web.preview)
 
-        http = self.http if proxy is None else None
-        if http is None:
-            http = resources.enter_context(httpx.Client(**source_http_options(proxy)))
+        http = self._task_http(proxy, resources)
         if task.source == MonitorTask.Source.GITHUB:
-            return _TaskSource(partial(self.github.scan, http=http))
+            return _TaskSource(partial(self.github.scan, http=http, capture_release_summary=capture_release_summary))
         if task.source == MonitorTask.Source.GITLAB:
             return _TaskSource(GitLabClient(http).scan)
         if client := REGISTRY_CLIENTS.get(task.source):
@@ -99,8 +102,18 @@ class SourceClient:
         with self.for_task(task) as source:
             return source.preview(task, detection)
 
+    def release_summary_body(self, task, release_id, *, max_chars, timeout_seconds=None):
+        with ExitStack() as resources:
+            try:
+                http = self._task_http(get_proxy_config(task), resources)
+            except ImportError:
+                raise SourceError("configuration", SOCKS_DEPENDENCY_ERROR) from None
+            return self.github.release_summary_body(
+                task, release_id, max_chars=max_chars, timeout_seconds=timeout_seconds, http=http,
+            )
 
-def task_source(collector, task):
+
+def task_source(collector, task, *, capture_release_summary=False):
     if isinstance(collector, SourceClient):
-        return collector.for_task(task)
+        return collector.for_task(task, capture_release_summary=capture_release_summary)
     return nullcontext(collector)

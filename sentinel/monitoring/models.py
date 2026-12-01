@@ -185,6 +185,11 @@ class MonitorTask(models.Model):
         "连续失败阈值", default=3, validators=[MinValueValidator(1), MaxValueValidator(1000)],
     )
     channels = models.ManyToManyField(WebhookChannel, verbose_name="通知通道", blank=True)
+    release_summary_enabled = models.BooleanField("启用 AI 摘要", default=False)
+    release_summary_provider = models.ForeignKey(
+        "system_settings.LLMProvider", verbose_name="LLM 接入配置", null=True, blank=True,
+        on_delete=models.PROTECT, related_name="monitor_tasks",
+    )
     status = models.CharField("汇总状态", max_length=16, choices=Status, default=Status.PENDING)
     next_check_at = models.DateTimeField("下次检查", default=timezone.now, db_index=True)
     check_requested_at = models.DateTimeField("手动排队时间", null=True, blank=True)
@@ -197,6 +202,7 @@ class MonitorTask(models.Model):
     connection_preview = models.JSONField("提取预览", default=dict, blank=True)
     last_checked_at = models.DateTimeField("最近检查", null=True, blank=True)
     schedule_revision = models.PositiveIntegerField(default=0)
+    deleted_at = models.DateTimeField("删除时间", null=True, blank=True, editable=False, db_index=True)
     created_at = models.DateTimeField("创建时间", auto_now_add=True)
     updated_at = models.DateTimeField("更新时间", auto_now=True)
 
@@ -354,6 +360,13 @@ class UpdateEvent(models.Model):
     def __str__(self):
         return f"{self.repository} · {self.get_event_type_display()} · {self.new_value}"
 
+    def summary_result(self):
+        summary = getattr(self, "release_summary", None)
+        return summary.public_result() if summary is not None else {
+            "status": "not_generated", "text": "", "provider": None, "provider_id": None,
+            "model": "", "generated_at": None, "error": "", "input_truncated": False,
+        }
+
     def webhook_payload(self):
         payload = {
             "event_id": str(self.pk),
@@ -373,6 +386,40 @@ class UpdateEvent(models.Model):
         if self.incident_id is not None:
             payload.update(source=self.source, incident_id=str(self.incident_id), new_value=None)
         return payload
+
+
+class ReleaseSummary(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "等待摘要"
+        RUNNING = "running", "生成中"
+        SUCCEEDED = "succeeded", "已生成"
+        SKIPPED = "skipped", "已跳过"
+        FAILED = "failed", "生成失败"
+        CANCELED = "canceled", "已取消"
+
+    event = models.OneToOneField(UpdateEvent, primary_key=True, on_delete=models.CASCADE, related_name="release_summary")
+    provider_id = models.PositiveBigIntegerField(null=True)
+    provider_alias = models.SlugField(max_length=100, blank=True)
+    model_name = models.CharField(max_length=255, blank=True)
+    status = models.CharField(max_length=12, choices=Status, default=Status.PENDING)
+    input_body = models.TextField(null=True, blank=True)
+    input_truncated = models.BooleanField(default=False)
+    deadline_at = models.DateTimeField()
+    started_at = models.DateTimeField(null=True)
+    finished_at = models.DateTimeField(null=True)
+    text = models.TextField(blank=True)
+    error = models.CharField(max_length=500, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=("status", "deadline_at"), name="monitor_summary_due")]
+
+    def public_result(self):
+        return {
+            "status": self.status, "text": self.text, "provider": self.provider_alias or None,
+            "provider_id": self.provider_id, "model": self.model_name,
+            "generated_at": self.finished_at if self.status == self.Status.SUCCEEDED else None,
+            "error": self.error, "input_truncated": self.input_truncated,
+        }
 
 
 class Delivery(models.Model):

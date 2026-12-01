@@ -48,7 +48,7 @@ class AdminNavigationTests(TestCase):
             None: ["运行概览"],
             "监控管理": ["监控任务", "事件记录", "队列记录"],
             "通知管理": ["通知通道", "投递记录"],
-            "系统设置": ["代理管理", "访问凭据", "用户与权限", "数据维护", "系统信息"],
+            "系统设置": ["代理管理", "LLM 接入", "访问凭据", "API 管理", "用户与权限", "数据维护", "系统信息"],
         })
         self.assertFalse(response.context["sidebar_navigation"][0].get("collapsible"))
         self.assertTrue(all(group["collapsible"] for group in response.context["sidebar_navigation"][1:]))

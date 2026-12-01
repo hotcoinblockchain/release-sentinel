@@ -12,6 +12,8 @@ from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
+from sentinel.system_settings.models import LLMProvider
+
 from ..admin import MonitorTaskForm
 from ..configuration import save_task_configuration, set_default_channel
 from ..models import CredentialReference, Delivery, Detection, MonitorTask, UpdateEvent, WebhookChannel
@@ -125,6 +127,33 @@ class TaskConfigTests(TestCase):
         apply_task_configs(raw, MonitorTaskForm)
         with self.assertRaisesMessage(TaskConfigError, "config_id 已存在"):
             apply_task_configs(raw, MonitorTaskForm)
+        self.assertEqual(MonitorTask.objects.count(), 1)
+
+    def test_release_summary_import_validates_alias_and_exports_only_the_reference(self):
+        provider = LLMProvider.objects.create(
+            name="Summary", alias="local-llm", base_url="http://127.0.0.1:8001/v1", model="local-model",
+            encrypted_api_key="sensitive-fixture",
+        )
+        document = config(detections={"release": {}})
+        row = document["tasks"][0]
+        row["release_summary"] = {"enabled": True, "provider": provider.alias}
+        raw = json.dumps(document)
+        self.assertEqual(prepare_task_configs(raw, MonitorTaskForm)[0].task.release_summary_provider_id, provider.pk)
+        self.assertFalse(MonitorTask.objects.exists())
+        self.assertEqual(apply_task_configs(raw, MonitorTaskForm), 1)
+        task = MonitorTask.objects.get()
+        self.assertFalse(task.enabled)
+        self.assertTrue(task.release_summary_enabled)
+        self.assertEqual(task.release_summary_provider, provider)
+        exported = export_task_configs(MonitorTask.objects.all())
+        self.assertEqual(parse_task_configs(exported)[0]["release_summary"], row["release_summary"])
+        self.assertNotIn(b"sensitive-fixture", exported)
+        self.assertNotIn(provider.base_url.encode(), exported)
+        row["config_id"] = str(uuid4())
+        provider.enabled = False
+        provider.save(update_fields=["enabled"])
+        with self.assertRaisesMessage(TaskConfigError, "LLM 接入配置"):
+            prepare_task_configs(json.dumps(document), MonitorTaskForm)
         self.assertEqual(MonitorTask.objects.count(), 1)
 
     def test_notification_aliases_are_portable_and_never_pick_up_the_destination_default(self):

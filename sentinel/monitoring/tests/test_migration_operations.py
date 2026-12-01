@@ -18,7 +18,7 @@ from sentinel.monitoring.web_versions import extract_versions
 
 class PhaseThreeMigrationTests(TransactionTestCase):
     before = ("monitoring", "0003_web_version_sources")
-    after = ("monitoring", "0011_queuerecord")
+    after = ("monitoring", "0013_release_summaries")
 
     def test_upgrade_preserves_web_state_and_old_webhook_outbox(self):
         self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))

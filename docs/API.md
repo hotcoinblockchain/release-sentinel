@@ -1,0 +1,410 @@
+# Release Sentinel 管理 API
+
+在「系统设置 → API 管理」为实际调用用户创建 Key。完整值只在创建成功页显示。一个用户可有多把 Key，可独立停用或设置到期时间。Key 随所属用户停用并立即失效。管理员可从同一页打开 OpenAPI 文档，本地地址为 `/api/v1/openapi.json`。
+
+请求使用 `Authorization: Bearer <API_KEY>`。Key 沿用所属用户的 Django 权限。任务查看、新建、编辑和删除分别需要 `view_monitortask`、`add_monitortask`、`change_monitortask`、`delete_monitortask`。启停、立即检查、连接测试和通过写入配置启用任务需要 `operate_monitortask`。请给 Agent 所属用户分配所需的最小权限。
+
+## 任务配置
+
+所有任务写入入口共用同一结构。新建需提供 `name`、`source`、`target` 和 `detections`。可选字段为 `config_id`、`software_group`、`enabled`、`interval_minutes`、`failure_alerts_enabled`、`failure_threshold`、`channels`、`proxy` 和 `release_summary`。任务详情添加 `id` 和只读的 `runtime`，包括检查时间、连接状态、错误及预览。`release_summary` 的别名引用及局部更新规则见 [GitHub Release Notes 摘要](#github-release-notes-摘要)。
+
+- 单条创建可省略 `config_id`，由服务端生成。批量新增更新须为每项提供稳定的 UUID。一个仓库可用不同 UUID 创建多个任务。保存 UUID 并在重试时复用。
+- 新建默认暂停。新建省略 `channels` 会绑定全局默认通道，`[]` 表示不发通知。通道列表提供时整体替换，元素为通道别名。可用 `proxy: null` 切回直连，或提供代理别名。共享凭据也按别名引用。
+- 更新省略的字段保持原值。相同数据源的 `target` 按字段合并，切换数据源时提交新 `target` 和 `detections`。提供 `detections` 时整体替换。可选目标字符串以空字符串清空。未知字段返回位置和错误。
+- Docker Hub 和 npm 的 `target.registry_token`、共享凭据及通道的秘密字段可写。读取接口返回配置及关联标识。
+
+| `source` | `target` 主要字段 | `detections` 主要字段 |
+| --- | --- | --- |
+| `github` | `owner`、`repo`、可选 `token_credential` | `commit.branch`，`release.include_prereleases`、`release.notify_release_title`、`release.notify_release_notes`，`tag.include`／`exclude` |
+| `gitlab` | `gitlab_project`，可选 `gitlab_api_url`、`token_credential` | `commit.branch`，`release` 和 `tag` 的 `include`／`exclude` |
+| `git` | `git_remote_url`、`git_auth`，按方式引用 `git_username_credential`、`token_credential` 或 `ssh_key_credential` | `commit.branch`，`tag.include`／`exclude` |
+| `web` | `web_url` | `version.pattern`、`strategy`、`strip_v`、`include`、`exclude` |
+| `directory` | `web_url` | 官网版本规则以及 `version.entry_type`、`entry_include`、`entry_exclude` |
+| `docker` | `registry_target`，可选 `registry_auth`、`registry_username`、`registry_token` | `version.mode` 为 `new` 或 `digest`，可用 `tag`、`include`、`exclude` |
+| `pypi` | `registry_target` | `version` 的 `include`、`exclude`、`include_prereleases`、`include_yanked` |
+| `npm` | `registry_target`，可选 `registry_url`、`registry_auth`、`registry_token` | `version.mode` 为 `new` 或 `dist_tag`，可用 `tag`、`include`、`exclude`、`include_prereleases` |
+| `maven` | `maven_group` 和 `registry_target` | `version` 的 `include`、`exclude` |
+
+官网和下载目录的版本正则需要命名组 `(?P<version>...)`。通用 Git 的 `git_auth` 支持 `anonymous`、`https_token`、`ssh_agent`、`ssh_key`。检查具体字段及类型时可参照 OpenAPI。
+
+## 单条操作
+
+示例使用 Bash 或 zsh、curl 和 jq。先设置地址并读入 Key，`api` 封装下列示例的认证和 JSON 参数。
+
+```bash
+BASE=http://127.0.0.1:8000/api/v1
+read -rs RS_API_KEY
+api() {
+  curl -sS --fail-with-body -H "Authorization: Bearer $RS_API_KEY" \
+    -H "Content-Type: application/json" "$@"
+}
+
+api "$BASE/tasks/?source=github&page=1&page_size=20"
+created=$(api -X POST "$BASE/tasks/" -d '{
+  "name":"项目版本",
+  "source":"github",
+  "target":{"owner":"example","repo":"project"},
+  "detections":{"release":{"notify_release_title":true}},
+  "channels":[]
+}')
+task_id=$(printf '%s' "$created" | jq -er '.id')
+api -X PATCH "$BASE/tasks/$task_id/" -d '{"interval_minutes":30}'
+api "$BASE/tasks/$task_id/"
+```
+
+需要删除刚创建的任务时执行 `api -X DELETE "$BASE/tasks/$task_id/"`。
+
+分页响应包含 `count`、`next`、`previous`、`results`。每页默认 50、最多 100 条，按 `next` 继续。任务列表支持 `name`、`source`、`enabled=true|false`、`config_id` 和 `ids`，组合条件取交集。
+
+```bash
+api "$BASE/tasks/?ids=12,15,18&source=github&enabled=true&page_size=2"
+```
+
+`ids` 接收逗号分隔的十进制正整数，每项最大为 `9223372036854775807`。空值、前导零、空格、非法 ID、重复传入参数或超限均返回 400。服务端先按输入项数检查 `SENTINEL_API_BATCH_LIMIT`（默认 100），再去掉重复 ID。结果按接口的固定顺序分页，请通过响应中的 `id` 对应任务。不存在、已删除、不可见或不满足其他筛选条件的任务不会返回。读完所有分页后才能判断哪些请求 ID 未返回。此查询仅读取任务。
+
+单条操作路由为 `POST tasks/{id}/enable/`、`pause/`、`check/`、`test-connection/`，可省略请求正文。成功时返回仅含一项的操作结果。任务不存在或已删除时返回 404，尝试检查暂停任务时返回 409。
+
+## Agent 批量流程
+
+保存下面示例为 `tasks.json`，将目标替换为实际仓库或包名。ID 一经分配就保存在 Agent 的配置中。示例的 `jq` 用于生成请求和提取结果。
+
+```json
+{
+  "items": [
+    {
+      "config_id": "40b2edfa-a1a5-4bd0-9155-ac12fdb41a2d",
+      "name": "仓库 Release",
+      "source": "github",
+      "target": {"owner": "example", "repo": "project"},
+      "detections": {"release": {}},
+      "channels": []
+    },
+    {
+      "config_id": "cfe954a2-71e6-4b5c-a98a-de3bf2da2a5c",
+      "name": "Python 包",
+      "source": "pypi",
+      "target": {"registry_target": "requests"},
+      "detections": {"version": {}}
+    }
+  ]
+}
+```
+
+```bash
+# 预检查与提交用同一配置
+jq '.dry_run = true' tasks.json | api -X POST "$BASE/tasks/bulk-upsert/" --data-binary @-
+api -X POST "$BASE/tasks/bulk-upsert/" --data-binary @tasks.json > result.json
+jq '.summary, (.items[] | select(.result == "failed"))' result.json
+
+# 修正失败项后保留 UUID，重新提交。已成功且未修改的任务返回 unchanged
+api -X POST "$BASE/tasks/bulk-upsert/" --data-binary @tasks.json > result.json
+ids=$(jq -c '[.items[] | select(.result != "failed") | .id]' result.json)
+jq -nc --argjson ids "$ids" '{ids:$ids, action:"enable"}' \
+  | api -X POST "$BASE/tasks/bulk-action/" --data-binary @-
+```
+
+需要批量删除时，将 `ids` 设为明确要删除的任务 ID 数组，再单独执行。
+
+```bash
+jq -nc --argjson ids "$ids" '{ids:$ids}' \
+  | api -X POST "$BASE/tasks/bulk-delete/" --data-binary @-
+```
+
+分批写入，每批默认最多 100 项，可用 `SENTINEL_API_BATCH_LIMIT` 设置。空批次、超限和同批重复 UUID 返回 400，整个请求不写任务。结构通过后每项独立提交。接口返回 `summary` 和逐项 `items`，包含从零开始的 `index`、标识、ID、结果和 `errors`。批内失败还可带 `status_code`。结果为 `created`、`updated`、`unchanged` 或 `failed`，删除用 `deleted`。预检查复用权限和校验，且新建项的 ID 为 `null`。它不会访问上游，也不会写入任务、排队或投递。
+
+请求正文受 Django 的 `DATA_UPLOAD_MAX_MEMORY_SIZE` 限制。重复 JSON 字段或无效的 UTF-8 内容返回 400。
+
+任务删除会停用调度、取消待发投递及重试，并从列表和有效任务统计移除任务。保留检测项、观测、事件、投递历史及 UUID。已删除任务详情返回 404，重复 DELETE 返回 204，再用原 UUID 创建或更新返回 409。删除前已发出的外部请求无法撤回。
+
+### 批量任务操作
+
+`POST tasks/bulk-action/` 接收 `ids` 数组和 `action` 字符串。ID 必须唯一，批量上限与其他批量写操作一致。所有动作都需要 `monitoring.operate_monitortask`。
+
+| `action` | 行为 | 响应 |
+| --- | --- | --- |
+| `enable` | 立即启用任务 | 200，返回 `updated` 数量和逐项结果 `updated`、`unchanged` 或 `failed` |
+| `pause` | 立即暂停任务 | 200，返回 `updated` 数量和逐项结果 `updated`、`unchanged` 或 `failed` |
+| `check` | 为启用的任务排队检查 | 有受理项时返回 202 和入队凭据，暂停任务返回逐项 409 |
+| `test-connection` | 排队测试连接，暂停任务也可提交 | 有受理项时返回 202 和入队凭据 |
+
+响应包含 `action` 和 `items`。每项包含从零开始的 `index`、任务 `id`、`result` 和 `errors`。未受理项返回 `result: "failed"`、逐项 `status_code` 和原因，例如任务不存在或已删除时为 404。批量排队全部未受理时返回 409，`queued` 为 0，`batch_id` 为 `null`。
+
+## 关联资源
+
+通知通道、共享凭据和代理分别位于 `channels/`、`credentials/`、`proxies/`。三个集合支持 `id`（十进制正整数）和 `alias`（资源返回的唯一别名）等值过滤，组合条件取交集。请按返回值填写别名，包括大小写。无匹配时返回分页结果且 `results` 为空，参数无效返回 400。详情不存在仍返回 404。
+
+```bash
+api "$BASE/channels/?id=12&alias=release-lark"
+api "$BASE/credentials/?alias=github-token"
+api "$BASE/proxies/?alias=local-proxy"
+```
+
+`name` 仍可用于模糊搜索。显示名称可能重复，任务引用只接受资源别名。别名不存在或不符合字段类型时返回字段错误。通道还可按 `kind`、`enabled`、`is_default` 筛选，凭据可按 `kind` 筛选，代理可按 `scheme`、`enabled` 筛选。列表权限和分页规则照常生效，过滤在分页前进行。
+
+各集合用 POST 创建，详情支持 GET、PATCH 和 DELETE。成功创建返回整数 `id` 和字符串 `alias`，读取响应不返回秘密字段。已经被任务、投递或旧通知配置引用的资源删除时返回 409 和原因。
+
+### 创建并引用通知通道
+
+创建时 `name` 为必填字符串。可设置字符串 `alias` 和布尔值 `enabled`，省略时分别由服务端生成和设为 `true`。字符串 `kind` 可为 `webhook`（默认）、`lark` 或 `telegram`。
+
+- `webhook` 和 `lark` 必填 HTTP(S) 字符串 `webhook_url`。Lark 可选字符串 `signing_secret`、`message_prefix`。
+- `telegram` 必填字符串 `bot_token`、`chat_id`，可选正整数或 `null` 的 `message_thread_id`。
+
+```bash
+channel=$(api -X POST "$BASE/channels/" -d '{
+  "name":"示例发布通道",
+  "alias":"release-lark",
+  "kind":"lark",
+  "webhook_url":"https://example.invalid/notify"
+}')
+printf '%s\n' "$channel" | jq '{id,alias}'
+channel_alias=$(jq -er '.alias' <<< "$channel")
+api --get "$BASE/channels/" --data-urlencode "alias=$channel_alias"
+```
+
+`POST channels/{id}/test/` 可测试通道，包括已停用的通道。测试和通过 `POST` 或 `DELETE channels/{id}/default/` 设置或清除默认通道都需要 `monitoring.change_webhookchannel`。
+
+### 创建并引用共享凭据
+
+创建时 `name` 为必填字符串，可选字符串 `description`。字符串 `kind` 可为 `token`（默认）、`ssh_key` 或 `account`，分别必填字符串 `token`、`private_key` 或 `username` 与 `password`。别名由服务端生成，后续使用响应中的值。
+
+```bash
+credential=$(api -X POST "$BASE/credentials/" -d '{
+  "name":"示例 GitHub Token",
+  "kind":"token",
+  "token":"replace-with-test-token"
+}')
+printf '%s\n' "$credential" | jq '{id,alias}'
+credential_alias=$(jq -er '.alias' <<< "$credential")
+api --get "$BASE/credentials/" --data-urlencode "alias=$credential_alias"
+```
+
+### 创建并引用代理
+
+创建时 `name`、`alias`、`host` 为必填字符串，`port` 为 1 至 65535 的整数。字符串 `scheme` 可为 `http`（默认）、`https` 或 `socks5`，字符串 `auth` 可为 `none`（默认）或 `password`。使用 `password` 时必填字符串 `username`、`password`。可选布尔值 `enabled`（默认 `true`）和字符串 `notes`。
+
+```bash
+proxy=$(api -X POST "$BASE/proxies/" -d '{
+  "name":"示例 HTTP 代理",
+  "alias":"local-proxy",
+  "host":"proxy.example.invalid",
+  "port":8080
+}')
+printf '%s\n' "$proxy" | jq '{id,alias}'
+proxy_alias=$(jq -er '.alias' <<< "$proxy")
+api --get "$BASE/proxies/" --data-urlencode "alias=$proxy_alias"
+```
+
+`POST proxies/{id}/test/` 需要 `system_settings.change_proxyserver`。接口同步探测，响应 `ok` 为 `true` 时包含 `status_code`、`elapsed_ms`，为 `false` 时包含 `category`、`message`。将上面三个实际返回的别名用于同一 GitHub 任务时，以下请求会设置认证和代理，并整体替换通知通道列表。
+
+```bash
+jq -nc --arg credential "$credential_alias" --arg proxy "$proxy_alias" --arg channel "$channel_alias" \
+  '{target:{token_credential:$credential},proxy:$proxy,channels:[$channel]}' \
+  | api -X PATCH "$BASE/tasks/$task_id/" --data-binary @-
+```
+
+## GitHub Release Notes 摘要
+
+### 创建、查询和测试 LLM 接入
+
+`POST llm-providers/` 必填字符串 `name`、唯一 `alias`、`base_url` 和 `model`，返回 `201` 与接入配置（含 `id`）。使用 OpenAI-compatible Chat Completions 非流式接口。`base_url` 可填 `https://模型服务地址/v1`，请求时会追加 `/chat/completions`。地址须为 HTTP 或 HTTPS，不可包含认证信息、查询参数或片段。
+
+| 可选字段 | 含义 |
+| --- | --- |
+| `enabled` | 布尔值，默认 `true` |
+| `api_key` | 模型服务的 Key，仅写入。用 `""` 清除。无需认证的服务可省略 |
+| `proxy` | 已启用代理的唯一别名，`null` 或省略表示直连。模型请求使用接入自己的代理 |
+| `timeout_seconds` | 模型请求超时，整数 1–120，默认 20 |
+| `wait_seconds` | 事件等待摘要上限，整数 1–300，默认 30 |
+| `max_input_chars` | Release 正文输入上限，整数 256–200000，默认 20000 |
+| `max_output_tokens` | 模型输出请求上限，整数 1–8192，默认 800 |
+
+下例复用前面的 `api` 函数。联调实际网关时，把 `model_base_url` 换成网关的 HTTPS 地址，例如 `https://models.example.org/v1`，填写网关提供的模型名称，再输入模型服务的 Key。无需认证的服务可跳过读取 Key 的命令并设 `model_key=''`。`127.0.0.1` 仅适用于模型服务和 Release Sentinel 进程处于同一网络环境的部署。
+
+```bash
+model_base_url='http://127.0.0.1:1234/v1'
+model_name='your-chat-model'
+read -rs model_key
+provider=$(printf '%s' "$model_key" | jq -Rs --arg url "$model_base_url" --arg model "$model_name" \
+  '{name:"发布说明摘要",alias:"release-summary",base_url:$url,model:$model,api_key:.}' \
+  | api -X POST "$BASE/llm-providers/" --data-binary @-)
+unset model_key
+provider_id=$(jq -er '.id' <<< "$provider")
+api "$BASE/llm-providers/?id=$provider_id&alias=release-summary&enabled=true"
+api -X POST "$BASE/llm-providers/$provider_id/test/"
+```
+
+`GET llm-providers/` 使用常规分页，`id`、`alias`、`enabled` 取交集，ID 和别名为等值匹配。详情和修改使用 `GET`、`PATCH llm-providers/{id}/`。API 读取不返回模型 Key，PATCH 省略 `api_key` 保留已有值。删除使用 `DELETE llm-providers/{id}/`，被任务引用时返回 `409`，包括摘要开关已关闭的任务。各接口检查 `system_settings` 下相应的 `view_llmprovider`、`add_llmprovider`、`change_llmprovider`、`delete_llmprovider` 权限。
+
+`POST llm-providers/{id}/test/` 需要 `system_settings.change_llmprovider`，可测试已停用的接入。它同步发出一次真实短文本请求，可能产生费用。成功为 `200` 与 `{ok:true,text,model,elapsed_ms}`。模型超时为 `504`，模型认证失败、限流或无效响应等为 `502`，返回 `ok`、`category`、`message` 和 `elapsed_ms`。Release Sentinel 自身的 Bearer Key 无效时返回 `401`。保存和查询接入不发起测试。
+
+### 配置任务的摘要开关
+
+`release_summary` 为任务配置对象，`enabled` 默认 `false`，`provider` 为接入的唯一别名或 `null`。只有 GitHub＋Release 检测可以开启。启用摘要或更换接入引用时，会校验接入以及所选代理的启用状态。接入事后停用时，已有任务仍可保存与摘要无关的变更。
+
+新增任务可传入此对象。PATCH 和批量更新省略对象时保留原值，提供对象时按字段合并。只传 `enabled:false` 可保留接入，传 `provider:null` 清空引用时须保证最终开关为关闭。已开启摘要的任务改用其他来源或移除 Release 检测时，须在同一请求中传入 `enabled:false`。单独修改摘要配置保留检测基线、调度和历史投递。
+
+```bash
+api -X PATCH "$BASE/tasks/$task_id/" -d '{"release_summary":{"enabled":true,"provider":"release-summary"}}'
+api "$BASE/tasks/?release_summary_enabled=true&release_summary_provider=release-summary"
+# 替换为已经创建的另一个接入别名
+api -X PATCH "$BASE/tasks/$task_id/" -d '{"release_summary":{"provider":"another-model"}}'
+# 关闭时保留接入选择。若还要清空，可同时传 provider:null
+api -X PATCH "$BASE/tasks/$task_id/" -d '{"release_summary":{"enabled":false}}'
+```
+
+两个任务筛选条件可与 `source`、`ids` 等一起使用。`release_summary_enabled` 只接受 `true` 或 `false`，`release_summary_provider` 按别名精确匹配。批量预检查和实际 upsert 使用同一套字段和校验。以下为已有 GitHub Release 任务批量启用，沿用原任务的 `config_id`。创建新任务时仍须提供来源、目标和检测规则。
+
+```bash
+task_config_id=$(api "$BASE/tasks/$task_id/" | jq -er '.config_id')
+batch=$(jq -nc --arg id "$task_config_id" \
+  '{items:[{config_id:$id,release_summary:{enabled:true,provider:"release-summary"}}]}')
+jq '.dry_run = true' <<< "$batch" | api -X POST "$BASE/tasks/bulk-upsert/" --data-binary @-
+printf '%s' "$batch" | api -X POST "$BASE/tasks/bulk-upsert/" --data-binary @-
+```
+
+任务 JSON 导入导出同样使用 `release_summary`。跨部署导入前请建立同别名接入，并启用需要实际使用的接入。任务导出只携带开关和引用，模型地址与 Key 由接入单独管理。
+
+### 查看事件摘要和投递结果
+
+`GET events/{uuid}/` 和事件列表返回只读的 `release_summary`。字段为 `status`、`text`、`provider`（记录的别名）、`provider_id`、`model`（实际使用的模型）、`generated_at`、`error`、`input_truncated`。结果中没有 Release 正文输入快照或模型 Key。
+
+```bash
+event_id=$(api "$BASE/events/?task_id=$task_id&kind=release" | jq -er '.results[0].id')
+api "$BASE/events/$event_id/" | jq '.release_summary'
+```
+
+| 状态 | 含义 |
+| --- | --- |
+| `not_generated` | 事件没有摘要记录，例如升级前的事件或未启用摘要 |
+| `pending`、`running` | 等待摘要或正在处理 |
+| `succeeded` | 已生成并保存摘要 |
+| `skipped` | 无正文或创建事件时接入不可用等 |
+| `failed` | 调用失败、超出等待期限或执行在重启时中断。原因见 `error` |
+| `canceled` | 任务或接入配置在处理期间失效，例如关闭摘要或停用接入 |
+
+自动摘要仅在检测到符合条件的新 GitHub 发布或预发布时调用模型。首次基线、无变化或全为 304 的检查、普通连接测试、配置保存、预检查、浏览历史、投递重试与人工补发均不调用模型。摘要用独立的正文上限，`input_truncated` 表示采用了截断输入。通知是否显示 256 字符的原文摘录仍由 `detections.release.notify_release_notes` 控制。
+
+各通道等待该事件的摘要结果或回退决定。成功时 Telegram 和飞书／Lark 添加「AI 摘要」，通用 Webhook 增加独立的 `release_summary`。原 Release 链接照常保留。摘要为空、失败、超时或停用时按原通知配置继续投递，GitHub 检测结果照常保存。
+
+Worker 单并发处理摘要，每条事件自动尝试一次。重启后，仍在期限内的 `pending` 记录可以继续，`running` 记录以执行中断结束。关闭或停用会取消本次等待并继续发送原通知，任务删除执行原投递取消规则。迟到结果不改变已确定的内容。重试和补发复用既有内容，已生成的摘要随事件保留。
+
+## 查询本次排队结果
+
+立即检查、连接测试、测试通知和补发成功入队时返回 202。任务操作的响应包含实际受理数 `queued`、`batch_id` 和逐项 `items`，其中 `result: "queued"` 的条目包含任务 `id`、`queue_record_id`、`revision` 和 `queued_at`。测试通知与投递补发在响应顶层返回 `batch_id`、`delivery_id`、`channel_id`、`queue_record_id`、`revision` 和 `queued_at`。
+
+用本次响应中的 `batch_id` 查询 `GET queue-records/?batch_id=…`。任务 `config_id` 用于匹配任务配置，入队时另行生成批次 UUID。也可通过 `GET queue-records/{id}/` 查看单条，或组合使用 `task_id`、`delivery_id`、`channel_id`、`kind`、`status` 过滤。记录包含 `id`、`batch_id`、`object_name`、`kind`、`status`、`task_id`、`delivery_id`、`channel_id`、请求修订号 `revision`、`queued_at`、`started_at`、`finished_at` 和文本字段 `result`、`error`。任务操作的通道和投递 ID 可为空，测试通知可无任务，旧记录的请求修订号或已清理对象的 ID 也可为空。通过本次记录的 `status`、`result` 和 `error` 判断本次执行。
+
+| 字段 | 枚举 |
+| --- | --- |
+| `kind` | `check`（立即检查）、`connection_test`（连接测试）、`test_notification`（测试通知）、`retry_delivery`（补发） |
+| 非终态 | `pending`（已排队）、`running`（执行中）、`retry`（等待重试） |
+| 终态 | `succeeded`（成功）、`failed`（失败）、`canceled`（取消，例如被新请求替代） |
+
+每次轮询读完该批次的所有分页，并用受理响应中的 `queue_record_id` 对照结果。收齐且全部进入终态后，分别报告成功、失败、取消。空结果、缺少受理记录或任何记录仍在执行时继续等待。任务操作记录需要任务查看权限，补发记录需要投递查看权限，测试通知记录需要通道或投递查看权限。等待超时表示本次执行尚未确认完成。
+
+### Agent 批量检查示例
+
+沿用上面的 `BASE` 和 `RS_API_KEY`，把命令中的数字换成已启用任务的实际 ID。示例只用 Python 标准库，最多等待 90 秒，轮询间隔 2 秒。
+
+```bash
+export BASE RS_API_KEY
+python3 - 12 15 18 <<'PY'
+import http.client
+import json
+import os
+import sys
+from contextlib import closing
+from time import monotonic, sleep
+from urllib.parse import urlencode, urljoin, urlsplit
+
+base = os.environ["BASE"].rstrip("/")
+origin = urlsplit(base)
+headers = {
+    "Authorization": f'Bearer {os.environ["RS_API_KEY"]}',
+    "Content-Type": "application/json",
+}
+
+def request(url, expected_status, payload=None, timeout=5):
+    target = urlsplit(url)
+    if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+        raise SystemExit("分页链接不属于当前 API 地址")
+    mode = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    path = target.path + (f"?{target.query}" if target.query else "")
+    with closing(mode(target.netloc, timeout=timeout)) as connection:
+        if payload is None:
+            connection.request("GET", path, headers=headers)
+        else:
+            connection.request("POST", path, json.dumps(payload), headers)
+        response = connection.getresponse()
+        body = response.read()
+        if response.status != expected_status:
+            raise SystemExit(f"HTTP {response.status} {body.decode(errors='replace')}")
+        return json.loads(body)
+
+task_ids = [int(value) for value in sys.argv[1:]]
+receipt = request(f"{base}/tasks/bulk-action/", 202, {"ids": task_ids, "action": "check"})
+expected = {item["queue_record_id"] for item in receipt["items"] if item["result"] == "queued"}
+rejected = [item for item in receipt["items"] if item["result"] != "queued"]
+if rejected:
+    print("未受理", json.dumps(rejected, ensure_ascii=False))
+if not expected or len(expected) != receipt["queued"]:
+    raise SystemExit("受理响应缺少队列记录 ID")
+
+terminal = {"succeeded": "成功", "failed": "失败", "canceled": "取消"}
+query = urlencode({"batch_id": receipt["batch_id"]})
+deadline = monotonic() + 90
+while monotonic() < deadline:
+    url = f"{base}/queue-records/?{query}"
+    records = {}
+    while url:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            page = request(url, 200, timeout=min(5, remaining))
+        except TimeoutError:
+            break
+        records.update((row["id"], row) for row in page["results"] if row["id"] in expected)
+        url = urljoin(url, page["next"]) if page["next"] else None
+    if url is None and records.keys() == expected and all(
+        row["status"] in terminal for row in records.values()
+    ):
+        for status, label in terminal.items():
+            group = [row for row in records.values() if row["status"] == status]
+            print(label, json.dumps(group, ensure_ascii=False))
+        sys.exit(1 if rejected or any(row["status"] != "succeeded" for row in records.values()) else 0)
+    sleep(min(2, max(0, deadline - monotonic())))
+
+print("等待超时，尚未确认执行完成", receipt["batch_id"], file=sys.stderr)
+sys.exit(2)
+PY
+```
+
+## 历史和运行数据
+
+以下均为 GET 路径。集合接受分页参数和表中的筛选参数，详情直接返回对应记录。
+
+| 集合 | 详情 | 过滤 | 主要响应字段 |
+| --- | --- | --- | --- |
+| `detections/` | `detections/{id}/` | `task_id`、`kind`、`enabled` | 检测项 ID、任务 ID、规则、基线代次与检测状态 |
+| `observations/` | `observations/{id}/` | `task_id`、`detection_id`、`generation` | 观测 ID、任务和检测项 ID、基线代次、`key`、`value` 和观测时间 |
+| `events/` | `events/{uuid}/` | `task_id`、`detection_id`、`event_type`、`source`、`kind` | `id`（UUID）、`task_id`、`config_id`、`task_name`、`repository`、`detection_id`、`source`、`kind`、`event_type`、`incident_id`、`old_value`、`new_value`、`details`、`url`、`discovered_at`、`upstream_at` |
+| `deliveries/` | `deliveries/{id}/` | `task_id`、`event_id`（UUID）、`channel_id`、`status` | `id`、`task_id`、`task_name`、`config_id`、`event_id`、`channel_id`、`status`、`attempts`、`cycle_attempts`、`manual_retries`、`last_manual_retry_at`、`next_attempt_at`、`last_error`、`response_status`、`created_at`、`updated_at` |
+
+事件可按发布（`release_published`）、故障（`source_failed`）、恢复（`source_recovered`）等类型筛选，完整枚举见 OpenAPI。事件由 Worker 产生。投递状态包括 `pending`、`retry`、`sent`、`failed`、`canceled`。通知通道测试的投递可无事件和任务，按 `channel_id` 或本次测试的队列记录定位。
+
+```bash
+api "$BASE/events/?task_id=17&event_type=release_published"
+api "$BASE/deliveries/?task_id=17&channel_id=12&status=failed"
+api "$BASE/deliveries/56/"
+api "$BASE/overview/"
+api -X POST "$BASE/detections/32/rebaseline/"
+api -X POST "$BASE/deliveries/56/retry/"
+```
+
+示例数字 ID 请换成实际响应值。补发需要 `monitoring.view_delivery`，同时具有 `monitoring.retry_delivery` 或 `monitoring.change_delivery`。接口返回 JSON 错误，常见状态为 400 参数无效、401 Key 无效、403 权限不足、404 记录不存在、409 标识、引用或当前状态冲突。
+
+## 升级
+
+升级前停止旧 Web 和 Worker，备份原 SQLite 文件，更新安装并保留原数据库路径和凭据密钥。执行 `release-sentinel migrate --noinput` 后启动服务。首次部署管理 API 时由超级管理员创建 Key。LLM 增量迁移保留已有任务 ID、基线、事件和投递历史，旧任务的摘要开关默认为关闭。

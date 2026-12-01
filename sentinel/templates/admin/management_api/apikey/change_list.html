@@ -1,0 +1,8 @@
+{% extends "admin/change_list.html" %}
+{% load unfold %}
+
+{% block object-tools-items %}
+  {% url "management-api-openapi" as openapi_url %}
+  {% component "unfold/components/button.html" with href=openapi_url variant="default" %}接口文档{% endcomponent %}
+  {{ block.super }}
+{% endblock %}

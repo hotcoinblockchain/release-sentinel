@@ -55,14 +55,18 @@ def executor_lock():
 
 def unthrottled_tasks(now):
     instances = GitLabThrottle.objects.filter(next_allowed_at__gt=now).values("instance")
-    tasks = MonitorTask.objects.exclude(source=MonitorTask.Source.GITLAB, gitlab_api_url__in=instances)
+    tasks = MonitorTask.objects.filter(deleted_at__isnull=True).exclude(
+        source=MonitorTask.Source.GITLAB, gitlab_api_url__in=instances,
+    )
     retry_at = rate_limit_until()
     if retry_at is not None and retry_at > now:
         tasks = tasks.exclude(source=MonitorTask.Source.GITHUB)
     return tasks
 
 
-def run_cycle(collector, webhook: httpx.Client) -> None:
+def run_cycle(collector, webhook: httpx.Client, summaries=None) -> None:
+    if summaries is not None:
+        summaries.tick()
     now = timezone.now()
     WorkerHeartbeat.objects.update_or_create(pk=1, defaults={"last_seen_at": now})
     monitoring_due = Q(enabled=True) & (Q(next_check_at__lte=now) | Q(check_requested_at__isnull=False))
@@ -84,6 +88,8 @@ def run_cycle(collector, webhook: httpx.Client) -> None:
             check_task(task_id, collector)
             WorkerHeartbeat.objects.filter(pk=1).update(last_check_at=timezone.now())
 
+    if summaries is not None:
+        summaries.tick()
     process_due(webhook, settings.DELIVERY_BATCH_SIZE)
     cleanup_history()
     WorkerHeartbeat.objects.filter(pk=1).update(last_seen_at=timezone.now())

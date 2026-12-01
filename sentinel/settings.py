@@ -36,6 +36,8 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "rest_framework",
+    "sentinel.management_api",
     "sentinel.monitoring",
     "sentinel.system_settings",
 ]
@@ -132,6 +134,7 @@ USE_TZ = True
 STATIC_URL = "/static/"
 STATICFILES_DIRS = [Path(__file__).resolve().parent / "static"]
 STATIC_ROOT = Path("staticfiles").resolve()
+API_BATCH_LIMIT = positive_setting("SENTINEL_API_BATCH_LIMIT", 100, int)
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 GITHUB_MIN_REQUEST_INTERVAL = positive_setting(

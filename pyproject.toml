@@ -12,6 +12,7 @@ dependencies = [
     "Django>=5.2,<5.3",
     "cryptography>=46",
     "django-unfold>=0.110.1,<0.111",
+    "djangorestframework>=3.16,<4",
     "httpx[socks]>=0.28,<0.29",
     "packaging>=24.2,<27",
     "regex>=2024.11.6",

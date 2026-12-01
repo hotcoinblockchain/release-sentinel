@@ -8,7 +8,7 @@ from ..models import Delivery, MonitorTask, QueueRecord, WebhookChannel
 
 class QueueRecordMigrationTests(TransactionTestCase):
     before = ("monitoring", "0010_registry_sources")
-    after = ("monitoring", "0011_queuerecord")
+    after = ("monitoring", "0013_release_summaries")
 
     def test_backfill_only_existing_unfinished_manual_requests(self):
         executor = MigrationExecutor(connection)

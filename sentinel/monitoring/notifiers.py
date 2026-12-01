@@ -237,6 +237,14 @@ def _lark_plain_text(content):
     return {"tag": "plain_text", "content": content}
 
 
+def _ai_summary_text(payload):
+    summary = payload.get("release_summary") or {}
+    if not (text := summary.get("text")):
+        return ""
+    label = "AI 摘要（基于截断后的原文）" if summary.get("input_truncated") else "AI 摘要"
+    return f"{label}\n{text.replace('<', '＜').replace('>', '＞').replace('@', '＠')}"
+
+
 def _lark_body(payload, target, now):
     event_type = payload.get("event_type")
     summary = _lark_plain_text("")
@@ -265,7 +273,20 @@ def _lark_body(payload, target, now):
         return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     text = _message_text(payload, target.prefix, include_heading=False)
-    return encode(_fit_text(text, lambda candidate: len(encode(candidate)) <= LARK_MAX_BYTES))
+    text = _fit_text(text, lambda candidate: len(encode(candidate)) <= LARK_MAX_BYTES)
+    if ai := _ai_summary_text(payload):
+        ai_element = {"tag": "div", "text": _lark_plain_text("")}
+        elements.insert(1, ai_element)
+
+        def fits(candidate):
+            ai_element["text"]["content"] = candidate
+            return len(encode(text)) <= LARK_MAX_BYTES
+
+        ai = _fit_text(ai, fits)
+        if fits(ai):
+            return encode(text)
+        elements.remove(ai_element)
+    return encode(text)
 
 
 def _telegram_body(payload, target):
@@ -278,10 +299,14 @@ def _telegram_body(payload, target):
             notes = notes.replace("<", "＜").replace(">", "＞").replace("@", "＠")
             notes_block = f"\nRelease notes\n{notes}"
 
-    text = _fit_text(
-        _message_text(payload, target.prefix),
-        lambda candidate: len((candidate + notes_block).encode("utf-16-le")) // 2 <= TELEGRAM_MAX_CHARACTERS,
-    )
+    def fits(candidate):
+        return len((candidate + notes_block).encode("utf-16-le")) // 2 <= TELEGRAM_MAX_CHARACTERS
+
+    text = _fit_text(_message_text(payload, target.prefix), fits)
+    if ai := _ai_summary_text(payload):
+        ai = _fit_text(ai, lambda candidate: fits(f"{text}\n{candidate}"))
+        if fits(f"{text}\n{ai}"):
+            text += f"\n{ai}"
     chat_id = target.chat_id
     body = {"text": text + notes_block, "chat_id": chat_id if chat_id.startswith("@") else int(chat_id)}
     if target.thread_id is not None:

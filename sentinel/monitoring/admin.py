@@ -60,6 +60,7 @@ from .models import (
     MonitorTask,
     ObservedObject,
     QueueRecord,
+    ReleaseSummary,
     UpdateEvent,
     WebhookChannel,
     WorkerHeartbeat,
@@ -126,6 +127,8 @@ TASK_FIELDSETS = (
     )}),
     ("检查与网络", {"fields": ("interval_minutes", "proxy", "auth_scope")}),
     ("通知与故障告警", {"fields": ("channels", "failure_alerts_enabled", "failure_threshold")}),
+    ("AI 摘要", {"fields": ("release_summary_enabled", "release_summary_provider"),
+                 "classes": ("release-summary-settings",)}),
 )
 TASK_FIELD_CONDITIONS = {
     "github_url": (("github",),),
@@ -163,6 +166,8 @@ TASK_FIELD_CONDITIONS = {
     "extraction_preview": (*TASK_WEB_GROUP, *REGISTRY_SOURCE_GROUPS),
     "auth_scope": (("github", "token"), ("gitlab", "token"), ("github", "legacy"), ("gitlab", "legacy")),
     "failure_threshold": (("failure-alerts",),),
+    "release_summary_enabled": (("github", "release"),),
+    "release_summary_provider": (("github", "release", "release-summary"),),
 }
 
 
@@ -364,7 +369,7 @@ class MonitorTaskForm(forms.ModelForm):
             "git_remote_url", "git_auth", "git_username_env", "ssh_key_env", "web_url", "enabled", "interval_minutes",
             "token_env", "auth_scope", "channels", "token_credential", "git_username_credential", "ssh_key_credential",
             "failure_alerts_enabled", "failure_threshold", "proxy", "registry_target", "maven_group", "registry_url",
-            "registry_auth", "registry_username",
+            "registry_auth", "registry_username", "release_summary_enabled", "release_summary_provider",
         )
         help_texts = {
             "channels": "新建任务会预选默认通道，可增加、取消或清空。清空后仍执行监控并保存历史，但不为后续事件生成通知投递。",
@@ -376,6 +381,8 @@ class MonitorTaskForm(forms.ModelForm):
             "auth_scope": "高级设置。同一 API Token 的访问权限改变时，可更新此标记以使用新的请求缓存。",
             "proxy": "仅用于此任务访问数据源，覆盖正式检查、连接测试和提取预览。",
             "registry_url": f"留空使用 {DEFAULT_NPM_REGISTRY}。支持兼容 Registry 的地址与路径前缀。",
+            "release_summary_enabled": "为新发现的 GitHub Release 生成中文摘要。可单独控制通知中是否显示原文摘录。",
+            "release_summary_provider": "使用此接入配置的模型和代理。",
         }
         labels = {
             "gitlab_api_url": "GitLab 实例地址", "token_credential": "API Token 凭据",
@@ -428,6 +435,12 @@ class MonitorTaskForm(forms.ModelForm):
             proxy.empty_label = "不使用代理（直连）"
             proxy.queryset = proxy.queryset.filter(Q(enabled=True) | Q(pk=self.instance.proxy_id))
             proxy.error_messages["invalid_choice"] = "请选择已启用的代理，或保留当前绑定的已停用代理。"
+        if provider := self.fields.get("release_summary_provider"):
+            provider.queryset = provider.queryset.select_related("proxy").filter(
+                Q(enabled=True) & (Q(proxy__isnull=True) | Q(proxy__enabled=True))
+                | Q(pk=self.instance.release_summary_provider_id)
+            )
+            provider.error_messages["invalid_choice"] = "请选择可用的 LLM 接入配置。"
         if channel_field := self.fields.get("channels"):
             channel_field.label_from_instance = notification_channel_label
             if self.instance.pk is None and not self.is_bound and "channels" not in self.initial:
@@ -480,6 +493,8 @@ class MonitorTaskForm(forms.ModelForm):
                 state.add("registry-token")
         if self.task_value("failure_alerts_enabled", self.instance.failure_alerts_enabled):
             state.add("failure-alerts")
+        if self.task_value("release_summary_enabled", False):
+            state.add("release-summary")
         return state
 
     def update_source_labels(self, state):
@@ -594,6 +609,7 @@ class MonitorTaskForm(forms.ModelForm):
                     self.instance.token_env = ""
         if "failure_threshold" in cleaned and cleaned["failure_threshold"] is None:
             cleaned["failure_threshold"] = self.instance.failure_threshold
+        self.clean_release_summary(source)
         if source in REGISTRY_LABELS:
             self.clean_registry_configuration(source)
             return cleaned
@@ -634,6 +650,26 @@ class MonitorTaskForm(forms.ModelForm):
                 self.add_error("checks", "通用 Git 仅支持 Commit 和 Tag。")
             self.validate_git_configuration()
         return cleaned
+
+    def clean_release_summary(self, source):
+        cleaned = self.cleaned_data
+        fields = {"release_summary_enabled", "release_summary_provider"}
+        if not fields <= cleaned.keys():
+            return
+        eligible = source == MonitorTask.Source.GITHUB and Detection.Kind.RELEASE in cleaned.get("checks", ())
+        if self.admin_configuration and not eligible:
+            # Changing the source or removing Release hides and turns off the summary switch.
+            cleaned["release_summary_enabled"] = False
+        enabled = cleaned["release_summary_enabled"]
+        provider = cleaned["release_summary_provider"]
+        if enabled and not eligible:
+            self.add_error("release_summary_enabled", "启用 AI 摘要需要 GitHub 来源和 Release 检测项。")
+        if enabled and provider is None:
+            self.add_error("release_summary_provider", "启用 AI 摘要时请选择 LLM 接入配置。")
+        if provider is not None and (provider.pk != self.instance.release_summary_provider_id or (
+            enabled and not self.instance.release_summary_enabled
+        )) and not provider.is_available:
+            self.add_error("release_summary_provider", "该 LLM 接入配置或其代理已停用。")
 
     @sensitive_variables()
     def clean_registry_configuration(self, source):
@@ -897,7 +933,7 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, Mo
     fieldsets = TASK_FIELDSETS
 
     def get_queryset(self, request):
-        return super().get_queryset(request).prefetch_related("detections", "channels")
+        return super().get_queryset(request).filter(deleted_at__isnull=True).prefetch_related("detections", "channels")
 
     def get_urls(self):
         return [
@@ -1133,7 +1169,8 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, Mo
     def get_deleted_objects(self, objs, request):
         deleted, counts, permissions, protected = super().get_deleted_objects(objs, request)
         # These records are task-owned and can only be deleted as part of deleting their task.
-        permissions.difference_update((Detection._meta.verbose_name, ObservedObject._meta.verbose_name))
+        permissions.difference_update((Detection._meta.verbose_name, ObservedObject._meta.verbose_name,
+                                       ReleaseSummary._meta.verbose_name))
         if protected:
             permissions.discard(UpdateEvent._meta.verbose_name)
         return deleted, counts, permissions, protected
@@ -1339,7 +1376,9 @@ class DetectionAdmin(DeletableReadOnlyAdmin):
         ), *super().get_urls()]
 
     def render_change_form(self, request, context, add=False, change=False, form_url="", obj=None):
-        context["show_rebaseline"] = obj is not None and self.has_rebaseline_permission(request)
+        context["show_rebaseline"] = (
+            obj is not None and obj.task.deleted_at is None and self.has_rebaseline_permission(request)
+        )
         return super().render_change_form(request, context, add=add, change=change, form_url=form_url, obj=obj)
 
     @method_decorator(require_POST)
@@ -1347,7 +1386,7 @@ class DetectionAdmin(DeletableReadOnlyAdmin):
         if not self.has_rebaseline_permission(request) or not self.has_view_permission(request):
             raise PermissionDenied
         obj = self.get_object(request, str(object_id))
-        if obj is None:
+        if obj is None or obj.task.deleted_at is not None:
             raise Http404
         if not self.has_view_permission(request, obj):
             raise PermissionDenied
@@ -1376,15 +1415,21 @@ class DetectionAdmin(DeletableReadOnlyAdmin):
         self.delete_queryset(request, queryset)
 
     def delete_queryset(self, request, queryset):
-        removed = list(queryset.values_list("task_id", "enabled"))
+        removed = list(queryset.values_list("task_id", "enabled", "kind"))
         super().delete_queryset(request, queryset)
-        task_ids = {task_id for task_id, _ in removed}
-        changed_scope = {task_id for task_id, enabled in removed if enabled}
-        tasks = MonitorTask.objects.using(queryset.db).filter(pk__in=task_ids).prefetch_related("detections")
+        task_ids = {task_id for task_id, _, _ in removed}
+        changed_scope = {task_id for task_id, enabled, _ in removed if enabled}
+        release_removed = {task_id for task_id, _, kind in removed if kind == Detection.Kind.RELEASE}
+        tasks = MonitorTask.objects.using(queryset.db).filter(
+            pk__in=task_ids, deleted_at__isnull=True,
+        ).prefetch_related("detections")
         now = timezone.now()
         for task in tasks:
             task.status = task_status(task.enabled, task.detections.all())
             fields = ["status", "updated_at"]
+            if task.pk in release_removed and task.release_summary_enabled:
+                task.release_summary_enabled = False
+                fields.append("release_summary_enabled")
             if task.pk in changed_scope:
                 task.schedule_revision += 1
                 task.next_check_at = now
@@ -1443,8 +1488,29 @@ class UpdateEventAdmin(DeletableReadOnlyAdmin):
     def display_details(self, obj):
         return self.display_json("details", localize_json_timestamps(obj.details, "first_failed_at"))
 
+    def get_readonly_fields(self, request, obj=None):
+        return (*super().get_readonly_fields(request, obj), "display_release_summary")
+
+    @admin.display(description="AI 摘要")
+    def display_release_summary(self, obj):
+        summary = obj.summary_result()
+        if summary["status"] == "not_generated":
+            return "未生成"
+        generated_at = summary["generated_at"]
+        rows = [("状态", obj.release_summary.get_status_display()), ("接入", summary["provider"] or "—"),
+                ("接入 ID", summary["provider_id"] or "—"), ("模型", summary["model"] or "—"),
+                ("生成时间", timezone.localtime(generated_at).isoformat(timespec="seconds") if generated_at else "—"),
+                ("输入截断", "是" if summary["input_truncated"] else "否")]
+        if summary["error"]:
+            rows.append(("原因", summary["error"]))
+        return format_html(
+            '{}<div class="whitespace-pre-wrap break-words">{}</div>',
+            format_html_join("", "<div>{} · {}</div>", rows), summary["text"],
+        )
+
     def get_deleted_objects(self, objs, request):
         deleted, counts, permissions, protected = super().get_deleted_objects(objs, request)
+        permissions.discard(ReleaseSummary._meta.verbose_name)
         if protected:
             permissions.discard(Delivery._meta.verbose_name)
         events = self.selected_for_deletion(objs).filter(incident_id__isnull=False)
@@ -1994,6 +2060,8 @@ class QueueRecordAdmin(ReadOnlyAdmin):
 
     @admin.display(description="关联监控任务")
     def related_task(self, obj):
+        if obj.task.deleted_at is not None:
+            return f"{obj.task.name}（已删除）"
         url = self.admin_site.get_model_admin(MonitorTask).task_runtime_url(obj.task)
         return format_html('<a href="{}">{}</a>', url, obj.task.name)
 

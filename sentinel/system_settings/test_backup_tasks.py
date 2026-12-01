@@ -8,9 +8,27 @@ from sentinel.monitoring.models import CredentialReference, Detection, MonitorTa
 
 from .backup_codec import BackupError
 from .backup_tasks import export_task_rows, restore_task_rows
+from .models import LLMProvider
 
 
 class TaskBackupTests(TestCase):
+    def test_summary_backup_preserves_alias_and_can_restore_a_suspended_provider_link(self):
+        provider = LLMProvider.objects.create(name="Summary", alias="summarizer", model="model", enabled=False,
+                                              base_url="http://127.0.0.1:8001/v1", encrypted_api_key="not-exported")
+        task = MonitorTask.objects.create(name="Release", owner="team", repo="project", release_summary_enabled=True,
+                                          release_summary_provider=provider)
+        Detection.objects.create(task=task, kind=Detection.Kind.RELEASE)
+        row, = export_task_rows()
+        self.assertEqual(row["release_summary"], {"enabled": True, "provider": "summarizer"})
+        self.assertNotIn("not-exported", str(row))
+        self.assertEqual(restore_task_rows([row], {}, {}), 0)
+        task.delete()
+        self.assertEqual(restore_task_rows([row], {}, {}), 1)
+        restored = MonitorTask.objects.get()
+        self.assertFalse(restored.enabled)
+        self.assertTrue(restored.release_summary_enabled)
+        self.assertEqual(restored.release_summary_provider, provider)
+
     def test_round_trip_preserves_all_configurations_and_restores_paused_without_execution_state(self):
         now = datetime(2026, 11, 26, 2, tzinfo=UTC)
         credentials = {

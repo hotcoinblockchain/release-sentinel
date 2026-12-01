@@ -4,7 +4,7 @@ from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from sentinel.system_settings.models import ProxyServer
+from sentinel.system_settings.models import LLMProvider, ProxyServer
 
 from ..models import CredentialReference, MonitorTask
 
@@ -27,7 +27,7 @@ class TaskLayoutAdminTests(TestCase):
             "interval_minutes": "15", "checks": ["tag"], "enabled": "on",
         }
 
-    def test_five_sections_and_first_render_match_each_source(self):
+    def test_sections_and_first_render_match_each_source(self):
         cases = (
             ("github", {"github_url", "api_access", "checks"}, {"gitlab_project", "git_auth", "web_url", "commit_branch"}),
             ("gitlab", {"gitlab_api_url", "gitlab_project", "checks"}, {"github_url", "git_auth", "web_url", "release_include"}),
@@ -40,7 +40,7 @@ class TaskLayoutAdminTests(TestCase):
                 response = self.client.get(self.add, {"source": source})
                 adminform = response.context["adminform"]
                 self.assertEqual([title for title, _ in adminform.fieldsets], [
-                    "基本信息", "数据源配置", "检测规则", "检查与网络", "通知与故障告警",
+                    "基本信息", "数据源配置", "检测规则", "检查与网络", "通知与故障告警", "AI 摘要",
                 ])
                 self.assertEqual(adminform.fieldsets[0][1]["fields"], ("name", "software_group", "source", "enabled"))
                 self.assertEqual(list(adminform.form.fields["source"].choices), [
@@ -52,7 +52,34 @@ class TaskLayoutAdminTests(TestCase):
                 self.assertFalse(inactive & shown)
                 self.assertTrue(hidden <= inactive)
                 self.assertIn("failure_threshold", inactive)
+                self.assertTrue({"release_summary_enabled", "release_summary_provider"} <= inactive)
                 self.assertNotContains(response, 'name="token_env"')
+
+    def test_summary_fields_are_conditional_and_require_a_provider(self):
+        options = self.client.post(self.add, {**self.data, "checks": ["release"], "name": ""})
+        self.assertNotIn("release_summary_enabled", options.context["inactive_task_fields"])
+        self.assertIn("release_summary_provider", options.context["inactive_task_fields"])
+        active = {**self.data, "checks": ["release"], "release_summary_enabled": "on"}
+        missing = self.client.post(self.add, active)
+        self.assertIn("release_summary_provider", missing.context["adminform"].form.errors)
+        self.assertNotIn("release_summary_provider", missing.context["inactive_task_fields"])
+        provider = LLMProvider.objects.create(name="Summary", alias="summary", model="model",
+                                              base_url="https://llm.example.test/v1")
+        self.assertRedirects(self.client.post(self.add, {**active, "release_summary_provider": provider.pk}), self.list)
+        task = MonitorTask.objects.get()
+        self.assertTrue(task.release_summary_enabled)
+        self.assertEqual(task.release_summary_provider, provider)
+
+        edit = reverse("admin:monitoring_monitortask_change", args=[task.pk])
+        response = self.client.get(edit)
+        formset = response.context["inline_admin_formsets"][0].formset
+        unchanged = {field.html_name: field.value() for field in formset.management_form}
+        for inline_form in formset.forms:
+            unchanged.update({field.html_name: field.value() for field in inline_form.hidden_fields()})
+        self.assertRedirects(self.client.post(edit, {**self.data, **unchanged}), self.list)
+        task.refresh_from_db()
+        self.assertFalse(task.release_summary_enabled)
+        self.assertEqual(task.release_summary_provider, provider)
 
     def test_invalid_post_keeps_selected_source_and_checks_without_validating_hidden_rows(self):
         response = self.client.post(self.add, {

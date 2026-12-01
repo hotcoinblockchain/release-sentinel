@@ -1,6 +1,7 @@
 import logging
 from datetime import timedelta
 from fnmatch import fnmatchcase
+from functools import partial
 from itertools import batched, islice
 from urllib.parse import quote
 from uuid import uuid4
@@ -12,7 +13,8 @@ from django.utils.dateparse import parse_datetime
 
 from .configuration import ALERT_FIELDS, reset_alert, task_status
 from .http_utils import release_notes_excerpt
-from .models import Delivery, Detection, MonitorTask, ObservedObject, QueueRecord, UpdateEvent
+from .models import Delivery, Detection, MonitorTask, ObservedObject, QueueRecord, ReleaseSummary, UpdateEvent
+from .release_summaries import prepare_summary
 from .source_errors import SourceError
 from .sources import task_source
 from .task_queue import (
@@ -78,7 +80,7 @@ def matches_patterns(name, rules):
     return (not include or fnmatchcase(name, include)) and not (exclude and fnmatchcase(name, exclude))
 
 
-def release_change(item, now, record, previous):
+def release_change(item, now, record, previous, *, capture_summary=False):
     upstream_at = parse_datetime(record["upstream_at"]) if record["upstream_at"] else None
     if item.task.source == MonitorTask.Source.GITLAB:
         phase = "scheduled" if upstream_at > now else "published"
@@ -96,6 +98,8 @@ def release_change(item, now, record, previous):
                 item, now, kind, record["tag"], details=event_details,
                 url=record["url"], upstream_at=upstream_at,
             )
+            if capture_summary:
+                change.summary_input = record.get("_summary_body"), record.get("_summary_body_truncated", False)
         seen.append(phase)
     return record["tag"], {**details, "seen_phases": seen, "url": record["url"]}, upstream_at, change
 
@@ -152,7 +156,12 @@ def store_observed(item, records, now, change_record):
 
 def store_list(item, result, now):
     records = dict(eligible_records(item, result))
-    change_record = release_change if item.kind == Detection.Kind.RELEASE else tag_change
+    if item.kind == Detection.Kind.RELEASE:
+        capture = (item.task.source == MonitorTask.Source.GITHUB and item.task.release_summary_enabled
+                   and getattr(result, "has_fresh_response", True))
+        change_record = partial(release_change, capture_summary=capture)
+    else:
+        change_record = tag_change
     events = store_observed(item, records, now, change_record)
     sample_field = "tag" if item.kind == Detection.Kind.RELEASE else "name"
     sample = [record[sample_field] for record in islice(records.values(), 5)]
@@ -265,6 +274,10 @@ def persist_events(item, events):
     if not events:
         return
     UpdateEvent.objects.bulk_create(events)
+    ReleaseSummary.objects.bulk_create([
+        prepare_summary(update, item.task.release_summary_provider, *update.summary_input)
+        for update in events if hasattr(update, "summary_input")
+    ])
     bound = item.task.channels.all()
     channels = list(bound.filter(enabled=True).values_list("pk", "target_revision"))
     deliveries = []
@@ -288,7 +301,7 @@ def persist_events(item, events):
 @transaction.atomic
 def save_result(snapshot, result=None, *, error=None):
     item = Detection.objects.select_related("task").filter(
-        pk=snapshot.pk, revision=snapshot.revision, enabled=True, task__enabled=True
+        pk=snapshot.pk, revision=snapshot.revision, enabled=True, task__enabled=True, task__deleted_at__isnull=True,
     ).first()
     if item is None:
         return None
@@ -328,7 +341,7 @@ def save_result(snapshot, result=None, *, error=None):
 
 @transaction.atomic
 def finish_check(snapshot, retry_at, *, executed, record_id, successes, event_count, errors):
-    task = MonitorTask.objects.filter(pk=snapshot.pk).first()
+    task = MonitorTask.objects.filter(pk=snapshot.pk, deleted_at__isnull=True).first()
     if task is None:
         return
     task.status = task_status(task.enabled, task.detections.all())
@@ -364,7 +377,7 @@ def finish_check(snapshot, retry_at, *, executed, record_id, successes, event_co
 
 def check_task(task_id, collector):
     with transaction.atomic():
-        task = MonitorTask.objects.filter(pk=task_id, enabled=True).first()
+        task = MonitorTask.objects.filter(pk=task_id, enabled=True, deleted_at__isnull=True).first()
         if task is None:
             return
         detections = list(task.detections.filter(enabled=True).order_by("pk"))
@@ -376,7 +389,9 @@ def check_task(task_id, collector):
     executed = False
     successes = event_count = 0
     errors = []
-    with tracked_task_attempt(record_id), task_source(collector, task) as source:
+    with tracked_task_attempt(record_id), task_source(
+        collector, task, capture_release_summary=task.release_summary_enabled,
+    ) as source:
         for item in detections:
             try:
                 result = source.scan(task, item)
@@ -457,7 +472,9 @@ def registry_preview(task, item, result=None, *, error=None):
 
 def check_connection(task_id, collector):
     with transaction.atomic():
-        task = MonitorTask.objects.select_related("proxy").filter(pk=task_id, connection_requested_at__isnull=False).first()
+        task = MonitorTask.objects.select_related("proxy").filter(
+            pk=task_id, connection_requested_at__isnull=False, deleted_at__isnull=True,
+        ).first()
         if task is None:
             return
         items = list(task.detections.filter(enabled=True).order_by("pk"))
@@ -496,6 +513,7 @@ def finish_connection(task, record_id, preview, errors):
     status = MonitorTask.ConnectionStatus
     changed = MonitorTask.objects.filter(
         pk=task.pk,
+        deleted_at__isnull=True,
         schedule_revision=task.schedule_revision,
         connection_request_revision=task.connection_request_revision,
     ).update(

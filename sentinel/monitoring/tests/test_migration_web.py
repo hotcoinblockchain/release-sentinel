@@ -18,7 +18,7 @@ from .test_migration_sources import old_digest
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
 class PhaseTwoMigrationTests(TransactionTestCase):
     before = ("monitoring", "0002_monitoring_sources")
-    after = ("monitoring", "0011_queuerecord")
+    after = ("monitoring", "0013_release_summaries")
 
     def test_upgrade_retains_legacy_sources_connection_results_and_cache(self):
         self.addCleanup(lambda: MigrationExecutor(connection).migrate([self.after]))

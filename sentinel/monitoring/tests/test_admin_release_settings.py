@@ -3,7 +3,7 @@ from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from ..models import Detection, MonitorTask
+from ..models import Detection, MonitorTask, ReleaseSummary, UpdateEvent
 
 
 class GithubReleaseNotificationAdminTests(TestCase):
@@ -100,3 +100,23 @@ class GithubReleaseNotificationAdminTests(TestCase):
         self.assertIn("notify_release_notes", invalid.context["inactive_task_fields"])
         self.assertRedirects(self.client.post(self.add, data), self.tasks)
         self.assertEqual(Detection.objects.get().rules, {"include": "v2.*", "exclude": ""})
+
+    def test_event_detail_shows_readonly_summary_and_excludes_the_input_snapshot(self):
+        task = MonitorTask.objects.create(name="Project", owner="demo", repo="project")
+        detection = task.detections.create(kind=Detection.Kind.RELEASE)
+        moment = timezone.now()
+        event = UpdateEvent.objects.create(
+            detection=detection, task_name=task.name, repository=task.repository, kind=Detection.Kind.RELEASE,
+            event_type=UpdateEvent.Type.RELEASE_PUBLISHED, new_value="v1.2.3", discovered_at=moment,
+        )
+        detail = reverse("admin:monitoring_updateevent_change", args=[event.pk])
+        self.assertContains(self.client.get(detail), "未生成")
+        ReleaseSummary.objects.create(event=event, status=ReleaseSummary.Status.SUCCEEDED, deadline_at=moment,
+                                      finished_at=moment, provider_alias="summary-fixture", model_name="fixture-model",
+                                      text="<b>摘要示例</b>", input_body="仅存储的输入快照", input_truncated=True)
+        response = self.client.get(detail)
+        self.assertContains(response, "已生成")
+        self.assertContains(response, "summary-fixture")
+        self.assertContains(response, "fixture-model")
+        self.assertContains(response, "&lt;b&gt;摘要示例&lt;/b&gt;")
+        self.assertNotContains(response, "仅存储的输入快照")

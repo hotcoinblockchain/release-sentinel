@@ -1,0 +1,326 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Event
+from unittest.mock import Mock, patch
+
+import httpx
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+
+from sentinel.system_settings.llm import Completion, LLMError, save_provider
+from sentinel.system_settings.models import LLMProvider
+
+from ..checking import check_connection, check_task
+from ..configuration import delete_monitor_task, queue_connection_tests, save_task_configuration
+from ..delivery import process_due, retry_failed
+from ..executor import run_cycle
+from ..github import ReleaseScan
+from ..models import Delivery, Detection, MonitorTask, ReleaseSummary, RequestCache, UpdateEvent, WebhookChannel
+from ..release_summaries import ReleaseSummaryWorker
+
+
+@override_settings(GITHUB_MIN_REQUEST_INTERVAL=0)
+@patch.dict("os.environ", {
+    "SUMMARY_HOOK": "https://webhook.example.test/summary",
+    "SUMMARY_LARK": "https://lark.example.test/summary",
+    "SUMMARY_BOT": "123:fixturebot",
+})
+class ReleaseSummaryTests(TransactionTestCase):
+    rules = {Detection.Kind.RELEASE: {"include_prereleases": True, "notify_release_notes": False}}
+
+    def setUp(self):
+        self.provider = LLMProvider.objects.create(
+            name="Fixture", alias="fixture", base_url="http://127.0.0.1:9999/v1", model="fixture-model",
+            max_input_chars=500,
+        )
+        self.task = MonitorTask(
+            name="Release task", owner="example", repo="project", release_summary_enabled=True,
+            release_summary_provider=self.provider,
+        )
+        save_task_configuration(self.task, self.rules)
+        self.hook = WebhookChannel.objects.create(name="Webhook", url_env="SUMMARY_HOOK")
+        self.task.channels.add(self.hook)
+        self.collector = Mock()
+        self.scan(1, "Baseline")
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(self.pool.shutdown)
+
+    def scan(self, release_id, body, *, fresh=True, prerelease=False):
+        url = f"https://github.com/example/project/releases/tag/v{release_id}"
+        records = ReleaseScan()
+        record = {
+            "id": release_id, "tag": f"v{release_id}", "title": f"Release {release_id}",
+            "draft": False, "prerelease": prerelease, "upstream_at": None,
+            "url": url, "release_notes": (body or "legacy short excerpt")[:256],
+        }
+        if body is not None:
+            record["_summary_body"] = body
+        records.append(record)
+        records.has_fresh_response = fresh
+        self.collector.scan.return_value = records
+        check_task(self.task.pk, self.collector)
+        return records
+
+    def finish_worker(self, worker):
+        worker.tick()
+        worker.current[1].result(timeout=5)
+        worker.tick()
+
+    def test_one_async_result_reaches_all_channels_and_survives_retry_and_restart(self):
+        telegram = WebhookChannel.objects.create(
+            name="Telegram", kind="telegram", bot_token_env="SUMMARY_BOT", chat_id="123",
+        )
+        lark = WebhookChannel.objects.create(name="Lark", kind="lark", url_env="SUMMARY_LARK")
+        self.task.channels.add(telegram, lark)
+        self.assertFalse(UpdateEvent.objects.exists())
+        self.assertFalse(ReleaseSummary.objects.exists())
+        self.scan(2, None, fresh=False)
+        self.assertEqual(UpdateEvent.objects.get(new_value="v2").summary_result()["status"], "not_generated")
+        Delivery.objects.filter(event__new_value="v2").delete()
+        queue_connection_tests([self.task.pk])
+        check_connection(self.task.pk, self.collector)
+        self.assertFalse(ReleaseSummary.objects.exists())
+
+        body = "更新" * 149 + "摘要输入的 256 字符之后" + "修复" * 250
+        self.scan(3, body, prerelease=True)
+        update = UpdateEvent.objects.get(new_value="v3")
+        self.assertEqual(update.event_type, UpdateEvent.Type.RELEASE_PRERELEASED)
+        self.assertEqual(update.release_summary.input_body, body[:500])
+        self.assertTrue(update.release_summary.input_truncated)
+        self.assertEqual(update.details["release_notes"], body[:256])
+        summary_text = "改善发布流程。\n" + "修复命令兼容性。" * 800
+        contacted, unblock = Event(), Event()
+        received = {}
+
+        def generate(config, **options):
+            self.assertFalse(connection.in_atomic_block)
+            request = json.loads(options["user_message"])
+            self.assertEqual((request["notes"], request["repository"], request["url"]), (body[:500], "example/project", update.url))
+            self.assertTrue(request["input_truncated"])
+            contacted.set()
+            self.assertTrue(unblock.wait(5))
+            return Completion(summary_text, "reported-model", 1)
+
+        def receive(request):
+            received[request.url.host] = json.loads(request.content)
+            if request.url.host == "webhook.example.test" and not received[request.url.host].get("release_summary"):
+                return httpx.Response(204)
+            if request.url.host == "webhook.example.test" and model.call_count == 1 and first_send[0]:
+                first_send[0] = False
+                return httpx.Response(400)
+            if request.url.host == "api.telegram.org":
+                self.assertLessEqual(len(received[request.url.host]["text"].encode("utf-16-le")) // 2, 4096)
+            if request.url.host == "lark.example.test":
+                self.assertLessEqual(len(request.content), 20000)
+            return httpx.Response(200, json={"code": 0, "ok": True})
+
+        first_send = [True]
+        with (
+            patch("sentinel.monitoring.release_summaries.generate", side_effect=generate) as model,
+            httpx.Client(transport=httpx.MockTransport(receive)) as notifications,
+        ):
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            worker.tick()
+            try:
+                self.assertTrue(contacted.wait(5))
+                self.assertEqual(process_due(notifications, 10), 0)
+                other = MonitorTask.objects.create(name="Other task", owner="example", repo="other")
+                Detection.objects.create(task=other, kind=Detection.Kind.TAG, rules={})
+                self.collector.scan.return_value = []
+                Delivery.objects.create(channel=self.hook, payload={"event_type": "test"})
+                run_cycle(self.collector, notifications, worker)
+                other.refresh_from_db()
+                self.assertEqual(other.status, MonitorTask.Status.OK)
+                self.assertEqual(received["webhook.example.test"]["event_type"], "test")
+            finally:
+                unblock.set()
+            worker.current[1].result(timeout=5)
+            worker.tick()
+            summary = ReleaseSummary.objects.get(event=update)
+            self.assertEqual((summary.status, summary.model_name, summary.text), ("succeeded", "reported-model", summary_text))
+            self.assertEqual(process_due(notifications, 10), 3)
+            webhook_payload = received["webhook.example.test"]
+            self.assertEqual(webhook_payload["release_summary"]["text"], summary_text)
+            self.assertNotIn("release_notes", webhook_payload["details"])
+            self.assertNotIn("notes", webhook_payload["release_summary"])
+            self.assertIn("AI 摘要（基于截断后的原文）", received["api.telegram.org"]["text"])
+            self.assertIn(update.url, received["api.telegram.org"]["text"])
+            card = received["lark.example.test"]["card"]
+            self.assertIn("AI 摘要", str(card))
+            self.assertIn(update.url, str(card))
+            self.assertNotIn("Release notes", str(card))
+            failed = Delivery.objects.get(event=update, channel=self.hook)
+            self.assertEqual(retry_failed([failed.pk]), 1)
+            ReleaseSummaryWorker(self.pool, self.collector).tick()
+            self.assertEqual(process_due(notifications, 10), 1)
+            self.assertEqual(received["webhook.example.test"], webhook_payload)
+            model.assert_called_once()
+
+    def test_old_excerpt_requires_targeted_fetch_and_failures_keep_detection_healthy(self):
+        simulated = (
+            LLMError("authorization", "模型服务认证失败。"),
+            LLMError("timeout", "模型请求超时。"),
+            LLMError("empty_output", "模型没有返回文本。"),
+        )
+        body = "Text beyond the old excerpt " * 17
+        self.collector.release_summary_body.return_value = (body, False)
+        with patch("sentinel.monitoring.release_summaries.generate", side_effect=simulated) as model:
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            for release_id, error in enumerate(simulated, start=2):
+                self.scan(release_id, None)
+                summary = ReleaseSummary.objects.get(event__new_value=f"v{release_id}")
+                self.assertIsNone(summary.input_body)
+                self.finish_worker(worker)
+                summary.refresh_from_db()
+                self.assertEqual(summary.status, "failed")
+                self.assertIn(error.category, summary.error)
+                self.assertEqual(summary.input_body, body)
+                self.assertNotIn("release_summary", Delivery.objects.get(event_id=summary.pk).payload)
+                self.assertEqual(self.collector.release_summary_body.call_args.args[1], release_id)
+                self.assertEqual(json.loads(model.call_args.kwargs["user_message"])["notes"], body)
+            self.scan(5, " ")
+            worker.tick()
+            self.assertEqual(ReleaseSummary.objects.get(event__new_value="v5").status, "skipped")
+            self.assertEqual(model.call_count, 3)
+        self.assertEqual(self.task.detections.get().consecutive_failures, 0)
+        self.assertFalse(UpdateEvent.objects.filter(event_type="source_failed").exists())
+        with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(204))) as client:
+            self.assertEqual(process_due(client, 10), 4)
+
+    def test_restart_expiry_close_and_delete_cannot_revive_pending_or_running_summary(self):
+        self.scan(2, "已发出的请求")
+        ReleaseSummary.objects.update(status="running", started_at=timezone.now())
+        self.scan(3, "到期的正文")
+        ReleaseSummary.objects.filter(event__new_value="v3").update(deadline_at=timezone.now() - timedelta(seconds=1))
+        self.scan(4, "停用前等待的正文")
+        self.provider.enabled = False
+        save_provider(self.provider)
+        self.provider.enabled = True
+        save_provider(self.provider)
+        self.assertEqual(set(ReleaseSummary.objects.values_list("status", flat=True)), {"canceled"})
+
+        self.scan(5, "等待中")
+        ReleaseSummary.objects.filter(event__new_value="v5").update(status="running", started_at=timezone.now())
+        self.scan(6, "期限已过")
+        ReleaseSummary.objects.filter(event__new_value="v6").update(deadline_at=timezone.now() - timedelta(seconds=1))
+        contacted, unblock = Event(), Event()
+
+        def generate(*args, **kwargs):
+            contacted.set()
+            self.assertTrue(unblock.wait(5))
+            return Completion("迟到摘要", "fixture-model", 1)
+
+        with patch("sentinel.monitoring.release_summaries.generate", side_effect=generate) as model:
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            worker.tick()
+            self.assertIn("interrupted", ReleaseSummary.objects.get(event__new_value="v5").error)
+            self.assertIn("timeout", ReleaseSummary.objects.get(event__new_value="v6").error)
+            self.scan(7, "请求进行中")
+            worker.tick()
+            try:
+                self.assertTrue(contacted.wait(5))
+                baseline = self.task.detections.values_list("generation", "initialized_at", "revision").get()
+                self.task.refresh_from_db()
+                schedule = self.task.schedule_revision, self.task.next_check_at
+                self.task.release_summary_enabled = False
+                save_task_configuration(self.task, self.rules)
+                self.task.refresh_from_db()
+                self.assertEqual((self.task.schedule_revision, self.task.next_check_at), schedule)
+                self.assertEqual(self.task.detections.values_list("generation", "initialized_at", "revision").get(), baseline)
+                self.assertEqual(ReleaseSummary.objects.get(event__new_value="v7").status, "canceled")
+            finally:
+                unblock.set()
+            worker.current[1].result(timeout=5)
+            worker.tick()
+            self.assertNotIn("release_summary", Delivery.objects.get(event__new_value="v7").payload)
+            self.task.release_summary_enabled = True
+            save_task_configuration(self.task, self.rules)
+            self.scan(8, "删除前等待的正文")
+            self.assertEqual(delete_monitor_task(self.task.pk), "deleted")
+            worker.tick()
+            self.assertEqual(ReleaseSummary.objects.get(event__new_value="v8").status, "canceled")
+            self.assertEqual(Delivery.objects.get(event__new_value="v8").status, "canceled")
+            model.assert_called_once()
+
+    def test_wait_deadline_releases_original_payload_while_model_is_still_running(self):
+        self.scan(2, "待摘要的内容")
+        contacted, unblock = Event(), Event()
+
+        def generate(*args, **kwargs):
+            contacted.set()
+            self.assertTrue(unblock.wait(5))
+            return Completion("超时后返回的摘要", "fixture-model", 1)
+
+        payloads = []
+
+        def receive(request):
+            payloads.append(json.loads(request.content))
+            return httpx.Response(204)
+
+        with (
+            patch("sentinel.monitoring.release_summaries.generate", side_effect=generate),
+            httpx.Client(transport=httpx.MockTransport(receive)) as client,
+        ):
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            worker.tick()
+            try:
+                self.assertTrue(contacted.wait(5))
+                summary = ReleaseSummary.objects.get()
+                ReleaseSummary.objects.update(deadline_at=timezone.now() - timedelta(seconds=1))
+                worker.tick()
+                self.assertFalse(worker.current[1].done())
+                self.assertEqual(process_due(client, 10), 1)
+                summary.refresh_from_db()
+                self.assertEqual(summary.status, "failed")
+                self.assertIn("timeout", summary.error)
+            finally:
+                unblock.set()
+            worker.current[1].result(timeout=5)
+            worker.tick()
+            self.assertEqual(process_due(client, 10), 0)
+        self.assertEqual(len(payloads), 1)
+        self.assertNotIn("release_summary", payloads[0])
+
+
+class ReleaseSummaryMigrationTests(TransactionTestCase):
+    def test_upgrade_preserves_existing_release_state_and_defaults_to_disabled(self):
+        before = ("monitoring", "0012_monitortask_deleted_at")
+        after = ("monitoring", "0013_release_summaries")
+        executor = MigrationExecutor(connection)
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate([after]))
+        executor.migrate([before])
+        old = executor.loader.project_state([before]).apps
+        task = old.get_model("monitoring", "MonitorTask").objects.create(name="Legacy", owner="example", repo="project")
+        value = {"count": 1, "sample": ["v1"]}
+        now = timezone.now()
+        detection = old.get_model("monitoring", "Detection").objects.create(
+            task_id=task.pk, kind="release", generation=7, initialized_at=now, last_value=value,
+        )
+        event = old.get_model("monitoring", "UpdateEvent").objects.create(
+            detection_id=detection.pk, task_name="Legacy", repository="example/project", kind="release",
+            event_type="release_published", new_value="v1", discovered_at=now,
+        )
+        channel = old.get_model("monitoring", "WebhookChannel").objects.create(name="Legacy")
+        payload = {"event_id": str(event.pk), "details": {"release_notes": "existing excerpt"}}
+        delivery = old.get_model("monitoring", "Delivery").objects.create(
+            event_id=event.pk, channel_id=channel.pk, payload=payload,
+        )
+        cache = old.get_model("monitoring", "RequestCache").objects.create(
+            key="prior-conditional-cache", etag='"prior"', payload=[{"id": 1, "release_notes": "existing excerpt"}],
+        )
+
+        MigrationExecutor(connection).migrate([after])
+
+        current = MonitorTask.objects.get(pk=task.pk)
+        self.assertFalse(current.release_summary_enabled)
+        self.assertIsNone(current.release_summary_provider_id)
+        self.assertEqual(current.config_id, task.config_id)
+        item = Detection.objects.get(pk=detection.pk)
+        self.assertEqual((item.generation, item.initialized_at, item.last_value), (7, now, value))
+        self.assertEqual(UpdateEvent.objects.get(pk=event.pk).summary_result()["status"], "not_generated")
+        self.assertEqual(Delivery.objects.get(pk=delivery.pk).payload, payload)
+        entry = RequestCache.objects.get(pk=cache.pk)
+        self.assertEqual((entry.etag, entry.payload), (cache.etag, cache.payload))

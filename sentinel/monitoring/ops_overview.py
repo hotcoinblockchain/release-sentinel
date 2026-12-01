@@ -23,7 +23,7 @@ def monitoring_overview(request, admin_site):
 
     now = timezone.now()
     exception_statuses = (MonitorTask.Status.PARTIAL, MonitorTask.Status.FAILED)
-    tasks = MonitorTask.objects.aggregate(
+    tasks = MonitorTask.objects.filter(deleted_at__isnull=True).aggregate(
         active_count=Count("pk", filter=Q(enabled=True)),
         paused_count=Count("pk", filter=Q(enabled=False)),
         exception_count=Count("pk", filter=Q(enabled=True, status__in=exception_statuses)),
@@ -34,7 +34,9 @@ def monitoring_overview(request, admin_site):
         retry=Count("pk", filter=Q(status=Delivery.Status.RETRY)),
         failed=Count("pk", filter=Q(status=Delivery.Status.FAILED)),
     )
-    detections = Detection.objects.select_related("task").order_by(F("last_checked_at").desc(nulls_last=True), "pk")
+    detections = Detection.objects.filter(task__deleted_at__isnull=True).select_related("task").order_by(
+        F("last_checked_at").desc(nulls_last=True), "pk",
+    )
     attention = detections.filter(task__enabled=True, enabled=True, consecutive_failures__gt=0)[:8]
     detection_page = Paginator(detections, 50).get_page(request.GET.get("page"))
     detections = list(detection_page)

@@ -1,6 +1,7 @@
 import ipaddress
 import re
 
+import httpx
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
@@ -105,3 +106,53 @@ class ProxyServer(models.Model):
     def __str__(self):
         status = "" if self.enabled else "（已停用）"
         return f"{self.name} · {self.get_scheme_display()}{status}"
+
+
+def validate_llm_base_url(value):
+    try:
+        url = httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        raise ValidationError("请输入有效的 HTTP 或 HTTPS API Base URL。") from None
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValidationError("请输入有效的 HTTP 或 HTTPS API Base URL。")
+    if url.userinfo or "?" in value or "#" in value:
+        raise ValidationError("API Base URL 不可包含认证信息、查询参数或片段。")
+
+
+class LLMProvider(models.Model):
+    name = models.CharField("名称", max_length=150)
+    alias = models.SlugField("唯一别名", max_length=100, unique=True, help_text="用于监控任务引用。")
+    enabled = models.BooleanField("启用", default=True)
+    base_url = models.CharField(
+        "API Base URL", max_length=500, validators=[validate_llm_base_url],
+        help_text="OpenAI-compatible 接口地址，通常以 /v1 结尾。",
+    )
+    encrypted_api_key = models.TextField(blank=True, editable=False)
+    model = models.CharField("模型名称", max_length=200)
+    proxy = models.ForeignKey(
+        ProxyServer, verbose_name="代理", on_delete=models.PROTECT, related_name="llm_providers", null=True, blank=True,
+    )
+    timeout_seconds = models.PositiveSmallIntegerField(
+        "请求超时（秒）", default=20, validators=[MinValueValidator(1), MaxValueValidator(120)],
+    )
+    wait_seconds = models.PositiveSmallIntegerField(
+        "通知等待摘要上限（秒）", default=30, validators=[MinValueValidator(1), MaxValueValidator(300)],
+    )
+    max_input_chars = models.PositiveIntegerField(
+        "正文输入上限（字符）", default=20000, validators=[MinValueValidator(256), MaxValueValidator(200000)],
+    )
+    max_output_tokens = models.PositiveSmallIntegerField(
+        "生成上限（tokens）", default=800, validators=[MinValueValidator(1), MaxValueValidator(8192)],
+    )
+
+    class Meta:
+        verbose_name = "LLM 接入"
+        verbose_name_plural = "LLM 接入"
+        ordering = ("name", "pk")
+
+    @property
+    def is_available(self):
+        return self.enabled and (self.proxy_id is None or self.proxy.enabled)
+
+    def __str__(self):
+        return self.name

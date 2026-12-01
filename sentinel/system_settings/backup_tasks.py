@@ -21,13 +21,17 @@ from sentinel.monitoring.registry_config import (
     normalize_registry_token,
 )
 from sentinel.monitoring.source_config import normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url
-from sentinel.monitoring.task_config_io import DETECTION_RULES
+from sentinel.monitoring.task_config_io import (
+    DETECTION_RULES, ReleaseSummaryConfigError, release_summary_fields, release_summary_settings,
+)
 from sentinel.monitoring.web_versions import MAX_PATTERN_LENGTH, validate_version_rules
 
 from .backup_codec import BackupError
 
 
-CONFIG_FIELDS = tuple(field for field in TASK_FIELDS if field not in ("enabled", "proxy", *REGISTRY_TARGET_FIELDS))
+CONFIG_FIELDS = tuple(field for field in TASK_FIELDS if field not in (
+    "enabled", "proxy", "release_summary_enabled", "release_summary_provider", *REGISTRY_TARGET_FIELDS,
+))
 ROW_FIELDS = {*CONFIG_FIELDS, "config_id", "channels", "detections"}
 REGISTRY_CONFIG_FIELDS = tuple(field for field in REGISTRY_TARGET_FIELDS if field != "registry_token_encrypted")
 REGISTRY_ROW_FIELDS = {*REGISTRY_CONFIG_FIELDS, "registry_token"}
@@ -40,7 +44,9 @@ REFERENCE_KINDS = {
 
 
 def _task_queryset():
-    return MonitorTask.objects.select_related(*REFERENCE_KINDS, "proxy").prefetch_related("detections", "channels")
+    return MonitorTask.objects.select_related(*REFERENCE_KINDS, "proxy", "release_summary_provider").prefetch_related(
+        "detections", "channels",
+    )
 
 
 @sensitive_variables()
@@ -49,6 +55,8 @@ def _task_row(task):
     for field in REFERENCE_KINDS:
         reference = fields[field]
         fields[field] = reference.alias if reference is not None else None
+    if task.release_summary_enabled or task.release_summary_provider_id:
+        fields["release_summary"] = release_summary_settings(task)
     if task.is_registry_source:
         fields.update({name: getattr(task, name) for name in REGISTRY_CONFIG_FIELDS})
         fields["registry_token"] = decrypt_secret(task.registry_token_encrypted) if task.registry_token_encrypted else ""
@@ -66,7 +74,7 @@ def _task_row(task):
 
 @sensitive_variables()
 def export_task_rows() -> list[dict]:
-    return [_task_row(task) for task in _task_queryset().order_by("config_id")]
+    return [_task_row(task) for task in _task_queryset().filter(deleted_at__isnull=True).order_by("config_id")]
 
 
 def _credential(alias, field, credentials):
@@ -190,7 +198,7 @@ def _detections(rows, source):
 
 @sensitive_variables()
 def _prepare_task(row, credentials, channels):
-    if not isinstance(row, dict) or set(row) - {"proxy", *REGISTRY_ROW_FIELDS} != ROW_FIELDS:
+    if not isinstance(row, dict) or set(row) - {"proxy", "release_summary", *REGISTRY_ROW_FIELDS} != ROW_FIELDS:
         raise BackupError("任务配置字段不完整或包含未知字段。")
     raw_id = row["config_id"]
     try:
@@ -233,7 +241,15 @@ def _prepare_task(row, credentials, channels):
         proxy = proxy_for_alias(alias)
     except ValueError as error:
         raise BackupError(str(error)) from None
-    task = MonitorTask(config_id=identity, enabled=False, status=MonitorTask.Status.PAUSED, proxy=proxy, **fields)
+    try:
+        summary = release_summary_fields(row.get("release_summary", {}))
+    except ReleaseSummaryConfigError as error:
+        raise BackupError(str(error)) from None
+    task = MonitorTask(
+        config_id=identity, enabled=False, status=MonitorTask.Status.PAUSED, proxy=proxy, **fields,
+        release_summary_enabled=summary["release_summary_enabled"],
+        release_summary_provider_id=summary["release_summary_provider"],
+    )
     try:
         task.full_clean(validate_unique=False)
     except ValidationError as error:
@@ -241,11 +257,19 @@ def _prepare_task(row, credentials, channels):
 
     _validate_target(task)
     detections = _detections(row["detections"], task.source)
+    if task.release_summary_enabled and (task.source != MonitorTask.Source.GITHUB or not task.release_summary_provider_id
+                                         or not any(item["kind"] == Detection.Kind.RELEASE and item["enabled"]
+                                                    for item in detections)):
+        raise BackupError("启用 AI 摘要需要 GitHub Release 检测项和已配置的 LLM 接入。")
     links = _channel_objects(row["channels"], channels)
     canonical = {
         **row, **registry_fields, "config_id": str(identity), "proxy": alias, "detections": detections,
         "channels": sorted(row["channels"]),
     }
+    if task.release_summary_enabled or task.release_summary_provider_id:
+        canonical["release_summary"] = release_summary_settings(task)
+    else:
+        canonical.pop("release_summary", None)
     return task, detections, links, canonical
 
 
@@ -265,6 +289,8 @@ def restore_task_rows(rows, credentials, channels) -> int:
 
     existing = _task_queryset().in_bulk(plans, field_name="config_id")
     for identity, current in existing.items():
+        if current.deleted_at is not None:
+            raise BackupError("备份中的任务标识对应已删除的任务。")
         if _task_row(current) != plans[identity][3]:
             raise BackupError("备份中的任务配置与已有同标识任务不一致。")
 

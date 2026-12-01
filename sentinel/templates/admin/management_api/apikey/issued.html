@@ -1,0 +1,14 @@
+{% extends "admin/base_site.html" %}
+{% load unfold %}
+
+{% block content %}
+  <section class="border border-base-200 rounded-default p-4 dark:border-base-800">
+    <h2 class="font-semibold text-important">API Key 已创建</h2>
+    <p class="my-2">复制并妥善保存完整 Key。本页只显示一次。</p>
+    <label for="issued-key" class="block mb-2">完整 Key</label>
+    <input id="issued-key" type="text" value="{{ token }}" readonly autocomplete="off" spellcheck="false"
+           class="block w-full mb-4 border border-base-200 rounded-default p-2 font-mono dark:bg-base-900 dark:border-base-700">
+    {% url "admin:management_api_apikey_changelist" as list_url %}
+    {% component "unfold/components/button.html" with href=list_url variant="default" %}返回 API 管理{% endcomponent %}
+  </section>
+{% endblock %}

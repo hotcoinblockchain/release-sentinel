@@ -1,7 +1,9 @@
+import re
+
 from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import Http404, HttpResponse, HttpResponseBadRequest, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -20,8 +22,9 @@ from sentinel.monitoring.source_errors import SourceError
 
 from .backup_codec import MAX_BACKUP_BYTES, MAX_BACKUP_PASSWORD_LENGTH, MIN_BACKUP_PASSWORD_LENGTH, BackupError
 from .backup_config import create_backup, restore_backup
+from .llm import LLMError, probe_provider, save_provider
 from .models import (
-    MAX_RETENTION_DAYS, ConfigurationBackup, LogRetentionSettings, ProxyServer, validate_proxy_credentials,
+    MAX_RETENTION_DAYS, ConfigurationBackup, LLMProvider, LogRetentionSettings, ProxyServer, validate_proxy_credentials,
 )
 
 
@@ -143,6 +146,89 @@ class ProxyServerAdmin(ModelAdmin):
     @method_decorator(sensitive_post_parameters("username", "password"))
     def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
         return super().changeform_view(request, object_id, form_url, extra_context)
+
+
+class LLMProviderForm(forms.ModelForm):
+    api_key = forms.CharField(
+        label="API Key", required=False, max_length=4096,
+        widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
+        help_text="无需认证的服务可留空。清空后使用无认证请求。",
+    )
+
+    class Meta:
+        model = LLMProvider
+        fields = (
+            "name", "alias", "enabled", "base_url", "api_key", "model", "proxy", "timeout_seconds", "wait_seconds",
+            "max_input_chars", "max_output_tokens",
+        )
+
+    @sensitive_variables()
+    def __init__(self, *args, keep_api_key=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        if "proxy" in self.fields:
+            self.fields["proxy"].queryset = ProxyServer.objects.filter(Q(enabled=True) | Q(pk=self.instance.proxy_id))
+        if keep_api_key:
+            self.fields.pop("api_key", None)
+        elif "api_key" in self.fields and not self.is_bound and self.instance.encrypted_api_key:
+            try:
+                self.initial["api_key"] = decrypt_secret(self.instance.encrypted_api_key)
+            except SourceError:
+                self.fields["api_key"].help_text = "无法读取已保存的 API Key，请重新填写。"
+
+    @sensitive_variables()
+    def clean_api_key(self):
+        value = self.cleaned_data["api_key"]
+        if value and re.fullmatch(r"[!-~]+", value) is None:
+            raise forms.ValidationError("API Key 不能含有空白或非 ASCII 字符。")
+        try:
+            self.instance.encrypted_api_key = encrypt_secret(value) if value else ""
+        except SourceError as error:
+            raise forms.ValidationError(str(error)) from None
+        return value
+
+
+@admin.register(LLMProvider)
+class LLMProviderAdmin(ModelAdmin):
+    form = LLMProviderForm
+    list_display = ("name", "alias", "model", "enabled", "proxy")
+    list_filter = ("enabled",)
+    list_select_related = ("proxy",)
+    search_fields = ("name", "alias", "model")
+    actions = ("test_model",)
+
+    def get_fieldsets(self, request, obj=None):
+        fields = self.form.Meta.fields[:7]
+        if obj is not None and not self.has_change_permission(request, obj):
+            fields = tuple(field for field in fields if field != "api_key")
+        return [
+            (None, {"fields": fields}),
+            ("高级设置", {"fields": self.form.Meta.fields[7:], "classes": ("collapse",)}),
+        ]
+
+    @method_decorator(sensitive_post_parameters("api_key"))
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        return super().changeform_view(request, object_id, form_url, extra_context)
+
+    def save_model(self, request, obj, form, change):
+        save_provider(obj)
+
+    @admin.action(permissions=["change"], description="测试模型")
+    def test_model(self, request, queryset):
+        selected = list(queryset.select_related("proxy")[:2])
+        if len(selected) != 1:
+            self.message_user(request, "请每次选择一个 LLM 接入配置进行模型测试。", messages.WARNING)
+            return
+        provider = selected[0]
+        if not self.has_change_permission(request, provider):
+            raise PermissionDenied
+        try:
+            result = probe_provider(provider)
+        except LLMError as error:
+            self.message_user(request, f"模型测试失败（{error.elapsed_ms} ms）。{error}", messages.ERROR)
+        else:
+            self.message_user(
+                request, f"模型 {result.model} 响应（{result.elapsed_ms} ms）。{result.text}", messages.SUCCESS,
+            )
 
 
 class LogRetentionForm(forms.ModelForm):
