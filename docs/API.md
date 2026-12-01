@@ -1,6 +1,6 @@
 # Release Sentinel 管理 API
 
-在「系统设置 → API 管理」为实际调用用户创建 Key。完整值只在创建成功页显示。一个用户可有多把 Key，可独立停用或设置到期时间。Key 随所属用户停用并立即失效。管理员可从同一页打开 OpenAPI 文档，本地地址为 `/api/v1/openapi.json`。
+在「系统设置 → API 管理」为实际调用用户创建 Key。完整值只在创建成功页显示，数据库保存用于校验的哈希。遗失完整值时，创建新 Key 并更新调用方，再删除旧 Key。一个用户可有多把 Key，可独立停用、设置到期时间，或由超级管理员在详情页和列表中确认删除。删除或停用后，该 Key 的后续请求返回 `401`。所属用户停用也会使其 Key 立即失效。从 API 管理可打开 `/api/v1/openapi.json` 查看 OpenAPI 文档。
 
 请求使用 `Authorization: Bearer <API_KEY>`。Key 沿用所属用户的 Django 权限。任务查看、新建、编辑和删除分别需要 `view_monitortask`、`add_monitortask`、`change_monitortask`、`delete_monitortask`。启停、立即检查、连接测试和通过写入配置启用任务需要 `operate_monitortask`。请给 Agent 所属用户分配所需的最小权限。
 

@@ -1,8 +1,9 @@
 from datetime import timedelta
 
+from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
-from django.test import TestCase
+from django.test import Client, TestCase
 from django.urls import resolve, reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -71,6 +72,55 @@ class APIKeyTests(TestCase):
         self.user.save(update_fields=["is_staff"])
         self.client.force_login(self.user)
         self.assertEqual(self.client.get(index).status_code, 403)
+
+    def test_admin_deletion_requires_confirmation_and_csrf_and_revokes_only_the_selected_key(self):
+        second, token = issue_key(name="Another key", user=self.user)
+        self.authorize()
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+        browser = Client(enforce_csrf_checks=True)
+        browser.force_login(get_user_model().objects.create_superuser(username="delete-admin"))
+        change = reverse("admin:management_api_apikey_change", args=[self.key.pk])
+        delete = reverse("admin:management_api_apikey_delete", args=[self.key.pk])
+        index = reverse("admin:management_api_apikey_changelist")
+
+        self.assertContains(browser.get(change), delete)
+        confirmation = browser.get(delete)
+        self.assertContains(confirmation, 'name="post" value="yes"')
+        self.assertNotContains(confirmation, self.token)
+        self.assertEqual(browser.post(delete, {"post": "yes"}).status_code, 403)
+        self.assertTrue(APIKey.objects.filter(pk=self.key.pk).exists())
+
+        csrf_data = {"post": "yes", "csrfmiddlewaretoken": browser.cookies["csrftoken"].value}
+        self.assertRedirects(browser.post(delete, csrf_data), index)
+        self.assertFalse(APIKey.objects.filter(pk=self.key.pk).exists())
+        self.assertTrue(get_user_model().objects.filter(pk=self.user.pk).exists())
+        self.assertTrue(APIKey.objects.filter(pk=second.pk).exists())
+        self.assertEqual(self.client.get(self.url).status_code, 401)
+        self.authorize(token)
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+
+    def test_admin_batch_deletion_requires_superuser_and_confirmation(self):
+        second, _ = issue_key(name="Another key", user=self.user)
+        selected = [self.key.pk, second.pk]
+        bulk = {"action": "delete_selected", ACTION_CHECKBOX_NAME: selected}
+        delete = reverse("admin:management_api_apikey_delete", args=[self.key.pk])
+        index = reverse("admin:management_api_apikey_changelist")
+
+        self.user.is_staff = True
+        self.user.save(update_fields=["is_staff"])
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(delete).status_code, 403)
+        self.assertEqual(self.client.post(delete, {"post": "yes"}).status_code, 403)
+        self.assertEqual(self.client.post(index, {**bulk, "post": "yes"}).status_code, 403)
+        self.assertEqual(APIKey.objects.filter(pk__in=selected).count(), 2)
+
+        self.client.force_login(get_user_model().objects.create_superuser(username="batch-delete-admin"))
+        self.assertContains(self.client.get(index), 'data-bulk-action="delete_selected"')
+        confirmation = self.client.post(index, {**bulk, "index": "0"})
+        self.assertContains(confirmation, 'name="post" value="yes"')
+        self.assertEqual(APIKey.objects.filter(pk__in=selected).count(), 2)
+        self.assertRedirects(self.client.post(index, {**bulk, "post": "yes"}), index)
+        self.assertFalse(APIKey.objects.filter(pk__in=selected).exists())
 
     def test_openapi_has_bearer_auth_and_mutation_routes(self):
         response = self.client.get(reverse("management-api-openapi"))

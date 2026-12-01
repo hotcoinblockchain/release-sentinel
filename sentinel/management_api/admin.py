@@ -16,7 +16,7 @@ class APIKeyAdmin(ModelAdmin):
     list_select_related = ("user",)
     fields = ("name", "user", "enabled", "expires_at", "prefix", "created_at", "last_used_at")
     readonly_fields = ("prefix", "created_at", "last_used_at")
-    actions = None
+    actions = ("delete_selected",)
 
     def has_view_permission(self, request, obj=None):
         return request.user.is_superuser
@@ -28,7 +28,7 @@ class APIKeyAdmin(ModelAdmin):
         return request.user.is_superuser
 
     def has_delete_permission(self, request, obj=None):
-        return False
+        return request.user.is_superuser
 
     def get_readonly_fields(self, request, obj=None):
         if obj is not None:

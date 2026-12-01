@@ -6,3 +6,8 @@
   {% component "unfold/components/button.html" with href=openapi_url variant="default" %}接口文档{% endcomponent %}
   {{ block.super }}
 {% endblock %}
+
+{% block content %}
+  <p class="mb-4 text-subtle">完整 Key 只在创建时显示。遗失后可创建新 Key、更新调用方，再删除旧 Key。删除后立即失效。</p>
+  {{ block.super }}
+{% endblock %}
