@@ -28,7 +28,9 @@
 
 官网和下载目录的版本正则需要命名组 `(?P<version>...)`。通用 Git 的 `git_auth` 支持 `anonymous`、`https_token`、`ssh_agent`、`ssh_key`。检查具体字段及类型时可参照 OpenAPI。
 
-首次观测适用于 GitHub／GitLab Release、三种 Git 来源的 Commit、官网或目录 `single`／`max`、npm `dist_tag` 和 Docker Hub `digest`。GitHub 和 GitLab 的 Release 筛选匹配 `tag_name`，`include`、`exclude` 分别接受区分大小写的 glob，排除优先。集合型检测首轮静默建基线。有效空结果也会结束首轮处理。已结束首次处理的检测项不会因 PATCH、upsert、重启或重建基线补发。
+首次观测适用于 GitHub／GitLab Release、三种 Git 来源的 Commit、官网或目录 `single`／`max`、npm `dist_tag` 和 Docker Hub 的 `new`、`digest`。GitHub 和 GitLab 的 Release 筛选匹配 `tag_name`，`include`、`exclude` 分别接受区分大小写的 glob，排除优先。其他集合型检测首轮静默建基线。有效空结果也会结束首轮处理。已结束首次处理的检测项不会因 PATCH、upsert、重启或重建基线补发。
+
+对于 Docker Hub `new`，首次检查用 `include` 和 `exclude` 筛选 Tag，再按 PEP 440 的版本顺序选出最高可比较版本。比如 `v1.10.0` 高于 `v1.9.0`，`1.2.3-alpine` 可按 `1.2.3` 比较。同一版本优先选择版本段更完整的 Tag，其次优先选择无镜像变体后缀的 Tag。符合筛选的全部 Tag 都进入基线，包括 `latest`、`stable` 等别名。没有可比较版本时，首轮静默结束。后续新增的 Tag 仍记录为 `tag_created`。
 
 ## 单条操作
 

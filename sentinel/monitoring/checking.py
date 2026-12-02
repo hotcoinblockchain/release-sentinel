@@ -12,6 +12,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from .configuration import ALERT_FIELDS, reset_alert, task_status
+from .docker_source import newest_docker_version_tag
 from .github import github_release_matches, newest_github_release_id
 from .http_utils import release_notes_excerpt
 from .models import Delivery, Detection, MonitorTask, ObservedObject, QueueRecord, ReleaseSummary, UpdateEvent
@@ -226,6 +227,8 @@ def store_registry_versions(item, result, now, *, notify_initial=False):
     mode = result["mode"]
     collection = mode == "new"
     records = {record["key"] if collection else record["value"]: record for record in result["records"]}
+    docker = item.task.source == MonitorTask.Source.DOCKER
+    initial_tag = newest_docker_version_tag(records) if notify_initial and docker and collection else None
     tag = item.rules.get("tag", "")
 
     def observe(item, now, record, previous):
@@ -235,13 +238,13 @@ def store_registry_versions(item, result, now, *, notify_initial=False):
         if tag:
             details["tag"] = tag
         change = None
-        if notify_initial and not collection:
+        if notify_initial and (not collection or record["key"] == initial_tag):
             change = event(
                 item, now, UpdateEvent.Type.INITIAL_OBSERVATION, value, details=details, url=url, upstream_at=upstream_at,
             )
         elif item.initialized_at is not None:
             if collection and previous is None:
-                kind = UpdateEvent.Type.TAG_CREATED if item.task.source == MonitorTask.Source.DOCKER else UpdateEvent.Type.VERSION_DISCOVERED
+                kind = UpdateEvent.Type.TAG_CREATED if docker else UpdateEvent.Type.VERSION_DISCOVERED
                 change = event(item, now, kind, value, details=details, url=url, upstream_at=upstream_at)
             elif not collection and (old := item.last_value["current"]) != value:
                 kind = UpdateEvent.Type.IMAGE_DIGEST_CHANGED if mode == "digest" else UpdateEvent.Type.DIST_TAG_CHANGED

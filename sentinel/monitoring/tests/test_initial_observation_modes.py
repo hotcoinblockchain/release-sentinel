@@ -6,7 +6,7 @@ from django.test import TestCase
 
 from ..checking import check_task
 from ..configuration import save_task_configuration
-from ..models import Detection, MonitorTask, ObservedObject, UpdateEvent
+from ..models import Delivery, Detection, MonitorTask, ObservedObject, UpdateEvent, WebhookChannel
 from ..sources import SourceClient
 from ..web_versions import extract_versions
 
@@ -126,6 +126,100 @@ class InitialObservationModeTests(TestCase):
         check_task(task.pk, collector)
         ev = UpdateEvent.objects.get()
         self.assertEqual((ev.event_type, ev.old_value, ev.new_value), ("version_discovered", "", "1.0"))
+
+    def test_docker_new_tags_report_one_current_version_after_a_complete_scan(self):
+        task = MonitorTask(name="nginx", source="docker", registry_target="library/nginx")
+        save_task_configuration(task, {"version": {"mode": "new", "include": "v*", "exclude": "*-debug"}})
+        receiver = WebhookChannel.objects.create(name="Receiver")
+        disabled = WebhookChannel.objects.create(name="Disabled", enabled=False)
+        task.channels.add(receiver, disabled)
+        path = "/v2/library/nginx/tags/list"
+        first_page = ["latest", "99.0.0", "v99.0.0-debug", "v2.9.0", "v2.10"]
+        second_page = ["v2.10.0-alpine", "v2.10.0", "v2.10.0-rc.1", "v2.9.99"]
+        second_page_fails = True
+        responses = []
+
+        def respond(request):
+            self.assertEqual((request.method, request.url.host, request.url.path), ("GET", "registry-1.docker.io", path))
+            cursor = request.url.params.get("last")
+            self.assertIn(cursor, (None, "v2.10"))
+            values = second_page if cursor else first_page
+            etag = f'"{len(values)}-{cursor}"'
+            headers = {"ETag": etag}
+            if not cursor:
+                headers["Link"] = f'<{path}?n=100&last=v2.10>; rel="next"'
+            if cursor and second_page_fails:
+                response = httpx.Response(503)
+            elif request.headers.get("If-None-Match") == etag:
+                response = httpx.Response(304, headers=headers)
+            else:
+                response = httpx.Response(200, json={"name": "library/nginx", "tags": values}, headers=headers)
+            responses.append(response.status_code)
+            return response
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+            collector = SourceClient(http)
+            check_task(task.pk, collector)
+            self.assertFalse(task.detections.get().first_check_completed)
+            self.assertFalse(ObservedObject.objects.exists())
+            self.assertFalse(UpdateEvent.objects.exists())
+
+            second_page_fails = False
+            check_task(task.pk, collector)
+            observation = UpdateEvent.objects.get()
+            self.assertEqual((observation.event_type, observation.old_value, observation.new_value),
+                             (UpdateEvent.Type.INITIAL_OBSERVATION, "", "v2.10.0"))
+            self.assertEqual(observation.url, "https://hub.docker.com/_/nginx/tags?name=v2.10.0")
+            self.assertTrue(task.detections.get().first_check_completed)
+            self.assertCountEqual(ObservedObject.objects.values_list("key", flat=True),
+                                  ["v2.9.0", "v2.10", *second_page])
+            self.assertEqual(Delivery.objects.get(event=observation).channel, receiver)
+
+            check_task(task.pk, collector)
+            self.assertEqual(UpdateEvent.objects.count(), 1)
+            second_page.append("v2.11.0")
+            check_task(task.pk, collector)
+
+        self.assertEqual(responses, [200, 503, 304, 200, 304, 304, 304, 200])
+        self.assertCountEqual(UpdateEvent.objects.values_list("event_type", "new_value"), [
+            (UpdateEvent.Type.INITIAL_OBSERVATION, "v2.10.0"), (UpdateEvent.Type.TAG_CREATED, "v2.11.0"),
+        ])
+        self.assertEqual(Delivery.objects.count(), 2)
+
+    def test_docker_new_tags_compare_versions_with_image_variant_suffixes(self):
+        task = MonitorTask.objects.create(name="nginx", source="docker", registry_target="library/nginx")
+        Detection.objects.create(task=task, kind=Detection.Kind.VERSION, rules={"mode": "new", "include": "*-alpine"})
+        with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+            "name": "library/nginx", "tags": ["latest", "v1.9.0-alpine", "v1.10.0-rc.1-alpine", "v1.10.0-alpine"],
+        }))) as http:
+            check_task(task.pk, SourceClient(http))
+
+        observation = UpdateEvent.objects.get()
+        self.assertEqual((observation.event_type, observation.new_value), ("initial_observation", "v1.10.0-alpine"))
+
+    def test_docker_new_tag_mode_skips_aliases_for_initial_notification_and_respects_switch(self):
+        cases = ((True, ["latest", "stable"]), (False, ["v1.0.0"]))
+        for notify_on_first_check, tags in cases:
+            with self.subTest(notify_on_first_check=notify_on_first_check):
+                task = MonitorTask(
+                    name="nginx", source="docker", registry_target="library/nginx",
+                    notify_on_first_check=notify_on_first_check,
+                )
+                save_task_configuration(task, {"version": {"mode": "new"}})
+                events = UpdateEvent.objects.filter(detection__task=task)
+                with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+                    "name": "library/nginx", "tags": tags,
+                }))) as http:
+                    collector = SourceClient(http)
+                    check_task(task.pk, collector)
+                    self.assertTrue(task.detections.get().first_check_completed)
+                    self.assertFalse(events.exists())
+                    self.assertCountEqual(ObservedObject.objects.filter(detection__task=task)
+                                          .values_list("key", flat=True), tags)
+                    tags.append("v2.0.0")
+                    check_task(task.pk, collector)
+                later = events.get()
+                self.assertEqual((later.event_type, later.new_value), (UpdateEvent.Type.TAG_CREATED, "v2.0.0"))
 
     def test_registry_single_values_notify_once_and_new_version_collection_is_silent(self):
         scenarios = (

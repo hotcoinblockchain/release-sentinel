@@ -67,7 +67,8 @@ def config_schemas():
         "interval_minutes": {**INTEGER, "minimum": 1}, "enabled": BOOLEAN,
         "failure_alerts_enabled": BOOLEAN, "failure_threshold": {**INTEGER, "minimum": 1},
         "notify_on_first_check": {
-            **BOOLEAN, "description": "仅适用于能选出单个当前值的检测项。新建时省略默认开启，更新时省略保留原值。",
+            **BOOLEAN, "description": "适用于单值检测项，以及 Docker Hub 新 Tag 模式中能比较版本号的标签。"
+            "新建时省略默认开启，更新时省略保留原值。",
         },
         "target": {**obj(targets), "description": "按来源校验。相同来源按字段合并，切换来源时提交新目标。"},
         "detections": {**obj(detection_properties),

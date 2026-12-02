@@ -7,6 +7,7 @@ from urllib.request import parse_http_list
 import httpx
 from django.conf import settings
 from django.views.decorators.debug import sensitive_variables
+from packaging.version import InvalidVersion, Version
 
 from .credentials import decrypt_secret
 from .http_cache import cache_key
@@ -146,6 +147,24 @@ def docker_tag_url(repository, tag):
 
 def record(repository, tag, value):
     return {"key": tag, "value": value, "url": docker_tag_url(repository, tag), "upstream_at": None}
+
+
+def _version_tag_key(tag):
+    prefix = tag
+    while prefix:
+        try:
+            version = Version(prefix)
+        except InvalidVersion:
+            # Platform variants such as 1.2.3-alpine can share an upstream version.
+            prefix = prefix[:max(prefix.rfind("-"), prefix.rfind("_"), 0)]
+        else:
+            return version, len(version.release), prefix == tag, tag
+    return None
+
+
+def newest_docker_version_tag(tags):
+    best = max(filter(None, map(_version_tag_key, tags)), default=None)
+    return best[-1] if best else None
 
 
 def scan_result(mode, records, received, excluded, cached):

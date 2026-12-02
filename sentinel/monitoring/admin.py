@@ -101,7 +101,7 @@ FIRST_CHECK_NOTIFICATION_MARKER = "first_check_notification_field_present"
 REGISTRY_LABELS = {
     "docker": {"target": "Docker Hub 镜像仓库", "mode": "新 Tag", "tag": "目标 Tag",
                "auth": "用户名 + Personal Access Token", "token": "Personal Access Token",
-               "mode_help": "新 Tag 模式只记录新名称。跟踪已有 Tag 的镜像内容变化请选择指定 Tag。"},
+               "mode_help": "新 Tag 模式首轮可通知当前最高版本，之后只记录新名称。跟踪已有 Tag 的镜像内容变化请选择指定 Tag。"},
     "pypi": {"target": "Python 包名", "prereleases": "包含预发布和开发版"},
     "npm": {"target": "npm 包名", "mode": "新版本", "tag": "dist-tag 名称",
             "auth": "Bearer Token", "token": "Bearer Token", "prereleases": "包含预发布版本",
@@ -171,7 +171,7 @@ TASK_FIELD_CONDITIONS = {
         *((source, "release") for source in API_SOURCES),
         *((source, "commit") for source in REPOSITORY_SOURCES),
         *((source, strategy) for source in ("web", "directory") for strategy in ("single", "max")),
-        ("docker", "digest"), ("npm", "dist_tag"),
+        ("docker", "new"), ("docker", "digest"), ("npm", "dist_tag"),
     ),
     "failure_threshold": (("failure-alerts",),),
     "release_summary_enabled": (("github", "release"),),

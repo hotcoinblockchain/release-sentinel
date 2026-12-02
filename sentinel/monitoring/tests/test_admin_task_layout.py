@@ -87,12 +87,16 @@ class TaskLayoutAdminTests(TestCase):
         new_page = self.client.get(self.add, {"source": "web"})
         self.assertNotIn(field, new_page.context["inactive_task_fields"])
         self.assertIs(new_page.context["adminform"].form[field].value(), True)
+        new_docker = self.client.get(self.add, {"source": "docker"})
+        self.assertNotIn(field, new_docker.context["inactive_task_fields"])
+        self.assertIs(new_docker.context["adminform"].form[field].value(), True)
         for data, visible in (
             ({"checks": ["release"]}, True), ({"checks": ["commit"]}, True), ({"checks": ["tag"]}, False),
             ({"source": "web"}, True), ({"source": "web", "version_strategy": "all"}, False),
             ({"source": "directory"}, False), ({"source": "directory", "version_strategy": "max"}, True),
             ({"source": "npm", "registry_mode": "dist_tag"}, True), ({"source": "npm"}, False),
-            ({"source": "docker", "registry_mode": "digest"}, True), ({"source": "pypi"}, False),
+            ({"source": "docker", "registry_mode": "digest"}, True),
+            ({"source": "docker", "registry_mode": "new"}, True), ({"source": "pypi"}, False),
         ):
             with self.subTest(data=data):
                 response = self.client.post(self.add, {**self.data, **data, "name": "", FIRST_CHECK_NOTIFICATION_MARKER: "1"})

@@ -184,9 +184,9 @@ release-sentinel init_roles
 
 ### 首次检查通知当前版本
 
-支持单个当前值的任务在「通知与故障告警」中显示此选项，新建默认开启。首次完整成功的正式检查会把符合规则的历史对象全部纳入基线，每个检测项最多为选中的当前值建立一条「首次观测」事件。只有已绑定的启用通道会收到通知。批量导入时可关闭此选项，让任务静默建立基线。
+支持首次通知的任务在「通知与故障告警」中显示此选项，新建默认开启。首次完整成功的正式检查会把符合规则的历史对象全部纳入基线，每个检测项最多为选中的当前值建立一条「首次观测」事件。只有已绑定的启用通道会收到通知。批量导入时可关闭此选项，让任务静默建立基线。
 
-适用模式包括 GitHub 和 GitLab 的 Release，GitHub、GitLab 和通用 Git 的分支 Commit，官网和下载目录的 `single`／`max`，npm 的 `dist_tag`，以及 Docker Hub 指定 Tag 的摘要。Tag 集合、网页或目录 `all` 和包仓库新增版本集合继续静默建立首轮基线。
+适用模式包括 GitHub 和 GitLab 的 Release，GitHub、GitLab 和通用 Git 的分支 Commit，官网和下载目录的 `single`／`max`，npm 的 `dist_tag`，以及 Docker Hub 的「新 Tag」和指定 Tag 的摘要。Git 仓库的 Tag 集合、网页或目录 `all` 和其他包仓库新增版本集合继续静默建立首轮基线。
 
 GitHub 只监控正式版时优先使用 GitHub Latest。若 Latest 被规则排除，或任务允许预发布，则从符合条件的发布按 `published_at` 选择。GitLab 选择已到 `released_at` 且符合条件的最新发布。同一时间使用上游标识确定顺序。
 
@@ -225,11 +225,13 @@ GitHub 只监控正式版时优先使用 GitHub Latest。若 Latest 被规则排
 
 Docker Hub 使用 Registry V2。新 Tag 模式按完整分页结果和 Tag 名称检测新增。同名 Tag 的内容变化可用指定 Tag 摘要模式检测。指定 Tag 使用 manifest HEAD 的顶层 Docker 或 OCI 摘要，多架构镜像比较整个索引。没有有效摘要时会记录失败。公开读取也可能向 Docker 的认证服务换取临时 Bearer Token，认证和 Registry 请求都走同一个任务代理。配置认证时，填写 Docker Hub 用户名和 PAT。 [Docker Registry 认证](https://docs.docker.com/reference/api/registry/auth/)
 
+「新 Tag」首次检查应用包含和排除规则后，按 PEP 440 的版本顺序选择一项，例如 `v1.10.0` 高于 `v1.9.0`。可以识别 `1.2.3-alpine` 这类镜像变体，同一版本优先选择版本段更完整的 Tag，其次优先选择无镜像变体后缀的 Tag。`latest`、`stable` 等无版本号的 Tag 与其他符合筛选规则的历史 Tag 一起建立基线。没有可比较版本时，首轮静默完成。后续仍按现有筛选规则检测新增 Tag。
+
 PyPI 使用官方 Simple JSON 索引并按 PEP 440 归并版本。一个版本须有可识别的发行文件，同一版本补传 wheel 不产生新事件。npm 使用包元数据及 SemVer，支持保留路径前缀的兼容 Registry。dist-tag 模式比较实际指向，升版、降版和回退都会记录。Maven Central 按坐标读取 artifact 级 `maven-metadata.xml`，比较版本集合并排除 SNAPSHOT。四种来源都只读取元数据。 [PyPI Simple API](https://docs.pypi.org/api/index-api/) · [npm Registry 元数据](https://github.com/npm/registry/blob/main/docs/responses/package-metadata.md) · [Maven 元数据](https://maven.apache.org/repositories/metadata.html)
 
 Docker PAT 和 npm Token 直接填在对应的任务表单中，使用部署原有的凭据密钥加密保存。编辑时显示实际值。选择匿名会清除这项认证。任务 JSON 保留认证模式和 Docker 用户名，导入带认证的任务后需补填令牌再启用。加密配置备份可还原已保存的令牌。
 
-保存后用任务列表的「测试连接／提取预览（加入队列）」查看识别出的项目、模式、直连或代理、版本样例、筛选统计、缓存和读取是否完整。暂停任务也可预览。新增模式静默建立首轮基线并累计记录已观测身份，临时消失再出现不会重复告警。修改网络认证或代理保留基线，修改监控对象或检测规则后使用新基线。
+保存后用任务列表的「测试连接／提取预览（加入队列）」查看识别出的项目、模式、直连或代理、版本样例、筛选统计、缓存和读取是否完整。暂停任务也可预览。新增模式建立首轮基线并累计记录已观测身份，临时消失再出现不会重复告警。修改网络认证或代理保留基线，修改监控对象或检测规则后使用新基线。
 
 仓库元数据默认单个请求超时 15 秒、解压后正文上限 32 MiB，Docker Tag 默认最多读取 100 页。分页或解析失败会保留上一次有效基线。
 
