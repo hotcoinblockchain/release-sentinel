@@ -87,6 +87,44 @@ class InitialObservationModeTests(TestCase):
                 ])
                 self.assertEqual(events.get(event_type="initial_observation").details["branch"], branch)
 
+    def test_git_tag_collections_notify_one_version_and_keep_the_full_baseline(self):
+        source_configs = {
+            "github": {"owner": "group", "repo": "project"},
+            "gitlab": {"gitlab_api_url": "https://gitlab.example/api/v4", "gitlab_project": "group/project"},
+            "git": {"git_remote_url": "https://git.example/group/project.git"},
+        }
+        for source, config in source_configs.items():
+            with self.subTest(source=source):
+                task = MonitorTask(name=source, source=source, **config)
+                save_task_configuration(task, {"tag": {"exclude": "*-debug"}})
+                task.channels.add(WebhookChannel.objects.create(name=source))
+                sha = "a" * 40
+                names = ["stable", "v1.10.0", "v1.9.0", "v9.0.0-debug"]
+                collector = Mock()
+                collector.scan.side_effect = lambda *_: [
+                    {"name": name, "sha": sha, "url": f"https://git.example/tag/{name}"} for name in names
+                ]
+                events = UpdateEvent.objects.filter(detection__task=task)
+                check_task(task.pk, collector)
+                first = events.get()
+                self.assertEqual((first.event_type, first.new_value, first.details["sha"]),
+                                 (UpdateEvent.Type.INITIAL_OBSERVATION, "v1.10.0", sha))
+                objects = ObservedObject.objects.filter(detection__task=task)
+                self.assertCountEqual(objects.values_list("key", flat=True), names[:-1])
+                self.assertEqual(objects.get(key="v1.10.0").value, sha)
+                self.assertEqual(first.url, (
+                    "https://github.com/group/project/tree/v1.10.0" if source == "github"
+                    else "https://git.example/tag/v1.10.0"
+                ))
+                self.assertEqual(Delivery.objects.get(event=first).payload["new_value"], "v1.10.0")
+
+                check_task(task.pk, collector)
+                self.assertEqual(events.count(), 1)
+                names.append("channel-next")
+                check_task(task.pk, collector)
+                later = events.get(event_type=UpdateEvent.Type.TAG_CREATED)
+                self.assertEqual((later.details["tag"], later.new_value), ("channel-next", sha))
+
     def test_web_single_and_directory_max_use_the_extractor_selected_version(self):
         cases = (
             ("web", "single", r"Current: (?P<version>[0-9.]+)", "Current: 1.9", "1.9"),
@@ -221,14 +259,16 @@ class InitialObservationModeTests(TestCase):
                 later = events.get()
                 self.assertEqual((later.event_type, later.new_value), (UpdateEvent.Type.TAG_CREATED, "v2.0.0"))
 
-    def test_registry_single_values_notify_once_and_new_version_collection_is_silent(self):
+    def test_registry_single_values_and_version_collections_notify_once(self):
         scenarios = (
             ("docker", "library/nginx", {"mode": "digest", "tag": "stable"}),
             ("npm", "example-widget", {"mode": "dist_tag", "tag": "stable"}),
             ("pypi", "example-widget", {"mode": "new"}),
+            ("npm", "example-widget", {"mode": "new"}),
+            ("maven", "example-widget", {"mode": "new"}),
         )
         current = "a"
-        versions = ["1.0.0"]
+        versions = ["1.10.0", "1.9.0"]
 
         def respond(request):
             if request.url.host == "registry-1.docker.io":
@@ -242,6 +282,12 @@ class InitialObservationModeTests(TestCase):
                 return httpx.Response(200, json={
                     "versions": {version: {} for version in versions}, "dist-tags": {"stable": versions[-1]},
                 })
+            if request.url.host == "repo.maven.apache.org":
+                entries = "".join(f"<version>{version}</version>" for version in versions)
+                return httpx.Response(200, text=(
+                    "<metadata><versioning><release>1.10.0</release>"
+                    f"<versions>{entries}</versions></versioning></metadata>"
+                ))
             self.assertEqual(request.url.host, "pypi.org")
             return httpx.Response(200, json={
                 "versions": versions, "files": [{"filename": f"example_widget-{version}.tar.gz"} for version in versions],
@@ -249,7 +295,8 @@ class InitialObservationModeTests(TestCase):
 
         tasks = []
         for source, target, rules in scenarios:
-            task = MonitorTask(name=source, source=source, registry_target=target)
+            task = MonitorTask(name=source, source=source, registry_target=target,
+                               maven_group="org.example" if source == "maven" else "")
             save_task_configuration(task, {Detection.Kind.VERSION: rules})
             tasks.append(task)
         with httpx.Client(transport=httpx.MockTransport(respond)) as http:
@@ -258,9 +305,14 @@ class InitialObservationModeTests(TestCase):
                     check_task(task.pk, SourceClient(http))
             self.assertCountEqual(UpdateEvent.objects.values_list("source", "event_type", "new_value"), [
                 ("docker", "initial_observation", "sha256:" + "a" * 64),
-                ("npm", "initial_observation", "1.0.0"),
+                ("npm", "initial_observation", "1.9.0"),
+                ("pypi", "initial_observation", "1.10.0"),
+                ("npm", "initial_observation", "1.10.0"),
+                ("maven", "initial_observation", "1.10.0"),
             ])
-            self.assertEqual(ObservedObject.objects.get(detection__task=tasks[-1]).value, "1.0.0")
+            for task in tasks[2:]:
+                self.assertCountEqual(ObservedObject.objects.filter(detection__task=task)
+                                      .values_list("value", flat=True), versions)
             current = "b"
             versions.append("2.0.0")
             for task in tasks:
@@ -272,4 +324,6 @@ class InitialObservationModeTests(TestCase):
             ("docker", "image_digest_changed", "sha256:" + "b" * 64),
             ("npm", "dist_tag_changed", "2.0.0"),
             ("pypi", "version_discovered", "2.0.0"),
+            ("npm", "version_discovered", "2.0.0"),
+            ("maven", "version_discovered", "2.0.0"),
         ])

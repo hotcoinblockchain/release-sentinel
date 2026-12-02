@@ -148,6 +148,8 @@ class MonitorTask(models.Model):
         FAILED = "failed", "失败"
         PAUSED = "paused", "已暂停"
 
+    RELEASE_SOURCES = (Source.GITHUB, Source.GITLAB)
+
     name = models.CharField("任务名称", max_length=150)
     config_id = models.UUIDField("配置标识", default=uuid.uuid4, unique=True, editable=False)
     software_group = models.CharField("软件名称或分组", max_length=150, blank=True)

@@ -19,6 +19,7 @@ from sentinel.monitoring.registry_config import (
     normalize_registry_rules,
     normalize_registry_token,
 )
+from sentinel.monitoring.release_emphasis import normalize_emphasis_keywords
 from sentinel.monitoring.source_config import normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url
 from sentinel.monitoring.task_config_io import (
     DETECTION_RULES, ReleaseSummaryConfigError, release_summary_fields, release_summary_settings,
@@ -165,6 +166,11 @@ def _validate_rules(source, kind, enabled, rules):
         length_limit = MAX_PATTERN_LENGTH if name == "pattern" else 255
         if isinstance(value, str) and (len(value) > length_limit or "\x00" in value):
             raise BackupError("任务的检测规则字段内容无效。")
+    if "emphasis_keywords" in rules:
+        try:
+            normalize_emphasis_keywords(rules["emphasis_keywords"])
+        except ValueError as error:
+            raise BackupError(str(error)) from None
     if not enabled:
         return
     if kind == Detection.Kind.COMMIT:
@@ -261,10 +267,10 @@ def _prepare_task(row, credentials, channels):
 
     _validate_target(task)
     detections = _detections(row["detections"], task.source)
-    if task.release_summary_enabled and (task.source != MonitorTask.Source.GITHUB or not task.release_summary_provider_id
+    if task.release_summary_enabled and (task.source not in MonitorTask.RELEASE_SOURCES or not task.release_summary_provider_id
                                          or not any(item["kind"] == Detection.Kind.RELEASE and item["enabled"]
                                                     for item in detections)):
-        raise BackupError("启用 AI 摘要需要 GitHub Release 检测项和已配置的 LLM 接入。")
+        raise BackupError("启用 AI 摘要需要 GitHub 或 GitLab Release 检测项和已配置的 LLM 接入。")
     links = _channel_objects(row["channels"], channels)
     canonical = {
         **row, **registry_fields, "config_id": str(identity), "proxy": alias, "detections": detections,

@@ -5,10 +5,13 @@ from unittest.mock import patch
 import httpx
 from django.test import TestCase, override_settings
 
+from sentinel.system_settings.models import LLMProvider
+
 from ..gitlab import ACCEPT, GitLabClient
 from ..http_cache import cache_key
 from ..models import Detection, GitLabThrottle, MonitorTask, RequestCache
 from ..source_errors import SourceError
+from ..sources import SourceClient
 
 
 INSTANCE = "https://code.example.test/prefix/api/v4"
@@ -146,6 +149,82 @@ class GitLabClientTests(TestCase):
         self.assertEqual(result[0]["release_notes"], notes)
         self.assertEqual(gitlab.scan(self.task, self.release), result)
         self.assertEqual(requests[1].headers["If-None-Match"], '"with-notes"')
+
+    def test_emphasis_uses_full_notes_and_cache_separates_keyword_profiles(self):
+        notes = "a" * 24_000 + "\n\nOpErAtOr AcTiOn"
+        data = [{**release("v1", upcoming=True), "description": notes}]
+        gitlab, calls = self.make_client(
+            httpx.Response(200, json=data, headers={"ETag": '"origin"'}),
+            httpx.Response(200, json=data, headers={"ETag": '"emphasis"'}),
+            httpx.Response(304),
+            httpx.Response(200, json=data),
+        )
+        self.assertNotIn("release_emphasis", gitlab.scan(self.task, self.release)[0])
+        self.release.rules = {
+            "emphasis_enabled": True, "emphasis_keywords": {"mandatory_upgrade": ["operator action"]},
+        }
+        live = gitlab.scan(self.task, self.release)[0]
+        self.assertEqual(live["release_notes"], notes[:256] + "…")
+        self.assertEqual(live["release_emphasis"], {"severity": "red", "labels": ["强制升级"]})
+        self.assertNotIn("If-None-Match", calls[1].headers)
+        self.assertEqual(gitlab.scan(self.task, self.release)[0], live)
+        self.assertEqual(calls[2].headers["If-None-Match"], '"emphasis"')
+        self.release.rules["emphasis_keywords"]["mandatory_upgrade"] = []
+        self.assertEqual(gitlab.scan(self.task, self.release)[0]["release_emphasis"], {"severity": "blue", "labels": []})
+        self.assertNotIn("If-None-Match", calls[3].headers)
+        self.assertNotIn("OpErAtOr AcTiOn", str(list(RequestCache.objects.values_list("payload", flat=True))))
+
+    def test_summary_list_body_is_transient_and_available_for_first_observation(self):
+        self.task.notify_on_first_check = True
+        self.task.release_summary_enabled = True
+        self.task.release_summary_provider = LLMProvider(pk=1, max_input_chars=350)
+        notes = "a" * 270 + "\nFull notes beyond the notification excerpt. " + "b" * 300
+        gitlab, calls = self.make_client(
+            httpx.Response(200, json=[{**release("v1"), "description": notes}], headers={"ETag": '"notes"'}),
+            httpx.Response(200, json=[{**release("v1"), "description": notes}], headers={"ETag": '"notes"'}),
+            httpx.Response(304),
+        )
+        baseline = gitlab.scan(self.task, self.release, capture_release_summary=True)
+        self.assertNotIn("_summary_body", baseline[0])
+        source = SourceClient(gitlab.client)
+        with source.for_task(self.task, capture_release_summary=True, select_initial_release=True) as scanner:
+            live = scanner.scan(self.task, self.release)[0]
+            cached = scanner.scan(self.task, self.release)[0]
+        self.assertEqual(live["release_notes"], notes[:256] + "…")
+        self.assertEqual(live["_summary_body"], notes[:350])
+        self.assertTrue(live["_summary_body_truncated"])
+        self.assertEqual(calls[-1].headers["If-None-Match"], '"notes"')
+        self.assertEqual(cached, baseline[0])
+        self.assertEqual(RequestCache.objects.get().payload, baseline)
+
+    def test_summary_detail_fetch_uses_exact_tag_and_scopes_cache_to_credential(self):
+        self.task.token_env = "TEST_SENTINEL_GITLAB_TOKEN"
+        tag = "maintenance/v1"
+        notes = "notes " * 85
+        gitlab, calls = self.make_client(
+            httpx.Response(200, json={"tag_name": tag, "description": notes}, headers={"ETag": '"notes"'}),
+            httpx.Response(304),
+            httpx.Response(200, json={"tag_name": "wrong", "description": notes}),
+        )
+        source = SourceClient(gitlab.client)
+        args = {"max_chars": 300, "timeout_seconds": 5}
+        with patch.dict(os.environ, {self.task.token_env: "token-one"}):
+            self.assertEqual(source.release_summary_body(self.task, tag, **args), (notes[:300], True))
+            self.assertEqual(source.release_summary_body(self.task, tag, **args), (notes[:300], True))
+        with patch.dict(os.environ, {self.task.token_env: "token-two"}):
+            with self.assertRaises(SourceError) as raised:
+                source.release_summary_body(self.task, tag, **args)
+            with self.assertRaisesRegex(SourceError, "timed out"):
+                gitlab.release_summary_body(self.task, tag, max_chars=300, timeout_seconds=0)
+        self.assertEqual(raised.exception.category, "parse")
+        self.assertEqual({call.url.raw_path for call in calls}, {
+            b"/prefix/api/v4/projects/group%2Fsubgroup%2Fproject/releases/maintenance%2Fv1",
+        })
+        self.assertEqual(calls[0].headers["PRIVATE-TOKEN"], "token-one")
+        self.assertEqual(calls[1].headers["If-None-Match"], '"notes"')
+        self.assertEqual(calls[2].headers["PRIVATE-TOKEN"], "token-two")
+        self.assertNotIn("If-None-Match", calls[2].headers)
+        self.assertLessEqual(calls[0].extensions["timeout"]["read"], 5)
 
     def test_pagination_middle_failure_limit_and_credential_scope(self):
         gitlab, requests = self.make_client(

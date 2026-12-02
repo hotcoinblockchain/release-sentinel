@@ -6,7 +6,7 @@
 
 ## 任务配置
 
-所有任务写入入口共用同一结构。新建需提供 `name`、`source`、`target` 和 `detections`。可选字段为 `config_id`、`software_group`、`enabled`、`interval_minutes`、`notify_on_first_check`、`failure_alerts_enabled`、`failure_threshold`、`channels`、`proxy` 和 `release_summary`。任务详情添加 `id` 和只读的 `runtime`，包括检查时间、连接状态、错误及预览。`release_summary` 的别名引用及局部更新规则见 [GitHub Release Notes 摘要](#github-release-notes-摘要)。
+所有任务写入入口共用同一结构。新建需提供 `name`、`source`、`target` 和 `detections`。可选字段为 `config_id`、`software_group`、`enabled`、`interval_minutes`、`notify_on_first_check`、`failure_alerts_enabled`、`failure_threshold`、`channels`、`proxy` 和 `release_summary`。任务详情添加 `id` 和只读的 `runtime`，包括检查时间、连接状态、错误及预览。`release_summary` 的别名引用及局部更新规则见 [GitHub 与 GitLab Release Notes 摘要](#github-与-gitlab-release-notes-摘要)。
 
 - 单条创建可省略 `config_id`，由服务端生成。批量新增更新须为每项提供稳定的 UUID。一个仓库可用不同 UUID 创建多个任务。保存 UUID 并在重试时复用。
 - 新建默认暂停。新建省略 `channels` 会绑定全局默认通道，`[]` 表示不发通知。通道列表提供时整体替换，元素为通道别名。可用 `proxy: null` 切回直连，或提供代理别名。共享凭据也按别名引用。
@@ -16,8 +16,8 @@
 
 | `source` | `target` 主要字段 | `detections` 主要字段 |
 | --- | --- | --- |
-| `github` | `owner`、`repo`、可选 `token_credential` | `commit.branch`，`release.include_prereleases`、`release.include`／`exclude`、`release.notify_release_title`、`release.notify_release_notes`，`tag.include`／`exclude` |
-| `gitlab` | `gitlab_project`，可选 `gitlab_api_url`、`token_credential` | `commit.branch`，`release` 和 `tag` 的 `include`／`exclude` |
+| `github` | `owner`、`repo`、可选 `token_credential` | `commit.branch`，`release.include_prereleases`、`release.include`／`exclude`、`release.notify_release_title`、`release.notify_release_notes`、`release.emphasis_enabled`、`release.emphasis_keywords`，`tag.include`／`exclude` |
+| `gitlab` | `gitlab_project`，可选 `gitlab_api_url`、`token_credential` | `commit.branch`，`release.include`／`exclude`、`release.emphasis_enabled`、`release.emphasis_keywords`，`tag.include`／`exclude` |
 | `git` | `git_remote_url`、`git_auth`，按方式引用 `git_username_credential`、`token_credential` 或 `ssh_key_credential` | `commit.branch`，`tag.include`／`exclude` |
 | `web` | `web_url` | `version.pattern`、`strategy`、`strip_v`、`include`、`exclude` |
 | `directory` | `web_url` | 官网版本规则以及 `version.entry_type`、`entry_include`、`entry_exclude` |
@@ -28,9 +28,17 @@
 
 官网和下载目录的版本正则需要命名组 `(?P<version>...)`。通用 Git 的 `git_auth` 支持 `anonymous`、`https_token`、`ssh_agent`、`ssh_key`。检查具体字段及类型时可参照 OpenAPI。
 
-首次观测适用于 GitHub／GitLab Release、三种 Git 来源的 Commit、官网或目录 `single`／`max`、npm `dist_tag` 和 Docker Hub 的 `new`、`digest`。GitHub 和 GitLab 的 Release 筛选匹配 `tag_name`，`include`、`exclude` 分别接受区分大小写的 glob，排除优先。其他集合型检测首轮静默建基线。有效空结果也会结束首轮处理。已结束首次处理的检测项不会因 PATCH、upsert、重启或重建基线补发。
+首次观测适用于所有来源。每个检测项首次完整检查成功时，按照既有规则过滤，从符合条件的对象中选出一个当前值生成 `initial_observation`，其余符合条件的对象一并纳入基线。没有可选值时静默建基线。后续发现新版本或 Tag 仍按普通新增事件记录。已结束首次处理的检测项不会因 PATCH、upsert、重启或重建基线补发。
 
-对于 Docker Hub `new`，首次检查用 `include` 和 `exclude` 筛选 Tag，再按 PEP 440 的版本顺序选出最高可比较版本。比如 `v1.10.0` 高于 `v1.9.0`，`1.2.3-alpine` 可按 `1.2.3` 比较。同一版本优先选择版本段更完整的 Tag，其次优先选择无镜像变体后缀的 Tag。符合筛选的全部 Tag 都进入基线，包括 `latest`、`stable` 等别名。没有可比较版本时，首轮静默结束。后续新增的 Tag 仍记录为 `tag_created`。
+- GitHub 及 GitLab Release 保留各自的发布时间选择规则。GitHub 正式版优先使用 Latest。`include`、`exclude` 匹配 Release 的 `tag_name`，接受区分大小写的 glob，排除优先。
+- Git 仓库的 Tag、官网或下载目录 `all` 和 PyPI 按 PEP 440 比较。Git Tag 的首次事件 `new_value` 为完整标签名。Docker Hub `new` 同样比较版本号，并识别 `1.2.3-alpine` 之类的镜像变体。版本相同时，Docker Hub 优先选择版本段更完整的 Tag，再优先选择无变体后缀的 Tag。`latest` 和 `stable` 等别名仍随其他符合筛选的标签纳入基线。
+- npm `new` 按 SemVer 比较，构建元数据不影响优先级。Maven 优先选择符合筛选的仓库元数据 `release` 或 `latest`，都不可用时选择最高的可比较版本。分支 Commit、官网或目录 `single`／`max`、Docker Hub `digest` 和 npm `dist_tag` 使用各自检测到的当前值。
+
+### GitHub 与 GitLab Release 告警强调模式
+
+`detections.release.emphasis_enabled` 默认为 `false`。开启后按完整 Release Notes 不区分大小写判级，独立于摘录和 AI 摘要。事件详情携带 `details.release_emphasis`，例如 `{"severity":"red","labels":["强制升级"]}`。按最高命中级别使用 `red`、`orange` 或 `blue`，标签最多两个。
+
+`detections.release.emphasis_keywords` 接受按标签分组的字符串数组。不传此字段时保留现有覆盖，传 `{}` 恢复全部默认值。传入对象时整体替换覆盖，省略的组使用默认词库，空数组停用该组。例如 `{"mandatory_upgrade":["mandatory upgrade","必须升级"]}`。可配置组为 `mandatory_upgrade`、`mainnet_hardfork`、`consensus_failure`、`funds_risk`、`unauthenticated_rce`、`critical_vulnerability`、`network_upgrade`、`security_update`、`breaking_change`。`critical_vulnerability` 中保留 `CVSS` 会匹配明确的 9.0 至 10.0 分值，`security_update` 中的 `CVE` 匹配完整漏洞编号。
 
 ## 单条操作
 
@@ -210,7 +218,7 @@ jq -nc --arg credential "$credential_alias" --arg proxy "$proxy_alias" --arg cha
   | api -X PATCH "$BASE/tasks/$task_id/" --data-binary @-
 ```
 
-## GitHub Release Notes 摘要
+## GitHub 与 GitLab Release Notes 摘要
 
 ### 创建、查询和测试 LLM 接入
 
@@ -273,9 +281,9 @@ api -X POST "$BASE/llm-providers/$provider_id/models/" \
 
 ### 配置任务的摘要开关
 
-`release_summary` 为任务配置对象，`enabled` 默认 `false`，`provider` 为接入的唯一别名或 `null`。只有 GitHub＋Release 检测可以开启。启用摘要或更换接入引用时，会校验接入以及所选代理的启用状态。接入事后停用时，已有任务仍可保存与摘要无关的变更。
+`release_summary` 为任务配置对象，`enabled` 默认 `false`，`provider` 为接入的唯一别名或 `null`。GitHub 和 GitLab 的 Release 检测可以开启。启用摘要或更换接入引用时，会校验接入以及所选代理的启用状态。接入事后停用时，已有任务仍可保存与摘要无关的变更。
 
-新增任务可传入此对象。PATCH 和批量更新省略对象时保留原值，提供对象时按字段合并。只传 `enabled:false` 可保留接入，传 `provider:null` 清空引用时须保证最终开关为关闭。已开启摘要的任务改用其他来源或移除 Release 检测时，须在同一请求中传入 `enabled:false`。单独修改摘要配置保留检测基线、调度和历史投递。
+新增任务可传入此对象。PATCH 和批量更新省略对象时保留原值，提供对象时按字段合并。只传 `enabled:false` 可保留接入，传 `provider:null` 清空引用时须保证最终开关为关闭。已开启摘要的任务改用不支持摘要的来源或移除 Release 检测时，须在同一请求中传入 `enabled:false`。单独修改摘要配置保留检测基线、调度和历史投递。
 
 ```bash
 api -X PATCH "$BASE/tasks/$task_id/" -d '{"release_summary":{"enabled":true,"provider":"release-summary"}}'
@@ -286,7 +294,7 @@ api -X PATCH "$BASE/tasks/$task_id/" -d '{"release_summary":{"provider":"another
 api -X PATCH "$BASE/tasks/$task_id/" -d '{"release_summary":{"enabled":false}}'
 ```
 
-两个任务筛选条件可与 `source`、`ids` 等一起使用。`release_summary_enabled` 只接受 `true` 或 `false`，`release_summary_provider` 按别名精确匹配。批量预检查和实际 upsert 使用同一套字段和校验。以下为已有 GitHub Release 任务批量启用，沿用原任务的 `config_id`。创建新任务时仍须提供来源、目标和检测规则。
+两个任务筛选条件可与 `source`、`ids` 等一起使用。`release_summary_enabled` 只接受 `true` 或 `false`，`release_summary_provider` 按别名精确匹配。批量预检查和实际 upsert 使用同一套字段和校验。以下为已有 GitHub 或 GitLab Release 任务批量启用，沿用原任务的 `config_id`。创建新任务时仍须提供来源、目标和检测规则。
 
 ```bash
 task_config_id=$(api "$BASE/tasks/$task_id/" | jq -er '.config_id')
@@ -316,9 +324,9 @@ api "$BASE/events/$event_id/" | jq '.release_summary'
 | `failed` | 调用失败、超出等待期限或执行在重启时中断。原因见 `error` |
 | `canceled` | 任务或接入配置在处理期间失效，例如关闭摘要或停用接入 |
 
-正式检查产生符合条件的 GitHub Release、预发布或首次观测事件时会安排自动摘要。首轮只为选中的 Release 安排一次摘要，各通道共用。HTTP 304 的有效缓存也可产生事件。缓存只有摘录时，摘要按 Release ID 补取正文。静默建基线、无新事件的检查、连接测试、配置保存、预检查、浏览历史、投递重试与人工补发均不调用模型。`input_truncated` 表示摘要采用截断输入。通知是否显示 256 字符的原文摘录仍由 `detections.release.notify_release_notes` 控制。
+正式检查产生符合条件的 Release 或首次观测事件时会安排自动摘要，GitHub 的预发布事件也支持。首轮只为选中的 Release 安排一次摘要，各通道共用。HTTP 304 的有效缓存也可产生事件。缓存只有摘录时，摘要按事件保存的 GitHub Release ID 或 GitLab tag 补取正文。静默建基线、无新事件的检查、连接测试、配置保存、预检查、浏览历史、投递重试与人工补发均不调用模型。`input_truncated` 表示摘要采用截断输入。GitHub 通知的 256 字符原文摘录由 `detections.release.notify_release_notes` 控制，GitLab 发布说明存在时会显示摘录。
 
-各通道等待该事件的摘要结果或回退决定。成功时 Telegram 和飞书／Lark 添加「AI 摘要」，通用 Webhook 增加独立的 `release_summary`。原 Release 链接照常保留。摘要为空、失败、超时或停用时按原通知配置继续投递，GitHub 检测结果照常保存。
+各通道等待该事件的摘要结果或回退决定。成功时 Telegram 和飞书／Lark 添加「AI 摘要」，通用 Webhook 增加独立的 `release_summary`。原 Release 链接照常保留。摘要为空、失败、超时或停用时按原通知配置继续投递，检测结果照常保存。
 
 Worker 在独立的处理线程内安排摘要，每条事件自动尝试一次，最多同时调用一个模型。等待期限从发现事件开始计算，包含排队时间。模型在期限内完成且事件尚未回退或取消时，即使短暂的数据库写入延迟跨过期限，也会采用摘要。实际超过期限时按原内容回退。回退、取消或删除之后返回的结果不改变已确定的内容。重启后，仍在期限内的 `pending` 记录可以继续，`running` 记录以执行中断结束。重试和补发复用既有内容，已生成的摘要随事件保留。
 

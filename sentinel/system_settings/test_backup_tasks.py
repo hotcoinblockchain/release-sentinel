@@ -27,6 +27,28 @@ class TaskBackupTests(TestCase):
         self.assertEqual(restore_task_rows([legacy], {}, {}), 1)
         self.assertTrue(MonitorTask.objects.get().notify_on_first_check)
 
+    def test_release_emphasis_keyword_groups_survive_restore(self):
+        provider = LLMProvider.objects.create(name="Summary", alias="gitlab-summary", model="test-model",
+                                              base_url="https://llm.example.test/v1")
+        task = MonitorTask.objects.create(
+            name="Fixture", source="gitlab", gitlab_api_url="https://git.example.test/api/v4",
+            gitlab_project="team/project", release_summary_enabled=True, release_summary_provider=provider,
+        )
+        rules = {"emphasis_enabled": True, "emphasis_keywords": {"mandatory_upgrade": ["Take action"],
+                                                                 "breaking_change": []}}
+        Detection.objects.create(task=task, kind=Detection.Kind.RELEASE, rules=rules)
+        row, = export_task_rows()
+        task.delete()
+        invalid = deepcopy(row)
+        invalid["detections"][0]["rules"]["emphasis_keywords"] = {"not_a_group": ["Bad"]}
+        with self.assertRaisesMessage(BackupError, "未知标签"):
+            restore_task_rows([invalid], {}, {})
+        self.assertEqual(restore_task_rows([row], {}, {}), 1)
+        restored = MonitorTask.objects.get()
+        self.assertTrue(restored.release_summary_enabled)
+        self.assertEqual(restored.release_summary_provider, provider)
+        self.assertEqual(restored.detections.get().rules, rules)
+
     def test_summary_backup_preserves_alias_and_can_restore_a_suspended_provider_link(self):
         provider = LLMProvider.objects.create(name="Summary", alias="summarizer", model="model", enabled=False,
                                               base_url="http://127.0.0.1:8001/v1", encrypted_api_key="not-exported")

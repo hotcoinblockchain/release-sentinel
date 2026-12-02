@@ -41,7 +41,7 @@ class TaskLayoutAdminTests(TestCase):
                 response = self.client.get(self.add, {"source": source})
                 adminform = response.context["adminform"]
                 self.assertEqual([title for title, _ in adminform.fieldsets], [
-                    "基本信息", "数据源配置", "检测规则", "检查与网络", "通知与故障告警", "AI 摘要",
+                    "基本信息", "数据源配置", "检测规则", "检查与网络", "通知与故障告警", "发布告警强调", "AI 摘要",
                 ])
                 self.assertEqual(adminform.fieldsets[0][1]["fields"], ("name", "software_group", "source", "enabled"))
                 self.assertEqual(list(adminform.form.fields["source"].choices), [
@@ -82,28 +82,30 @@ class TaskLayoutAdminTests(TestCase):
         self.assertFalse(task.release_summary_enabled)
         self.assertEqual(task.release_summary_provider, provider)
 
-    def test_first_check_field_shows_for_single_current_values_and_preserves_unchecked_post(self):
+    def test_first_check_field_shows_for_all_sources_and_preserves_unchecked_post(self):
         field = "notify_on_first_check"
-        new_page = self.client.get(self.add, {"source": "web"})
-        self.assertNotIn(field, new_page.context["inactive_task_fields"])
-        self.assertIs(new_page.context["adminform"].form[field].value(), True)
-        new_docker = self.client.get(self.add, {"source": "docker"})
-        self.assertNotIn(field, new_docker.context["inactive_task_fields"])
-        self.assertIs(new_docker.context["adminform"].form[field].value(), True)
+        for source in ("web", "directory", "docker", "pypi", "npm", "maven"):
+            with self.subTest(source=source):
+                page = self.client.get(self.add, {"source": source})
+                self.assertNotIn(field, page.context["inactive_task_fields"])
+                self.assertIs(page.context["adminform"].form[field].value(), True)
         for data, visible in (
-            ({"checks": ["release"]}, True), ({"checks": ["commit"]}, True), ({"checks": ["tag"]}, False),
-            ({"source": "web"}, True), ({"source": "web", "version_strategy": "all"}, False),
-            ({"source": "directory"}, False), ({"source": "directory", "version_strategy": "max"}, True),
-            ({"source": "npm", "registry_mode": "dist_tag"}, True), ({"source": "npm"}, False),
+            ({"checks": []}, False), ({"checks": ["release"]}, True), ({"checks": ["commit"]}, True),
+            ({"checks": ["tag"]}, True), ({"source": "gitlab", "checks": ["tag"]}, True),
+            ({"source": "git", "checks": ["tag"]}, True),
+            ({"source": "web"}, True), ({"source": "web", "version_strategy": "all"}, True),
+            ({"source": "directory"}, True), ({"source": "directory", "version_strategy": "max"}, True),
+            ({"source": "npm", "registry_mode": "dist_tag"}, True), ({"source": "npm"}, True),
             ({"source": "docker", "registry_mode": "digest"}, True),
-            ({"source": "docker", "registry_mode": "new"}, True), ({"source": "pypi"}, False),
+            ({"source": "docker", "registry_mode": "new"}, True), ({"source": "pypi"}, True),
+            ({"source": "maven"}, True),
         ):
             with self.subTest(data=data):
                 response = self.client.post(self.add, {**self.data, **data, "name": "", FIRST_CHECK_NOTIFICATION_MARKER: "1"})
                 self.assertEqual(field not in response.context["inactive_task_fields"], visible)
                 self.assertIs(response.context["adminform"].form[field].value(), not visible)
         self.assertRedirects(self.client.post(self.add, {
-            **self.data, "checks": ["release"], FIRST_CHECK_NOTIFICATION_MARKER: "1",
+            **self.data, "checks": ["tag"], FIRST_CHECK_NOTIFICATION_MARKER: "1",
         }), self.list)
         self.assertFalse(MonitorTask.objects.get().notify_on_first_check)
 

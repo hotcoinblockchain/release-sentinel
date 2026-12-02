@@ -23,6 +23,7 @@ BASELINE_FIELDS = ("generation", "initialized_at", "last_value", "last_checked_a
                    "last_success_at", "consecutive_failures", "error_category", "last_error",
                    "last_notice", *ALERT_FIELDS)
 GITHUB_RELEASE_NOTIFICATION_FIELDS = ("notify_release_title", "notify_release_notes")
+RELEASE_EMPHASIS_FIELDS = ("emphasis_enabled", "emphasis_keywords")
 
 
 def task_status(enabled, detections):
@@ -116,12 +117,14 @@ def detection_scope(source, kind, rules):
         if source == MonitorTask.Source.DIRECTORY:
             defaults.update(strategy="all", entry_type="any", entry_include="", entry_exclude="")
         return {**defaults, **rules}
-    if kind == Detection.Kind.TAG or (source == MonitorTask.Source.GITLAB and kind == Detection.Kind.RELEASE):
+    if kind == Detection.Kind.TAG:
         return {"include": "", "exclude": "", **rules}
-    if source == MonitorTask.Source.GITHUB and kind == Detection.Kind.RELEASE:
+    if kind == Detection.Kind.RELEASE and source in MonitorTask.RELEASE_SOURCES:
+        defaults = {"include_prereleases": False} if source == MonitorTask.Source.GITHUB else {}
+        display_fields = (*GITHUB_RELEASE_NOTIFICATION_FIELDS, *RELEASE_EMPHASIS_FIELDS)
         return {
-            "include_prereleases": False, "include": "", "exclude": "",
-            **{key: value for key, value in rules.items() if key not in GITHUB_RELEASE_NOTIFICATION_FIELDS},
+            **defaults, "include": "", "exclude": "",
+            **{key: value for key, value in rules.items() if key not in display_fields},
         }
     return rules
 
@@ -178,7 +181,7 @@ def save_task_configuration(task, rules):
             detection_scope(current.source, kind, item.rules) != detection_scope(task.source, kind, new_rules)
         )
         if rule_changed and not scope_changed and not source_changed and not (
-            task.source == MonitorTask.Source.GITHUB and kind == Detection.Kind.RELEASE
+            task.source in MonitorTask.RELEASE_SOURCES and kind == Detection.Kind.RELEASE
         ):
             # The original representation also carries the existing web cache identity.
             new_rules, rule_changed = item.rules, False

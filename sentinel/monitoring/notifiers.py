@@ -23,6 +23,7 @@ MAX_DETAILS_URL_LENGTH = 2048
 MAX_REPLY_BYTES = 65536
 
 RELEASE_EVENTS = (UpdateEvent.Type.RELEASE_PUBLISHED, UpdateEvent.Type.RELEASE_PRERELEASED)
+RELEASE_EMPHASIS_ICONS = {"red": "🚨", "orange": "⚠️", "blue": "🔄"}
 TAG_EVENTS = (UpdateEvent.Type.TAG_CREATED, UpdateEvent.Type.TAG_TARGET_CHANGED)
 UPDATE_EVENTS = (
     *RELEASE_EVENTS, *TAG_EVENTS, UpdateEvent.Type.COMMIT_HEAD_CHANGED, UpdateEvent.Type.VERSION_CHANGED,
@@ -210,6 +211,32 @@ def _is_release(payload):
     )
 
 
+def _is_repository_release(payload):
+    source = payload.get("source") or MonitorTask.Source.GITHUB
+    return source in MonitorTask.RELEASE_SOURCES and _is_release(payload)
+
+
+def _notification_header(payload):
+    heading = _message_heading(payload)
+    if not _is_repository_release(payload):
+        return heading, "blue"
+
+    emphasis = (payload.get("details") or {}).get("release_emphasis")
+    if not isinstance(emphasis, dict):
+        return heading, "blue"
+    severity = emphasis.get("severity")
+    if not isinstance(severity, str) or severity not in RELEASE_EMPHASIS_ICONS:
+        return heading, "blue"
+
+    prefix = RELEASE_EMPHASIS_ICONS[severity]
+    labels = emphasis.get("labels")
+    if severity != "blue" and isinstance(labels, list):
+        names = [label for value in labels[:2] if (label := _plain(value, 40))]
+        if names:
+            prefix += f" [{' · '.join(names)}]"
+    return f"{prefix} {heading}", severity
+
+
 def _details_link(payload):
     url = payload.get("details_url")
     if not isinstance(url, str) or not url or len(url) > MAX_DETAILS_URL_LENGTH:
@@ -304,6 +331,7 @@ def _ai_summary_text(payload):
 
 
 def _lark_body(payload, target, now):
+    heading, template = _notification_header(payload)
     summary = _lark_plain_text("")
     elements = [{"tag": "div", "text": summary}]
     if _is_release(payload):
@@ -321,7 +349,7 @@ def _lark_body(payload, target, now):
         "msg_type": "interactive",
         "card": {
             "config": {"wide_screen_mode": True},
-            "header": {"template": "blue", "title": _lark_plain_text(_message_heading(payload))},
+            "header": {"template": template, "title": _lark_plain_text(heading)},
             "elements": elements,
         },
     }
@@ -358,14 +386,13 @@ def _utf16_length(text):
 
 def _telegram_body(payload, target):
     notes_block = ""
-    source = payload.get("source") or MonitorTask.Source.GITHUB
-    if source == MonitorTask.Source.GITHUB and _is_release(payload):
+    if _is_repository_release(payload):
         details = payload.get("details") or {}
         if notes := release_notes_excerpt(details.get("release_notes")):
             notes = notes.replace("<", "＜").replace(">", "＞").replace("@", "＠")
             notes_block = f"\nRelease notes\n{notes}"
 
-    heading = _message_heading(payload)
+    heading, _ = _notification_header(payload)
     link = _details_link(payload)
     link_block = f"\n详情：{link[0]}" if link else ""
 

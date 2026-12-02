@@ -184,13 +184,14 @@ release-sentinel init_roles
 
 ### 首次检查通知当前版本
 
-支持首次通知的任务在「通知与故障告警」中显示此选项，新建默认开启。首次完整成功的正式检查会把符合规则的历史对象全部纳入基线，每个检测项最多为选中的当前值建立一条「首次观测」事件。只有已绑定的启用通道会收到通知。批量导入时可关闭此选项，让任务静默建立基线。
+所有数据源都支持「首次检查通知当前版本」，新建任务默认开启。首次完整成功的正式检查会把符合规则的对象全部纳入基线，每个检测项最多为选中的最新版本、Tag 或当前值建立一条「首次观测」事件。只有已绑定的启用通道会收到通知。批量导入时可关闭此选项，让任务静默建立基线。
 
-适用模式包括 GitHub 和 GitLab 的 Release，GitHub、GitLab 和通用 Git 的分支 Commit，官网和下载目录的 `single`／`max`，npm 的 `dist_tag`，以及 Docker Hub 的「新 Tag」和指定 Tag 的摘要。Git 仓库的 Tag 集合、网页或目录 `all` 和其他包仓库新增版本集合继续静默建立首轮基线。
+- GitHub Release 只监控正式版时优先使用 GitHub Latest。若 Latest 被规则排除，或任务允许预发布，则从符合条件的发布按 `published_at` 选择。GitLab Release 选择已到 `released_at` 且符合条件的最新发布。同一时间使用上游标识确定顺序。
+- GitHub、GitLab 和通用 Git 的 Tag 按完整标签名比较。网页和下载目录的 `all` 按提取出的版本比较，PyPI 按包版本比较。这些模式使用 PEP 440，只从可比较的候选中选出最高版本，例如 `v1.10.0` 高于 `v1.9.0`。
+- Docker Hub「新 Tag」支持带镜像变体后缀的版本 Tag。npm「新版本」按 SemVer 比较，构建元数据不影响优先级。Maven Central 优先使用筛选后可用的上游 `release` 或 `latest`，都不可用时按可比较的版本排序。支持比较常见的 `-Final`、`-GA` 和 `-RELEASE` 后缀。
+- 分支 Commit、网页或目录 `single`／`max`、npm `dist_tag`、Docker Hub 指定 Tag 摘要直接使用各自检测到的当前值。
 
-GitHub 只监控正式版时优先使用 GitHub Latest。若 Latest 被规则排除，或任务允许预发布，则从符合条件的发布按 `published_at` 选择。GitLab 选择已到 `released_at` 且符合条件的最新发布。同一时间使用上游标识确定顺序。
-
-已有任务升级后开关默认关闭，已有检测项均已结束首轮资格。修改开关只保存配置。连接测试、提取预览、暂停、检查失败和扫描不完整均保留首次资格。首轮成功但候选为空时结束首次处理，后续发现版本按普通新增记录。已处理的检测项重启、重新启用或调整规则后仍保持已处理状态。主动重建基线也会结束尚未使用的首次资格。真正新增的检测项独立处理。首次事件无投递或投递失败时也保留原记录。
+升级 `monitoring.0015_initial_observation` 前已有的任务，开关默认关闭，旧检测项均已结束首轮资格。修改开关只保存配置。连接测试、提取预览、暂停、检查失败和扫描不完整均保留首次资格。首次完整检查找不到可选版本时静默建基线，后续发现的新 Tag 或版本按普通新增记录。已处理的检测项重启、重新启用或调整规则后仍保持已处理状态。主动重建基线也会结束尚未使用的首次资格。真正新增的检测项独立处理。首次事件无投递或投递失败时也保留原记录。
 
 ### 任务代理
 
@@ -243,22 +244,24 @@ Docker PAT 和 npm Token 直接填在对应的任务表单中，使用部署原�
 
 勾选 Release 后，可分别选择「通知中显示 Release 标题」和「通知中显示 Release notes」，默认两项都开启。说明取自列表响应，最多保留前 256 个字符，超长以 `…` 标记。修改这两个选项只影响之后新生成的通知，保留检测基线和已排队的投递。
 
+在「发布告警强调」中勾选「启用强调模式」后，可按标签编辑默认词库，每行填写一个关键词或词组。检测使用完整原文，不区分大小写，最多显示两个命中标签。严重风险使用 🚨 红色，重要更新使用 ⚠️ 橙色，普通发布使用 🔄 蓝色。飞书显示对应卡片标题背景色，Telegram 使用相同的标题标记。关掉 Release Notes 摘录或 AI 摘要仍可使用强调模式。颜色和标签随事件保存，重试及补发沿用该事件的结果。
+
 Release 的包含和排除规则匹配标签名称，使用区分大小写的 glob，排除优先。例如填写 `v*` 并排除 `*-rc*`。留空接受全部符合发布状态的标签。
 
 在后台轮换 Token 后，下次检查使用新值和新的请求缓存身份。同一 Token 的仓库访问权限发生变化时，可在任务中把「授权范围版本」从 `v1` 改为 `v2`，以换用新的缓存身份。认证凭据或范围版本调整保留业务基线和历史。
 
-#### GitHub Release Notes 摘要
+#### GitHub 与 GitLab Release Notes 摘要
 
 1. 在「系统设置 → LLM 接入」打开新增表单。Base URL 通常以 `/v1` 结尾。API Key 直接填写并加密保存，支持编辑时回显。无需认证的服务可留空。模型请求可单独选择代理。
 2. 填好地址、Key 和代理后，页面在输入结束时自动查询模型列表，新增接入保存前就能查。可编辑的已有接入打开时也会自动加载。用下拉框搜索、选择或直接输入模型 ID。结果为空或查询失败时仍可手动填写，也可点「刷新模型列表」。已有模型值会保留，列表加载后由用户决定是否改选。
 3. 保存后在接入列表选中该记录，点击「测试模型」验证所选模型。这会实际请求一次简短生成并显示结果和耗时。获取列表只读取 `/models`。「高级设置」可调整输入输出上限、请求超时和通知等待期限，并选择「输出上限参数」`max_tokens`（默认）或 `max_completion_tokens`。
-4. 编辑已选择 Release 检测的 GitHub 任务，在「AI 摘要」启用开关并选择接入。旧任务和新任务默认关闭摘要。开启后，符合条件的首次观测和后续 Release 事件都可生成摘要。事件详情会显示摘要、模型、时间、错误及输入是否截断。
+4. 编辑已选择 Release 检测的 GitHub 或 GitLab 任务，在「AI 摘要」启用开关并选择接入。旧任务和新任务默认关闭摘要。开启后，符合条件的首次观测和后续 Release 事件都可生成摘要。事件详情会显示摘要、模型、时间、错误及输入是否截断。
 
-正式检查产生符合条件的 Release 事件时会安排摘要，列表返回有效 304 也可触发。首轮仅为选中的当前 Release 生成摘要。缓存只有摘录时，按 Release ID 补取正文。连接测试和无新事件的检查不会安排摘要。「通知中显示 Release notes」独立控制原文摘录。
+正式检查产生符合条件的 Release 事件时会安排摘要，列表返回有效 304 也可触发。首轮仅为选中的当前 Release 生成摘要。缓存只有摘录时，按该事件的 GitHub Release ID 或 GitLab tag 补取正文。连接测试和无新事件的检查不会安排摘要。GitHub 的「通知中显示 Release notes」独立控制原文摘录。
 
 摘要在 Worker 后台单并发处理，等待期限从发现事件开始计算。期限内完成且尚未回退或取消的结果可正常保存。超时、失败或接入停用后按原配置继续通知。各通道共用保存的内容，迟到结果、重试和补发都不会再次生成摘要。
 
-LLM 接入仍被未删除任务引用时受删除保护，包括暂停或关闭摘要的任务。删除仅被已删除任务引用的接入会解除这些绑定，历史摘要和投递继续保留。 [管理 API 和模型联调示例](docs/API.md#github-release-notes-摘要)
+LLM 接入仍被未删除任务引用时受删除保护，包括暂停或关闭摘要的任务。删除仅被已删除任务引用的接入会解除这些绑定，历史摘要和投递继续保留。 [管理 API 和模型联调示例](docs/API.md#github-与-gitlab-release-notes-摘要)
 
 ### GitLab API
 
@@ -267,6 +270,8 @@ LLM 接入仍被未删除任务引用时受删除保护，包括暂停或关闭�
 公开项目可以不选 Token 凭据。认证访问时，选择保存的「API Token」凭据。应用使用 `PRIVATE-TOKEN` 请求头。自建实例使用私有 CA 时，可通过 worker 的 `SSL_CERT_FILE` 设置可信 CA 文件。 [GitLab API 认证](https://docs.gitlab.com/api/rest/authentication/)
 
 GitLab Release 以 `released_at` 到达为发布条件。未来发布会在后续检查重新评估，即使 API 返回 304。可分别设置「GitLab Release 包含模式」和「GitLab Release 排除模式」，对 `tag_name` 使用区分大小写的 glob，排除优先。留空时接受所有已到期的标签名。若项目的 RC 标签包含 `-rc`，可使用 `*-rc*` 排除这些标签。 [GitLab Releases API](https://docs.gitlab.com/api/releases/)
+
+GitLab Release 可使用与 GitHub 相同的「发布告警强调」和「AI 摘要」，两项默认关闭。强调模式使用完整的 `description`，词库按任务编辑，忽略大小写，标题按最高级别着色并最多显示两个标签。飞书／Lark 和 Telegram 都会展示发布说明摘录。
 
 ### 通用 Git
 
@@ -396,7 +401,7 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 | 飞书／Lark | 填写机器人的 Webhook URL。机器人启用签名时，填写「签名密钥」。可填固定前缀以满足机器人关键词要求。每次尝试生成新的签名，平台业务状态成功后才标记送达。 |
 | Telegram | 填写实际 Bot Token 和聊天 ID。聊天 ID 可填写数字形式，例如 `-1001234567890`，或支持的 `@username`。论坛话题可填写正整数话题 ID。通过 Bot API `sendMessage` 发送纯文本，按响应中的 `ok` 判断成功。 |
 
-同一任务可绑定多个通道。飞书／Lark 发送消息卡片，Telegram 发送纯文本摘要。GitHub 或 GitLab 的 Release 有发布说明时，飞书／Lark 卡片会显示「Release notes」，超过 256 个字符时显示开头 256 个字符并加 `…`。卡片包含发布详情地址。 [飞书自定义机器人](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [Lark 自定义机器人](https://open.larksuite.com/document/client-docs/bot-v3/add-custom-bot) · [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage)
+同一任务可绑定多个通道。飞书／Lark 发送消息卡片，Telegram 发送文本消息。GitHub 或 GitLab 的 Release 有发布说明时，两种通道都可显示「Release notes」，超过 256 个字符时显示开头 256 个字符并加 `…`。通知保留可点击的发布详情链接。 [飞书自定义机器人](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [Lark 自定义机器人](https://open.larksuite.com/document/client-docs/bot-v3/add-custom-bot) · [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage)
 
 在「通知通道」列表选中一条已启用的通道，执行「设为全局默认通知通道」。选中当前默认通道并执行「取消所选通道的默认设置」即可清除。停用默认通道也会清除此设置。需要再次使用时，可在重新启用后手动设为默认。
 
@@ -452,7 +457,7 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 
 `proxy` 是启用代理的稳定别名，直连为 `null`。旧格式省略该字段时按直连处理。代理不存在或已停用时，导入预览会报错。任务 JSON 不包含代理密码。
 
-启用摘要的 GitHub Release 任务可包含 `"release_summary":{"enabled":true,"provider":"release-summary"}`。目标部署需先配置同别名的 LLM 接入。导出保留开关和接入选择，模型 Key 由接入单独管理。旧格式省略该字段时摘要保持关闭。
+启用摘要的 GitHub 或 GitLab Release 任务可包含 `"release_summary":{"enabled":true,"provider":"release-summary"}`。目标部署需先配置同别名的 LLM 接入。导出保留开关和接入选择，模型 Key 由接入单独管理。旧格式省略该字段时摘要保持关闭。
 
 ```json
 {

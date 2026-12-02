@@ -131,7 +131,26 @@ class WebVersionFlowTests(TestCase):
         collector.scan.return_value = extracted
         check_task(task.pk, collector)
         self.assertEqual(ObservedObject.objects.count(), 12)
-        self.assertFalse(UpdateEvent.objects.exists())
+        first = UpdateEvent.objects.get()
+        self.assertEqual((first.event_type, first.new_value), (UpdateEvent.Type.INITIAL_OBSERVATION, "1.11"))
+
+    def test_website_all_notifies_the_highest_comparable_version_and_stores_other_values(self):
+        rules = {**PAGE_RULES, "pattern": r"Version: (?P<version>\S+)", "strategy": "all", "include": ""}
+        task = self.task("web", SITE, rules)
+        text = "Version: v1.10.0 Version: nightly Version: v1.9.0"
+        collector = Mock()
+        collector.scan.side_effect = lambda snapshot, item: extract_versions(text, SITE, snapshot.source, item.rules)
+
+        check_task(task.pk, collector)
+        first = UpdateEvent.objects.get()
+        self.assertEqual((first.event_type, first.new_value, first.url),
+                         (UpdateEvent.Type.INITIAL_OBSERVATION, "1.10.0", SITE))
+        self.assertCountEqual(ObservedObject.objects.values_list("value", flat=True), ["1.9.0", "1.10.0", "nightly"])
+        check_task(task.pk, collector)
+        self.assertEqual(UpdateEvent.objects.count(), 1)
+        text += " Version: v1.11.0"
+        check_task(task.pk, collector)
+        self.assertEqual(UpdateEvent.objects.get(event_type=UpdateEvent.Type.VERSION_DISCOVERED).new_value, "1.11.0")
 
     def test_rules_change_expires_preview_and_rejects_old_results(self):
         task = self.task("web", SITE, PAGE_RULES, notify_on_first_check=False)

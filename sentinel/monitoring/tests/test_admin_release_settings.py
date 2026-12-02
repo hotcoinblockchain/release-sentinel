@@ -3,7 +3,10 @@ from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
+from sentinel.system_settings.models import LLMProvider
+
 from ..models import Detection, MonitorTask, ReleaseSummary, UpdateEvent
+from ..release_emphasis import DEFAULT_KEYWORDS
 
 
 class GithubReleaseNotificationAdminTests(TestCase):
@@ -90,16 +93,64 @@ class GithubReleaseNotificationAdminTests(TestCase):
         self.assertIn("notify_release_notes", disabled.context["inactive_task_fields"])
         self.assertIs(disabled.context["adminform"].form["notify_release_notes"].value(), False)
 
-    def test_non_github_release_ignores_forged_switches(self):
+    def test_gitlab_release_exposes_emphasis_and_summary(self):
+        provider = LLMProvider.objects.create(name="Model", alias="model", base_url="https://llm.example.test/v1",
+                                              model="example-model")
         data = {
             **self.data, "source": "gitlab", "gitlab_project": "demo/project",
             "notify_release_title": "on", "notify_release_notes": "on", "release_include": "v2.*",
+            "emphasis_enabled": "on", "emphasis_mandatory_upgrade": "custom phrase",
+            "release_summary_enabled": "on", "release_summary_provider": provider.pk,
         }
         invalid = self.client.post(self.add, {**data, "gitlab_project": "invalid"})
-        self.assertIn("notify_release_title", invalid.context["inactive_task_fields"])
-        self.assertIn("notify_release_notes", invalid.context["inactive_task_fields"])
+        hidden = invalid.context["inactive_task_fields"]
+        self.assertTrue({"notify_release_title", "notify_release_notes"} <= set(hidden))
+        self.assertFalse({"emphasis_enabled", "emphasis_mandatory_upgrade", "release_summary_enabled",
+                          "release_summary_provider"} & set(hidden))
+        self.assertEqual(invalid.context["adminform"].form["emphasis_mandatory_upgrade"].value(), "custom phrase")
         self.assertRedirects(self.client.post(self.add, data), self.tasks)
-        self.assertEqual(Detection.objects.get().rules, {"include": "v2.*", "exclude": ""})
+        task = MonitorTask.objects.get()
+        self.assertEqual(task.detections.get().rules, {
+            "include": "v2.*", "exclude": "", "emphasis_enabled": True,
+            "emphasis_keywords": {"mandatory_upgrade": ["custom phrase"]},
+        })
+        self.assertTrue(task.release_summary_enabled)
+        self.assertEqual(task.release_summary_provider, provider)
+        saved = self.client.get(reverse("admin:monitoring_monitortask_change", args=[task.pk]))
+        self.assertEqual(saved.context["adminform"].form["emphasis_mandatory_upgrade"].value(), "custom phrase")
+
+    def test_emphasis_uses_defaults_and_preserves_overrides_when_switched_off(self):
+        initial = self.client.get(self.add)
+        form = initial.context["adminform"].form
+        self.assertIs(form["emphasis_enabled"].value(), False)
+        self.assertIn("emphasis_enabled", initial.context["inactive_task_fields"])
+        self.assertIn("emphasis_mandatory_upgrade", initial.context["inactive_task_fields"])
+        self.assertEqual(form["emphasis_mandatory_upgrade"].value(), "\n".join(DEFAULT_KEYWORDS["mandatory_upgrade"]))
+
+        custom = {**self.data, "emphasis_enabled": "on", "emphasis_mandatory_upgrade": "Custom upgrade\nCUSTOM UPGRADE",
+                  "emphasis_breaking_change": ""}
+        invalid = self.client.post(self.add, {**custom, "github_url": ""})
+        self.assertNotIn("emphasis_mandatory_upgrade", invalid.context["inactive_task_fields"])
+        self.assertEqual(invalid.context["adminform"].form["emphasis_mandatory_upgrade"].value(),
+                         custom["emphasis_mandatory_upgrade"])
+        self.assertRedirects(self.client.post(self.add, custom), self.tasks)
+        release = Detection.objects.get()
+        overrides = {"mandatory_upgrade": ["Custom upgrade"], "breaking_change": []}
+        self.assertIs(release.rules["emphasis_enabled"], True)
+        self.assertEqual(release.rules["emphasis_keywords"], overrides)
+
+        edit = reverse("admin:monitoring_monitortask_change", args=[release.task_id])
+        page = self.client.get(edit)
+        self.assertEqual(page.context["adminform"].form["emphasis_mandatory_upgrade"].value(), "Custom upgrade")
+        formset = page.context["inline_admin_formsets"][0].formset
+        formsets = {field.html_name: field.value() for field in formset.management_form}
+        for inline_form in formset.forms:
+            formsets.update({field.html_name: field.value() for field in inline_form.hidden_fields()})
+        self.assertRedirects(self.client.post(edit, {**self.data, **formsets}), self.tasks)
+        release.refresh_from_db()
+        self.assertFalse(release.rules.get("emphasis_enabled", False))
+        self.assertEqual(release.rules["emphasis_keywords"], overrides)
+        self.assertIn("emphasis_mandatory_upgrade", self.client.get(edit).context["inactive_task_fields"])
 
     def test_event_detail_shows_readonly_summary_and_excludes_the_input_snapshot(self):
         task = MonitorTask.objects.create(name="Project", owner="demo", repo="project")

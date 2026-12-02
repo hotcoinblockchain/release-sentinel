@@ -23,6 +23,7 @@ from .registry_config import (
 )
 from .registry_http import RegistryHTTP
 from .source_errors import SourceError
+from .version_selection import newest_comparable_version
 
 
 PYPI_INDEX = "https://pypi.org/simple/"
@@ -34,12 +35,13 @@ MAVEN_ACCEPT = "application/xml, text/xml;q=0.8"
 _NUMBER = r"(?:0|[1-9][0-9]*)"
 _PRERELEASE_ID = rf"(?:{_NUMBER}|[0-9]*[A-Za-z-][A-Za-z0-9-]*)"
 _SEMVER = re.compile(
-    rf"{_NUMBER}\.{_NUMBER}\.{_NUMBER}"
+    rf"(?P<core>{_NUMBER}\.{_NUMBER}\.{_NUMBER})"
     rf"(?:-(?P<pre>{_PRERELEASE_ID}(?:\.{_PRERELEASE_ID})*))?"
     r"(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?"
 )
 _XML_DTD = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _SNAPSHOT_SUFFIX = re.compile(r"(?:-SNAPSHOT|-[0-9]{8}\.[0-9]{6}-[0-9]+)$", re.IGNORECASE)
+_MAVEN_RELEASE_ALIAS = re.compile(r"[._-](?:final|ga|release)\Z", re.IGNORECASE)
 _RECORD_FIELDS = ("key", "value", "url", "upstream_at")
 _VERSION_FLAGS = ("no_files", "yanked", "prerelease", "snapshot")
 
@@ -97,6 +99,42 @@ def _collection(metadata, cached, rules):
         else:
             excluded[reason] += 1
     return _report("new", metadata, cached, observed, excluded)
+
+
+def _npm_version_order(value):
+    if (version := _SEMVER.fullmatch(value)) is None:
+        return None
+    core = tuple((len(component), component) for component in version["core"].split("."))
+    prerelease = version["pre"]
+    identifiers = tuple(
+        (False, len(identifier), identifier) if identifier.isdigit() else (True, 0, identifier)
+        for identifier in prerelease.split(".")
+    ) if prerelease else ()
+    return core, prerelease is None, identifiers
+
+
+def newest_package_version_key(source, result):
+    records = result["records"]
+    if source == "npm":
+        newest = max((
+            (rank, "+" not in row["value"], row["key"])
+            for row in records if (rank := _npm_version_order(row["value"])) is not None
+        ), default=None)
+        return newest[-1] if newest else None
+
+    names = {row["value"]: row["key"] for row in records}
+    if source == "maven":
+        for hint in result.get("preferred_versions", ()):
+            if hint in names:
+                return names[hint]
+
+        comparable = {}
+        for name in sorted(names):
+            comparable.setdefault(_MAVEN_RELEASE_ALIAS.sub("", name), name)
+        selected = newest_comparable_version(comparable)
+        return names[comparable[selected]] if selected is not None else None
+
+    return names.get(newest_comparable_version(names))
 
 
 def _parse_failure(source, received, excluded):
@@ -300,7 +338,15 @@ def _parse_maven(response, group, artifact, root_url):
         items[value] = _source_record(value, f"{root_url}{quote(value, safe='')}/", flags=flags)
     if (entries and not items) or (len(versions) and not entries):
         raise _parse_failure("Maven Central", len(versions), excluded)
-    return {"items": list(items.values()), "excluded": dict(excluded), "received": len(entries)}
+    return {
+        "items": list(items.values()), "excluded": dict(excluded), "received": len(entries),
+        "release": (root.findtext("{*}versioning/{*}release") or "").strip(),
+        "latest": (root.findtext("{*}versioning/{*}latest") or "").strip(),
+    }
+
+
+def _valid_maven_metadata(metadata):
+    return _valid_metadata(metadata) and all(isinstance(metadata.get(key, ""), str) for key in ("release", "latest"))
 
 
 class MavenCentralClient:
@@ -319,6 +365,8 @@ class MavenCentralClient:
         http = RegistryHTTP(self.http, "maven", auth_context=auth_context, preview=preview)
         metadata, cached = http.read(
             root_url + "maven-metadata.xml", parse=partial(_parse_maven, group=group, artifact=artifact, root_url=root_url),
-            headers={"Accept": MAVEN_ACCEPT}, validate=_valid_metadata,
+            headers={"Accept": MAVEN_ACCEPT}, validate=_valid_maven_metadata,
         )
-        return _collection(metadata, cached, rules)
+        result = _collection(metadata, cached, rules)
+        result["preferred_versions"] = tuple(metadata.get(key, "") for key in ("release", "latest"))
+        return result

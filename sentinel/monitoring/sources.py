@@ -95,7 +95,10 @@ class SourceClient:
                 capture_release_summary=capture_release_summary, select_initial_release=select_initial_release,
             ))
         if task.source == MonitorTask.Source.GITLAB:
-            return _TaskSource(GitLabClient(http).scan)
+            return _TaskSource(partial(
+                GitLabClient(http).scan,
+                capture_release_summary=capture_release_summary, select_initial_release=select_initial_release,
+            ))
         if client := REGISTRY_CLIENTS.get(task.source):
             scan = partial(scan_registry, client(http))
             return _TaskSource(scan, partial(scan, preview=True))
@@ -115,6 +118,10 @@ class SourceClient:
                 http = self._task_http(get_proxy_config(task), resources)
             except ImportError:
                 raise SourceError("configuration", SOCKS_DEPENDENCY_ERROR) from None
+            if task.source == MonitorTask.Source.GITLAB:
+                return GitLabClient(http).release_summary_body(
+                    task, release_id, max_chars=max_chars, timeout_seconds=timeout_seconds,
+                )
             return self.github.release_summary_body(
                 task, release_id, max_chars=max_chars, timeout_seconds=timeout_seconds, http=http,
             )

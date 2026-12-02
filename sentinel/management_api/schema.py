@@ -4,6 +4,7 @@ from django.views.decorators.http import require_safe
 from sentinel.monitoring.models import (
     CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, ReleaseSummary, UpdateEvent, WebhookChannel,
 )
+from sentinel.monitoring.release_emphasis import GROUP_LABELS, MAX_KEYWORD_LENGTH, MAX_KEYWORDS_PER_GROUP
 from sentinel.monitoring.task_config_io import DETECTION_RULES, TARGET_FIELDS
 from sentinel.system_settings.models import LLMProvider, ProxyServer
 
@@ -59,6 +60,18 @@ def config_schemas():
         for kind, fields in kinds.items():
             rules.setdefault(str(kind), {}).update({name: BOOLEAN if value[1] is bool else TEXT
                                                     for name, value in fields.items()})
+    rules["release"].update(
+        emphasis_enabled={**BOOLEAN, "description": "适用于 GitHub 和 GitLab Release。新建默认关闭，更新时省略则保留原值。"},
+        emphasis_keywords={
+            **obj({
+                group: {**array({**TEXT, "minLength": 1, "maxLength": MAX_KEYWORD_LENGTH}),
+                        "maxItems": MAX_KEYWORDS_PER_GROUP, "description": label}
+                for group, label in GROUP_LABELS.items()
+            }),
+            "description": "适用于 GitHub 和 GitLab Release。提供时整体替换自定义词库。省略字段保留原有覆盖，"
+            "省略分组或提交空对象使用默认关键词，分组空数组停用该组。",
+        },
+    )
     detection_properties = {kind: obj(fields) for kind, fields in rules.items()}
     detection_properties["release"]["description"] = "GitHub、GitLab 的 include 和 exclude 按标签名称匹配 glob，排除优先。"
     return {
@@ -67,8 +80,8 @@ def config_schemas():
         "interval_minutes": {**INTEGER, "minimum": 1}, "enabled": BOOLEAN,
         "failure_alerts_enabled": BOOLEAN, "failure_threshold": {**INTEGER, "minimum": 1},
         "notify_on_first_check": {
-            **BOOLEAN, "description": "适用于单值检测项，以及 Docker Hub 新 Tag 模式中能比较版本号的标签。"
-            "新建时省略默认开启，更新时省略保留原值。",
+            **BOOLEAN, "description": "适用于所有数据源。首次完整成功的检查最多为每个检测项生成一条首次观测事件，"
+            "其余符合筛选条件的对象纳入基线。新建时省略默认开启，更新时省略保留原值。",
         },
         "target": {**obj(targets), "description": "按来源校验。相同来源按字段合并，切换来源时提交新目标。"},
         "detections": {**obj(detection_properties),
@@ -77,7 +90,7 @@ def config_schemas():
         "proxy": {**TEXT, "nullable": True, "description": "已启用代理的别名或 null。"},
         "release_summary": {
             **obj({"enabled": BOOLEAN, "provider": nullable(TEXT)}),
-            "description": "GitHub Release 摘要配置。PATCH/upsert 按字段合并。开启时引用可用的 LLM 别名，null 清空引用。",
+            "description": "GitHub 和 GitLab Release 摘要配置。PATCH/upsert 按字段合并。开启时引用可用的 LLM 别名，null 清空引用。",
         },
     }
 

@@ -35,12 +35,13 @@ class GitTagFlowTests(TestCase):
             check_task(task.pk, client)
             observation = ObservedObject.objects.get(detection=item)
             self.assertEqual((observation.details["raw_oid"], observation.value), (next_raw, target))
-            self.assertFalse(UpdateEvent.objects.exists())
-            self.assertFalse(Delivery.objects.exists())
+            first = UpdateEvent.objects.get()
+            self.assertEqual((first.event_type, first.new_value, first.details["sha"], first.details["raw_oid"]),
+                             (UpdateEvent.Type.INITIAL_OBSERVATION, "v1", target, raw))
+            self.assertEqual(Delivery.objects.count(), 1)
 
             check_task(task.pk, client)
-            update = UpdateEvent.objects.get()
-            self.assertEqual(update.event_type, UpdateEvent.Type.TAG_TARGET_CHANGED)
+            update = UpdateEvent.objects.get(event_type=UpdateEvent.Type.TAG_TARGET_CHANGED)
             self.assertEqual((update.old_value, update.new_value, update.url), (target, next_target, ""))
             self.assertEqual(update.details["raw_oid"], retargeted_raw)
             self.assertIsNone(Delivery.objects.get(event=update).payload["details_url"])
@@ -53,4 +54,4 @@ class GitTagFlowTests(TestCase):
         self.assertEqual(item.last_value, last_value)
         self.assertEqual(item.error_category, "parse")
         self.assertEqual(observation.value, next_target)
-        self.assertEqual(UpdateEvent.objects.count(), 1)
+        self.assertEqual(UpdateEvent.objects.count(), 2)

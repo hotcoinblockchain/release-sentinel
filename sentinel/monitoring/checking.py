@@ -16,6 +16,7 @@ from .docker_source import newest_docker_version_tag
 from .github import github_release_matches, newest_github_release_id
 from .http_utils import release_notes_excerpt
 from .models import Delivery, Detection, MonitorTask, ObservedObject, QueueRecord, ReleaseSummary, UpdateEvent
+from .package_sources import newest_package_version_key
 from .release_summaries import prepare_summary, wake_release_summaries
 from .source_errors import SourceError
 from .sources import task_source
@@ -23,6 +24,7 @@ from .task_queue import (
     CHECK, CONNECTION_TEST, PAUSED, active_task_queue, defer_task_queue,
     finish_task_queue, start_task_queue, tracked_task_attempt,
 )
+from .version_selection import newest_comparable_version
 
 
 logger = logging.getLogger(__name__)
@@ -101,6 +103,8 @@ def release_change(item, now, record, previous, *, capture_summary=False, initia
     if kind is not None:
         notes = release_notes_excerpt(record.get("release_notes"))
         event_details = {**details, "release_notes": notes} if notes else details
+        if "release_emphasis" in record:
+            event_details = {**event_details, "release_emphasis": record["release_emphasis"]}
         change = event(
             item, now, kind, record["tag"], details=event_details, url=record["url"], upstream_at=upstream_at,
         )
@@ -109,7 +113,7 @@ def release_change(item, now, record, previous, *, capture_summary=False, initia
     return record["tag"], {**details, "seen_phases": seen, "url": record["url"]}, upstream_at, change
 
 
-def tag_change(item, now, record, previous):
+def tag_change(item, now, record, previous, *, initial_tag=None):
     name, sha = record["name"], record["sha"]
     details = {"tag": name}
     if "raw_oid" in record:
@@ -120,7 +124,12 @@ def tag_change(item, now, record, previous):
         url = record.get("url", "")
     upstream_at = parse_datetime(record["upstream_at"]) if record.get("upstream_at") else None
     change = None
-    if item.initialized_at is not None and (previous is None or previous.value != sha):
+    if name == initial_tag:
+        change = event(
+            item, now, UpdateEvent.Type.INITIAL_OBSERVATION, name,
+            details={**details, "sha": sha}, url=url, upstream_at=upstream_at,
+        )
+    elif item.initialized_at is not None and (previous is None or previous.value != sha):
         kind = UpdateEvent.Type.TAG_TARGET_CHANGED if previous else UpdateEvent.Type.TAG_CREATED
         change = event(
             item, now, kind, sha, old_value=previous.value if previous else "", details=details,
@@ -177,10 +186,11 @@ def store_list(item, result, now, *, notify_initial=False):
                 selected = max((candidate for candidate in published if candidate[0] <= now), default=None)
                 initial_id = selected[1] if selected else None
         change_record = partial(
-            release_change, capture_summary=github and item.task.release_summary_enabled, initial_release_id=initial_id,
+            release_change, capture_summary=item.task.release_summary_enabled, initial_release_id=initial_id,
         )
     else:
-        change_record = tag_change
+        initial_tag = newest_comparable_version(records) if notify_initial else None
+        change_record = partial(tag_change, initial_tag=initial_tag)
     events = store_observed(item, records, now, change_record)
     sample_field = "tag" if item.kind == Detection.Kind.RELEASE else "name"
     sample = [record[sample_field] for record in islice(records.values(), 5)]
@@ -191,6 +201,7 @@ def store_versions(item, result, now, *, notify_initial=False):
     records = {record["version"]: record for record in result["versions"]}
     final_url = result["final_url"]
     discover = result["strategy"] == "all"
+    initial_version = newest_comparable_version(records) if notify_initial and discover else None
     item.last_notice = "" if records else "无符合条件版本"
     if not records and not discover:
         return item.last_value, []
@@ -203,7 +214,7 @@ def store_versions(item, result, now, *, notify_initial=False):
         }
         change = None
         url = next(iter(record["links"]), final_url)
-        if notify_initial and not discover:
+        if notify_initial and (not discover or version == initial_version):
             change = event(item, now, UpdateEvent.Type.INITIAL_OBSERVATION, version, details=details, url=url)
         elif item.initialized_at is not None:
             if discover and previous is None:
@@ -228,7 +239,12 @@ def store_registry_versions(item, result, now, *, notify_initial=False):
     collection = mode == "new"
     records = {record["key"] if collection else record["value"]: record for record in result["records"]}
     docker = item.task.source == MonitorTask.Source.DOCKER
-    initial_tag = newest_docker_version_tag(records) if notify_initial and docker and collection else None
+    initial_key = None
+    if notify_initial and collection:
+        if docker:
+            initial_key = newest_docker_version_tag(records)
+        else:
+            initial_key = newest_package_version_key(item.task.source, result)
     tag = item.rules.get("tag", "")
 
     def observe(item, now, record, previous):
@@ -238,7 +254,7 @@ def store_registry_versions(item, result, now, *, notify_initial=False):
         if tag:
             details["tag"] = tag
         change = None
-        if notify_initial and (not collection or record["key"] == initial_tag):
+        if notify_initial and (not collection or record["key"] == initial_key):
             change = event(
                 item, now, UpdateEvent.Type.INITIAL_OBSERVATION, value, details=details, url=url, upstream_at=upstream_at,
             )

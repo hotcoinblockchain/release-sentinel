@@ -146,6 +146,17 @@ class TaskConfigTests(TestCase):
         with self.assertRaisesMessage(TaskConfigError, "字段 notify_on_first_check 类型不正确"):
             prepare_task_configs(json.dumps({**document, "tasks": [bad]}), MonitorTaskForm)
 
+    def test_release_emphasis_is_portable_and_rejects_unknown_groups(self):
+        rules = {"emphasis_enabled": True, "emphasis_keywords": {"breaking_change": [], "funds_risk": ["New term"]}}
+        target = {"gitlab_project": "team/project"}
+        invalid = config("gitlab", target=target, detections={"release": {**rules, "emphasis_keywords": {"unknown": []}}})
+        with self.assertRaisesMessage(TaskConfigError, "未知标签"):
+            apply_task_configs(json.dumps(invalid), MonitorTaskForm)
+        self.assertEqual(apply_task_configs(json.dumps(config("gitlab", target=target, detections={"release": rules})),
+                                            MonitorTaskForm), 1)
+        exported, = parse_task_configs(export_task_configs(MonitorTask.objects.all()))
+        self.assertEqual({key: exported["detections"]["release"][key] for key in rules}, rules)
+
     def test_release_summary_import_validates_alias_and_exports_only_the_reference(self):
         provider = LLMProvider.objects.create(
             name="Summary", alias="local-llm", base_url="http://127.0.0.1:8001/v1", model="local-model",

@@ -1,3 +1,4 @@
+import time
 from datetime import timedelta
 from functools import partial
 from urllib.parse import quote
@@ -10,6 +11,7 @@ from .credentials import credential_environment_name, resolve_environment
 from .http_cache import cache_key, fetch_cached
 from .http_utils import date_field, object_payload, release_notes_excerpt, retry_after_at, text_field, unix_timestamp
 from .models import CredentialReference, Detection, GitLabThrottle
+from .release_notes_source import capture_options, fetch_with_release_notes, summary_detail_body
 from .source_config import normalize_gitlab_api_url, normalize_gitlab_project
 from .source_errors import SourceError
 from .source_http import PROXY_AUTHENTICATION_ERROR, PROXY_CONNECTION_ERROR
@@ -153,19 +155,24 @@ def _response_next(response, url, payload):
 
 
 class GitLabClient:
-    def __init__(self, client, *, now=timezone.now):
+    def __init__(self, client, *, now=timezone.now, monotonic=time.monotonic):
         self.client = client
         self.now = now
+        self.monotonic = monotonic
 
-    def scan(self, task, detection):
+    @staticmethod
+    def _project_url(task):
         try:
             instance = normalize_gitlab_api_url(task.gitlab_api_url)
             project = normalize_gitlab_project(task.gitlab_project)
         except ValueError as exc:
             raise SourceError("configuration", "GitLab API address or project identifier is invalid") from exc
+        return instance, f"{instance}/projects/{quote(project, safe='')}"
+
+    def scan(self, task, detection, *, capture_release_summary=False, select_initial_release=False):
+        instance, root = self._project_url(task)
         self._check_rate_limit(instance, skipped=True)
         token, identity = _credentials(task)
-        root = f"{instance}/projects/{quote(project, safe='')}"
         kind = detection.kind
         if kind == Detection.Kind.COMMIT:
             branch = detection.rules.get("branch")
@@ -179,9 +186,12 @@ class GitLabClient:
         url = f"{root}/{endpoint}?per_page={PAGE_SIZE}"
         records = {}
         max_pages = settings.GITLAB_MAX_PAGES
+        notes_options = capture_options(
+            task, detection, capture_release_summary=capture_release_summary, select_initial_release=select_initial_release,
+        )
         for page_number in range(1, max_pages + 1):
             try:
-                page, url = self._fetch(httpx.URL(url), kind, token, identity, instance)
+                page, url = self._fetch(httpx.URL(url), kind, token, identity, instance, **notes_options)
             except SourceError as exc:
                 raise SourceError(
                     exc.category, f"GitLab list scan incomplete on page {page_number}: {exc}", exc.retry_at,
@@ -196,20 +206,47 @@ class GitLabClient:
                 return list(records.values())
         raise SourceError("pagination", f"GitLab list scan incomplete: more than {max_pages} pages")
 
-    def _fetch(self, url, kind, token, identity, instance):
+    def release_summary_body(self, task, release_id, *, max_chars, timeout_seconds=None):
+        if not isinstance(release_id, str) or not release_id.strip() or release_id in (".", ".."):
+            raise SourceError("configuration", "GitLab release tag is invalid")
+        try:
+            tag = quote(release_id, safe="")
+        except UnicodeEncodeError:
+            raise SourceError("configuration", "GitLab release tag is invalid") from None
+        deadline = self.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        instance, root = self._project_url(task)
+        self._check_rate_limit(instance, skipped=True)
+        token, identity = _credentials(task)
+        url = httpx.URL(f"{root}/releases/{tag}")
+        key = cache_key(["gitlab-v4", str(url), ACCEPT, identity, "release-summary-body-v1", max_chars])
+        result, _ = fetch_cached(
+            url, key,
+            request=partial(self._request, url, token, instance, deadline=deadline),
+            parse=partial(
+                summary_detail_body, release_id=release_id, max_chars=max_chars,
+                id_field="tag_name", body_field="description",
+            ),
+            source="GitLab release details",
+            now=self.now,
+        )
+        return result["body"], result["input_truncated"]
+
+    def _fetch(self, url, kind, token, identity, instance, **notes_options):
         paginated = kind != Detection.Kind.COMMIT
         cache_identity = ["gitlab-v4", str(url), ACCEPT, identity]
         if kind == Detection.Kind.RELEASE:
             cache_identity.append("release-notes-v1")
-        return fetch_cached(
-            url, cache_key(cache_identity),
+        return fetch_with_release_notes(
+            url, cache_identity,
             request=partial(self._request, url, token, instance),
             parse=partial(_parse_payload, kind),
+            body_field="description",
             source="GitLab",
             now=self.now,
             next_page=_response_next if paginated else None,
             validate_next=_validate_next if paginated else None,
             page_size=PAGE_SIZE,
+            **notes_options,
         )
 
     def _check_rate_limit(self, instance, *, skipped=False):
@@ -221,13 +258,19 @@ class GitLabClient:
                 "rate_limit", "GitLab instance requests are deferred by a rate limit", blocked_until, skipped=skipped,
             )
 
-    def _request(self, url, token, instance, conditional):
+    def _request(self, url, token, instance, conditional, *, deadline=None):
         self._check_rate_limit(instance)
         headers = {"User-Agent": USER_AGENT, "Accept": ACCEPT, **conditional}
         if token:
             headers["PRIVATE-TOKEN"] = token
+        timeout = settings.GITLAB_TIMEOUT
+        if deadline is not None:
+            remaining = deadline - self.monotonic()
+            if remaining <= 0:
+                raise SourceError("network", "GitLab release details request timed out")
+            timeout = min(timeout, remaining)
         try:
-            response = self.client.get(url, headers=headers, timeout=settings.GITLAB_TIMEOUT, follow_redirects=False)
+            response = self.client.get(url, headers=headers, timeout=timeout, follow_redirects=False)
         except httpx.ProxyError:
             raise SourceError("proxy", PROXY_CONNECTION_ERROR) from None
         except httpx.TimeoutException as exc:
@@ -235,6 +278,8 @@ class GitLabClient:
         except httpx.RequestError as exc:
             raise SourceError("network", "GitLab connection failed") from exc
         self._check_status(response, instance)
+        if deadline is not None and self.monotonic() >= deadline:
+            raise SourceError("network", "GitLab release details request timed out")
         return response
 
     def _check_status(self, response, instance):

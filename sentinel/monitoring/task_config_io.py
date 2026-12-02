@@ -11,6 +11,7 @@ from .configuration import GITHUB_RELEASE_NOTIFICATION_FIELDS, save_task_configu
 from .models import CredentialReference, Detection, MonitorTask, WebhookChannel
 from .proxies import proxy_for_alias
 from .registry_config import REGISTRY_SOURCES, normalize_registry_rules
+from .release_emphasis import normalize_emphasis_keywords
 
 
 FORMAT_VERSION = 1
@@ -45,7 +46,10 @@ CREDENTIAL_FIELDS = {
 }
 COMMIT_RULES = {"branch": ("commit_branch", str)}
 TAG_RULES = {"include": ("tag_include", str), "exclude": ("tag_exclude", str)}
-RELEASE_MATCH_RULES = {"include": ("release_include", str), "exclude": ("release_exclude", str)}
+RELEASE_RULES = {
+    "include": ("release_include", str), "exclude": ("release_exclude", str),
+    "emphasis_enabled": ("emphasis_enabled", bool), "emphasis_keywords": ("emphasis_keywords", dict),
+}
 VERSION_RULES = {
     "pattern": ("version_pattern", str), "strategy": ("version_strategy", str),
     "strip_v": ("version_strip_v", bool), "include": ("version_include", str), "exclude": ("version_exclude", str),
@@ -58,14 +62,14 @@ DETECTION_RULES = {
         Kind.COMMIT: COMMIT_RULES,
         Kind.RELEASE: {
             "include_prereleases": ("include_prereleases", bool),
-            **RELEASE_MATCH_RULES,
+            **RELEASE_RULES,
             **{key: (key, bool) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS},
         },
         Kind.TAG: TAG_RULES,
     },
     Source.GITLAB: {
         Kind.COMMIT: COMMIT_RULES,
-        Kind.RELEASE: RELEASE_MATCH_RULES,
+        Kind.RELEASE: RELEASE_RULES,
         Kind.TAG: TAG_RULES,
     },
     Source.GIT: {Kind.COMMIT: COMMIT_RULES, Kind.TAG: TAG_RULES},
@@ -84,6 +88,10 @@ DETECTION_RULES = {
 
 
 class TaskConfigError(ValueError):
+    pass
+
+
+class ReleaseEmphasisConfigError(TaskConfigError):
     pass
 
 
@@ -301,6 +309,11 @@ def _detection_data(detections, source):
             field, expected_type = fields[key]
             if type(value) is not expected_type:
                 raise TaskConfigError(f"检测规则字段 {key} 类型不正确。")
+            if key == "emphasis_keywords":
+                try:
+                    value = normalize_emphasis_keywords(value)
+                except ValueError as error:
+                    raise ReleaseEmphasisConfigError(str(error)) from None
             values[field] = value
         if source in REGISTRY_SOURCES:
             try:

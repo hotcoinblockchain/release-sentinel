@@ -12,6 +12,7 @@ from sentinel.monitoring.task_config_io import (
     DETECTION_RULES,
     TARGET_FIELDS,
     TASK_FIELDS,
+    ReleaseEmphasisConfigError,
     ReleaseSummaryConfigError,
     TaskConfigError,
     _detection_data,
@@ -169,6 +170,8 @@ def detection_input(detections, source):
             raise ValidationError(errors)
     try:
         return _detection_data(detections, source)
+    except ReleaseEmphasisConfigError as error:
+        raise ValidationError({"detections.release.emphasis_keywords": [str(error)]}) from None
     except TaskConfigError as error:
         raise ValidationError({"detections": [str(error)]}) from None
 
@@ -269,6 +272,12 @@ def effective_task(task, rules, channels):
     if task.is_registry_source and task.registry_auth == "token":
         target["registry_token"] = task.registry_token_encrypted
     scopes = {kind: detection_scope(task.source, kind, rule) for kind, rule in rules.items()}
-    if task.source == MonitorTask.Source.GITHUB and "release" in scopes:
-        scopes["release"].update({key: rules["release"].get(key, True) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS})
+    if task.source in MonitorTask.RELEASE_SOURCES and "release" in scopes:
+        release_rules = rules["release"]
+        if task.source == MonitorTask.Source.GITHUB:
+            scopes["release"].update({key: release_rules.get(key, True) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS})
+        scopes["release"].update(
+            emphasis_enabled=release_rules.get("emphasis_enabled", False),
+            emphasis_keywords=release_rules.get("emphasis_keywords", {}),
+        )
     return {**config, "target": target, "detections": scopes}

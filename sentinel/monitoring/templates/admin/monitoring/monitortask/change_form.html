@@ -13,6 +13,9 @@
     {% if "release_summary_enabled" in inactive_task_fields %}
       #monitortask_form:not([data-configuration-ready]) .release-summary-settings { display: none; }
     {% endif %}
+    {% if "emphasis_enabled" in inactive_task_fields %}
+      #monitortask_form:not([data-configuration-ready]) .release-emphasis-settings { display: none; }
+    {% endif %}
   </style>
 {% endblock %}
 
@@ -168,6 +171,7 @@
           active.add(control("version_strategy").value || (source === "directory" ? "all" : "single"));
         }
         if (control("failure_alerts_enabled").checked) active.add("failure-alerts");
+        if (control("emphasis_enabled").checked) active.add("release-emphasis");
         if (control("release_summary_enabled").checked) active.add("release-summary");
 
         const repository = ["github", "gitlab", "git"].includes(source);

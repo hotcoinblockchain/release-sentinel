@@ -1,10 +1,12 @@
 import httpx
 from cryptography.fernet import Fernet
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from ..credentials import encrypt_secret
 from ..models import Detection, MonitorTask, RequestCache
-from ..package_sources import MAVEN_ACCEPT, NPM_ACCEPT, PYPI_ACCEPT, MavenCentralClient, NpmClient, PyPIClient
+from ..package_sources import (
+    MAVEN_ACCEPT, NPM_ACCEPT, PYPI_ACCEPT, MavenCentralClient, NpmClient, PyPIClient, newest_package_version_key,
+)
 from ..source_errors import SourceError
 
 
@@ -42,6 +44,7 @@ class PyPIClientTests(TestCase):
             self.assertTrue(first["complete"])
             self.assertFalse(first["cached"])
             self.assertEqual({row["key"] for row in first["records"]}, {"1", "6"})
+            self.assertEqual(newest_package_version_key("pypi", first), "6")
             self.assertTrue(all(row["upstream_at"] is None for row in first["records"]))
             self.assertEqual(first["excluded"], {
                 "invalid_version": 1, "unrecognized_file": 1, "prerelease": 2, "yanked": 1, "no_files": 1,
@@ -221,6 +224,35 @@ class MavenCentralClientTests(TestCase):
         ] * 3)
         self.assertTrue(all(request.headers["Accept"] == MAVEN_ACCEPT for request in requests))
 
+    def test_current_version_respects_metadata_filters_and_legacy_cache(self):
+        task = MonitorTask(maven_group="org.example", registry_target="widget")
+        detection = Detection(rules={})
+        metadata = b"""<metadata><versioning><release>published-build</release><latest>1.7-Final</latest><versions>
+            <version>published-build</version><version>1.7-Final</version><version>2.9-GA</version>
+            <version>2.20-RELEASE</version><version>3.0-SNAPSHOT</version>
+        </versions></versioning></metadata>"""
+
+        def respond(request):
+            if request.headers.get("If-None-Match") == '"artifact"':
+                return httpx.Response(304)
+            return httpx.Response(200, content=metadata, headers={"ETag": '"artifact"'})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+            client = MavenCentralClient(http)
+            result = client.scan(task, detection)
+            self.assertEqual(newest_package_version_key("maven", result), "published-build")
+            detection.rules = {"exclude": "published-*"}
+            self.assertEqual(newest_package_version_key("maven", client.scan(task, detection)), "1.7-Final")
+            detection.rules = {"include": "2.*"}
+            self.assertEqual(newest_package_version_key("maven", client.scan(task, detection)), "2.20-RELEASE")
+
+            cache = RequestCache.objects.get()
+            RequestCache.objects.update(payload={k: v for k, v in cache.payload.items() if k not in ("release", "latest")})
+            detection.rules = {}
+            legacy = client.scan(task, detection)
+            self.assertTrue(legacy["cached"])
+            self.assertEqual(newest_package_version_key("maven", legacy), "2.20-RELEASE")
+
     def test_xml_doctype_rejected_in_utf8_and_utf16_and_missing_versions_is_failure(self):
         task = MonitorTask(maven_group="org.apache.commons", registry_target="commons-lang3")
         detection = Detection(rules={})
@@ -232,3 +264,15 @@ class MavenCentralClientTests(TestCase):
                         MavenCentralClient(http).scan(task, detection)
                 self.assertEqual(outcome.exception.category, "parse")
         self.assertEqual(RequestCache.objects.count(), 0)
+
+
+class NpmVersionSelectionTests(SimpleTestCase):
+    def test_semver_uses_numeric_identifiers_and_disregards_build_metadata_precedence(self):
+        for versions, selected in (
+            (["2.1.0-beta.2", "2.1.0-beta.10", "2.1.0-beta.9+extra", "2.0.99"], "2.1.0-beta.10"),
+            (["3.0.0-rc.10+x", "3.0.0+older", "3.0.0", "2.9.9"], "3.0.0"),
+            (["3.0.0-9", "3.0.0-a", "3.0.0-a.1"], "3.0.0-a.1"),
+        ):
+            with self.subTest(versions=versions):
+                records = [{"value": version, "key": version} for version in versions]
+                self.assertEqual(newest_package_version_key("npm", {"records": records}), selected)

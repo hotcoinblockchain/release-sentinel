@@ -30,6 +30,7 @@ from sentinel.presentation_time import local_timestamp
 
 from .configuration import (
     GITHUB_RELEASE_NOTIFICATION_FIELDS,
+    RELEASE_EMPHASIS_FIELDS,
     clear_default_channels,
     queue_checks,
     queue_connection_tests,
@@ -85,6 +86,7 @@ from .registry_config import (
     normalize_registry_rules,
     normalize_registry_token,
 )
+from .release_emphasis import DEFAULT_KEYWORDS, GROUP_LABELS, normalize_emphasis_keywords
 from .source_config import GITLAB_COM_API, normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url
 from .source_errors import SourceError
 from .task_config_admin import TaskConfigAdminMixin
@@ -93,11 +95,13 @@ from .web_versions import MAX_PATTERN_LENGTH, validate_version_rules
 
 WEB_SOURCES = {MonitorTask.Source.WEB, MonitorTask.Source.DIRECTORY}
 CONDITIONAL_PREFIX = "show-for-"
-API_SOURCES = ("github", "gitlab")
+API_SOURCES = MonitorTask.RELEASE_SOURCES
+RELEASE_SOURCE_GROUPS = tuple((source, "release") for source in API_SOURCES)
 REPOSITORY_SOURCES = (*API_SOURCES, "git")
 TASK_WEB_GROUP = ("web",), ("directory",)
 RELEASE_NOTIFICATION_MARKER = "release_notification_fields_present"
 FIRST_CHECK_NOTIFICATION_MARKER = "first_check_notification_field_present"
+EMPHASIS_GROUP_FIELDS = {f"emphasis_{group}": group for group in GROUP_LABELS}
 REGISTRY_LABELS = {
     "docker": {"target": "Docker Hub 镜像仓库", "mode": "新 Tag", "tag": "目标 Tag",
                "auth": "用户名 + Personal Access Token", "token": "Personal Access Token",
@@ -105,7 +109,7 @@ REGISTRY_LABELS = {
     "pypi": {"target": "Python 包名", "prereleases": "包含预发布和开发版"},
     "npm": {"target": "npm 包名", "mode": "新版本", "tag": "dist-tag 名称",
             "auth": "Bearer Token", "token": "Bearer Token", "prereleases": "包含预发布版本",
-            "mode_help": "新版本模式发现新增版本。要跟踪标签当前指向的版本，请选择 dist-tag。"},
+            "mode_help": "新版本模式首轮可通知最新的匹配版本，之后检测新增版本。要跟踪标签当前指向的版本，请选择 dist-tag。"},
     "maven": {"target": "artifactId"},
 }
 REGISTRY_SOURCE_GROUPS = tuple((source,) for source in REGISTRY_LABELS)
@@ -130,6 +134,7 @@ TASK_FIELDSETS = (
     ("通知与故障告警", {"fields": (
         "channels", "notify_on_first_check", "failure_alerts_enabled", "failure_threshold",
     )}),
+    ("发布告警强调", {"fields": ("emphasis_enabled", *EMPHASIS_GROUP_FIELDS), "classes": ("release-emphasis-settings",)}),
     ("AI 摘要", {"fields": ("release_summary_enabled", "release_summary_provider"),
                  "classes": ("release-summary-settings",)}),
 )
@@ -147,7 +152,7 @@ TASK_FIELD_CONDITIONS = {
     "commit_branch": (("commit",),),
     "include_prereleases": (("github", "release"),),
     **dict.fromkeys(GITHUB_RELEASE_NOTIFICATION_FIELDS, (("github", "release"),)),
-    **dict.fromkeys(("release_include", "release_exclude"), tuple((source, "release") for source in API_SOURCES)),
+    **dict.fromkeys(("release_include", "release_exclude"), RELEASE_SOURCE_GROUPS),
     "tag_include": (("tag",),),
     "tag_exclude": (("tag",),),
     **dict.fromkeys(("entry_type", "entry_include", "entry_exclude"), (("directory",),)),
@@ -168,14 +173,14 @@ TASK_FIELD_CONDITIONS = {
     "extraction_preview": (*TASK_WEB_GROUP, *REGISTRY_SOURCE_GROUPS),
     "auth_scope": (("github", "token"), ("gitlab", "token"), ("github", "legacy"), ("gitlab", "legacy")),
     "notify_on_first_check": (
-        *((source, "release") for source in API_SOURCES),
-        *((source, "commit") for source in REPOSITORY_SOURCES),
-        *((source, strategy) for source in ("web", "directory") for strategy in ("single", "max")),
-        ("docker", "new"), ("docker", "digest"), ("npm", "dist_tag"),
+        *RELEASE_SOURCE_GROUPS,
+        ("commit",), ("tag",), *TASK_WEB_GROUP, *REGISTRY_SOURCE_GROUPS,
     ),
     "failure_threshold": (("failure-alerts",),),
-    "release_summary_enabled": (("github", "release"),),
-    "release_summary_provider": (("github", "release", "release-summary"),),
+    "emphasis_enabled": RELEASE_SOURCE_GROUPS,
+    **dict.fromkeys(EMPHASIS_GROUP_FIELDS, tuple((*group, "release-emphasis") for group in RELEASE_SOURCE_GROUPS)),
+    "release_summary_enabled": RELEASE_SOURCE_GROUPS,
+    "release_summary_provider": tuple((*group, "release-summary") for group in RELEASE_SOURCE_GROUPS),
 }
 
 
@@ -311,6 +316,14 @@ class MonitorTaskForm(forms.ModelForm):
     include_prereleases = forms.BooleanField(label="GitHub 包含预发布", required=False)
     notify_release_title = forms.BooleanField(label="通知中显示 Release 标题", required=False, initial=True)
     notify_release_notes = forms.BooleanField(label="通知中显示 Release notes", required=False, initial=True)
+    emphasis_enabled = forms.BooleanField(
+        label="启用强调模式", required=False, initial=False,
+        help_text="按完整 Release Notes 和关键词为通知分级，匹配不区分大小写。每行一个词组，清空一组可停用该组。",
+    )
+    emphasis_keywords = forms.JSONField(required=False, widget=forms.HiddenInput)
+    for field, group in EMPHASIS_GROUP_FIELDS.items():
+        locals()[field] = forms.CharField(label=GROUP_LABELS[group], required=False, widget=forms.Textarea(attrs={"rows": 3}))
+    del field, group
     release_include = forms.CharField(
         label="Release 包含模式", max_length=255, required=False,
         help_text="匹配 Release 的标签名，区分大小写。留空可包含所有标签。",
@@ -390,7 +403,7 @@ class MonitorTaskForm(forms.ModelForm):
             "auth_scope": "高级设置。同一 API Token 的访问权限改变时，可更新此标记以使用新的请求缓存。",
             "proxy": "仅用于此任务访问数据源，覆盖正式检查、连接测试和提取预览。",
             "registry_url": f"留空使用 {DEFAULT_NPM_REGISTRY}。支持兼容 Registry 的地址与路径前缀。",
-            "release_summary_enabled": "为新发现的 GitHub Release 生成中文摘要。可单独控制通知中是否显示原文摘录。",
+            "release_summary_enabled": "为新发现的 GitHub 或 GitLab Release 生成中文摘要。",
             "release_summary_provider": "使用此接入配置的模型和代理。",
         }
         labels = {
@@ -457,6 +470,7 @@ class MonitorTaskForm(forms.ModelForm):
                 if channel_id is not None:
                     self.initial["channels"] = [channel_id]
         self.setup_detection_initials()
+        self.setup_release_emphasis_initials()
         self.setup_registry_token_initial()
         state = self.task_configuration_state()
         self.inactive_task_fields = [name for name, groups in TASK_FIELD_CONDITIONS.items()
@@ -466,6 +480,7 @@ class MonitorTaskForm(forms.ModelForm):
             self.fields["failure_threshold"].required = "failure-alerts" in state
         if self.is_bound and self.admin_configuration:
             self.data = self.data.copy()
+            self.data.pop(self.add_prefix("emphasis_keywords"), None)
             for field in self.inactive_task_fields:
                 self.data.pop(self.add_prefix(field), None)
             if self.add_prefix("proxy") not in self.data and self.instance.proxy_id is not None:
@@ -510,6 +525,8 @@ class MonitorTaskForm(forms.ModelForm):
                 state.add("registry-token")
         if self.task_value("failure_alerts_enabled", self.instance.failure_alerts_enabled):
             state.add("failure-alerts")
+        if self.task_value("emphasis_enabled", False):
+            state.add("release-emphasis")
         if self.task_value("release_summary_enabled", False):
             state.add("release-summary")
         return state
@@ -553,7 +570,7 @@ class MonitorTaskForm(forms.ModelForm):
             self.initial.setdefault("commit_branch", commit.rules.get("branch", ""))
         if release := existing.get(Detection.Kind.RELEASE):
             self.initial.setdefault("include_prereleases", release.rules.get("include_prereleases", False))
-            for option in GITHUB_RELEASE_NOTIFICATION_FIELDS:
+            for option in (*GITHUB_RELEASE_NOTIFICATION_FIELDS, *RELEASE_EMPHASIS_FIELDS):
                 if option in release.rules:
                     self.saved_release_notification_settings[option] = release.rules[option]
                     self.initial.setdefault(option, release.rules[option])
@@ -586,6 +603,37 @@ class MonitorTaskForm(forms.ModelForm):
             self.initial["registry_token"] = decrypt_secret(self.instance.registry_token_encrypted)
         except SourceError:
             field.help_text = "已保存的访问令牌无法读取，请重新填写。"
+
+    def setup_release_emphasis_initials(self):
+        overrides = self.saved_release_notification_settings.get("emphasis_keywords", {})
+        for field, group in EMPHASIS_GROUP_FIELDS.items():
+            if field in self.fields:
+                self.initial.setdefault(field, "\n".join(overrides.get(group, DEFAULT_KEYWORDS[group])))
+
+    def clean_emphasis_keywords(self):
+        value = self.cleaned_data["emphasis_keywords"]
+        try:
+            return normalize_emphasis_keywords({} if value is None else value)
+        except ValueError as error:
+            raise ValidationError(str(error)) from None
+
+    def clean_release_emphasis_groups(self):
+        cleaned = self.cleaned_data
+        overrides = self.saved_release_notification_settings.get("emphasis_keywords", {}).copy()
+        for field, group in EMPHASIS_GROUP_FIELDS.items():
+            if field not in cleaned or self.add_prefix(field) not in self.data:
+                continue
+            lines = [line for line in cleaned[field].splitlines() if line.strip()]
+            try:
+                terms = normalize_emphasis_keywords({group: lines})[group]
+            except ValueError as error:
+                self.add_error(field, str(error))
+                continue
+            if terms == list(DEFAULT_KEYWORDS[group]):
+                overrides.pop(group, None)
+            else:
+                overrides[group] = terms
+        cleaned["emphasis_keywords"] = overrides
 
     def clean_channels(self):
         channels = self.cleaned_data["channels"]
@@ -654,6 +702,8 @@ class MonitorTaskForm(forms.ModelForm):
                 self.add_error("commit_branch", "启用 Commit 时必须填写分支名称。")
             elif not is_branch_name(branch):
                 self.add_error("commit_branch", "请填写有效的 Git 分支名称。")
+        if self.admin_configuration and source in API_SOURCES and Detection.Kind.RELEASE in checks:
+            self.clean_release_emphasis_groups()
         if source == MonitorTask.Source.GITHUB:
             self.clean_github_configuration()
         elif source == MonitorTask.Source.GITLAB:
@@ -673,14 +723,14 @@ class MonitorTaskForm(forms.ModelForm):
         fields = {"release_summary_enabled", "release_summary_provider"}
         if not fields <= cleaned.keys():
             return
-        eligible = source == MonitorTask.Source.GITHUB and Detection.Kind.RELEASE in cleaned.get("checks", ())
+        eligible = source in API_SOURCES and Detection.Kind.RELEASE in cleaned.get("checks", ())
         if self.admin_configuration and not eligible:
             # Changing the source or removing Release hides and turns off the summary switch.
             cleaned["release_summary_enabled"] = False
         enabled = cleaned["release_summary_enabled"]
         provider = cleaned["release_summary_provider"]
         if enabled and not eligible:
-            self.add_error("release_summary_enabled", "启用 AI 摘要需要 GitHub 来源和 Release 检测项。")
+            self.add_error("release_summary_enabled", "启用 AI 摘要需要 GitHub 或 GitLab 来源和 Release 检测项。")
         if enabled and provider is None:
             self.add_error("release_summary_provider", "启用 AI 摘要时请选择 LLM 接入配置。")
         if provider is not None and (provider.pk != self.instance.release_summary_provider_id or (
@@ -861,17 +911,32 @@ class MonitorTaskForm(forms.ModelForm):
             return {Detection.Kind.VERSION: self.version_rules()}
         if cleaned["source"] in REGISTRY_LABELS:
             return {Detection.Kind.VERSION: self.registry_rules}
-        release_rules = {"include_prereleases": cleaned["include_prereleases"]}
-        if cleaned["source"] == MonitorTask.Source.GITHUB and Detection.Kind.RELEASE in cleaned["checks"]:
+        release_rules = {}
+        if cleaned["source"] in API_SOURCES and Detection.Kind.RELEASE in cleaned["checks"]:
+            github = cleaned["source"] == MonitorTask.Source.GITHUB
             release_rules.update({rule: cleaned[f"release_{rule}"] for rule in ("include", "exclude")
-                                  if cleaned[f"release_{rule}"]})
-            release_rules.update(self.saved_release_notification_settings)
+                                  if not github or cleaned[f"release_{rule}"]})
             use_checkboxes = self.add_prefix(RELEASE_NOTIFICATION_MARKER) in self.data
-            for name in GITHUB_RELEASE_NOTIFICATION_FIELDS:
-                if use_checkboxes or self.add_prefix(name) in self.data:
-                    release_rules[name] = cleaned[name]
-        elif cleaned["source"] == MonitorTask.Source.GITLAB:
-            release_rules = {"include": cleaned["release_include"], "exclude": cleaned["release_exclude"]}
+            options = RELEASE_EMPHASIS_FIELDS
+            if github:
+                release_rules["include_prereleases"] = cleaned["include_prereleases"]
+                options = (*options, *GITHUB_RELEASE_NOTIFICATION_FIELDS)
+            release_rules.update({name: self.saved_release_notification_settings[name] for name in options
+                                  if name in self.saved_release_notification_settings})
+            if github:
+                for name in GITHUB_RELEASE_NOTIFICATION_FIELDS:
+                    if use_checkboxes or self.add_prefix(name) in self.data:
+                        release_rules[name] = cleaned[name]
+            if (self.admin_configuration and use_checkboxes) or self.add_prefix("emphasis_enabled") in self.data:
+                if cleaned.get("emphasis_enabled"):
+                    release_rules["emphasis_enabled"] = True
+                else:
+                    release_rules.pop("emphasis_enabled", None)
+            if self.admin_configuration or self.add_prefix("emphasis_keywords") in self.data:
+                if overrides := cleaned.get("emphasis_keywords"):
+                    release_rules["emphasis_keywords"] = overrides
+                else:
+                    release_rules.pop("emphasis_keywords", None)
         rules = {
             Detection.Kind.COMMIT: {"branch": cleaned["commit_branch"]},
             Detection.Kind.RELEASE: release_rules,

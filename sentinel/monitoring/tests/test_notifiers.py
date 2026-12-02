@@ -83,6 +83,74 @@ class NotificationPresentationTests(SimpleTestCase):
             "length": len("查看发布详情"),
         })
 
+    def test_repository_release_emphasis_colors_lark_header_and_marks_telegram_heading(self):
+        cases = (
+            ("initial_observation", "red", ["强制升级", "主网硬分叉", "网络升级"], "🚨 [强制升级 · 主网硬分叉]"),
+            ("release_prereleased", "orange", ["兼容性变更"], "⚠️ [兼容性变更]"),
+            ("release_published", "blue", [], "🔄"),
+        )
+        url = "https://releases.example/v2"
+        for source in ("github", "gitlab", None):
+            for event_type, severity, labels, marker in cases:
+                with self.subTest(source=source, severity=severity):
+                    payload = {
+                        "task_name": "示例节点 🚀", "repository": "org/repo",
+                        "detection_type": "release", "event_type": event_type, "new_value": "v2.0",
+                        "details_url": url, "details": {"release_emphasis": {"severity": severity, "labels": labels}},
+                    }
+                    if source is not None:
+                        payload["source"] = source
+                    lark, telegram = self.render(payload)
+                    heading = f"{marker} 示例节点 🚀 · v2.0(Release Sentinel)"
+                    self.assertEqual(lark["card"]["header"], {
+                        "template": severity, "title": {"tag": "plain_text", "content": heading},
+                    })
+                    self.assertEqual(telegram["text"].splitlines()[0], heading)
+                    encoded = telegram["text"].encode("utf-16-le")
+                    bold, link = telegram["entities"]
+                    self.assertEqual(bold, {"type": "bold", "offset": 0, "length": len(heading.encode("utf-16-le")) // 2})
+                    start = 2 * link["offset"]
+                    self.assertEqual(encoded[start:start + 2 * link["length"]].decode("utf-16-le"), "查看发布详情")
+                    self.assertEqual(link["url"], url)
+
+    def test_release_emphasis_stays_scoped_to_github_and_gitlab_release_payloads(self):
+        cases = (
+            ("git", "release_published", {"severity": "red", "labels": ["严重安全漏洞"]}),
+            ("github", "version_changed", {"severity": "red", "labels": ["严重安全漏洞"]}),
+            ("github", "release_published", {"severity": ["red"], "labels": ["严重安全漏洞"]}),
+            ("gitlab", "release_published", None),
+        )
+        for source, event_type, emphasis in cases:
+            with self.subTest(source=source, event_type=event_type, emphasis=emphasis):
+                lark, telegram = self.render({
+                    "task_name": "示例项目", "source": source, "event_type": event_type,
+                    "new_value": "v2.0", "details": {"release_emphasis": emphasis},
+                })
+                heading = "示例项目 · v2.0(Release Sentinel)"
+                self.assertEqual(lark["card"]["header"], {
+                    "template": "blue", "title": {"tag": "plain_text", "content": heading},
+                })
+                self.assertEqual(telegram["text"].splitlines()[0], heading)
+
+    def test_gitlab_release_notes_and_ai_summary_share_the_release_layout(self):
+        notes = "版本说明：<tag> 🚀\n" + "变" * 300
+        excerpt = notes[:256] + "…"
+        summary = "AI 摘要（基于截断后的原文）\n解决同步问题。"
+        lark, telegram = self.render({
+            "source": "gitlab", "event_type": "release_published", "detection_type": "release",
+            "task_name": "示例节点", "new_value": "v2.0", "details": {"release_notes": notes},
+            "release_summary": {"text": "解决同步问题。", "input_truncated": True},
+            "details_url": "https://gitlab.example/org/repo/-/releases/v2.0",
+        })
+
+        metadata, ai, label, lark_excerpt, _ = lark["card"]["elements"]
+        self.assertIn("类型：正式发布", metadata["text"]["content"])
+        self.assertEqual(ai["text"]["content"], summary)
+        self.assertEqual(label["text"]["content"], "Release notes")
+        self.assertEqual(lark_excerpt["text"]["content"], excerpt)
+        self.assertIn(f"\n{summary}\nRelease notes\n{excerpt.replace('<tag>', '＜tag＞')}\n", telegram["text"])
+        self.assertTrue(telegram["text"].endswith("详情：查看发布详情"))
+
     def test_headings_for_other_versions_and_events_without_url(self):
         cases = (
             ("tag_created", "payroll", "0123456789abcdef", {"tag": "v4.2"}, "payroll · v4.2(Release Sentinel)"),

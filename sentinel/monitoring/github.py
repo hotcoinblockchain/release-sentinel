@@ -16,6 +16,7 @@ from .http_utils import object_payload as _object
 from .http_utils import release_notes_excerpt, retry_after_at, unix_timestamp
 from .http_utils import text_field as _text
 from .models import CredentialReference, Detection, GitHubThrottle
+from .release_notes_source import capture_options, fetch_with_release_notes, summary_detail_body
 from .source_errors import SourceError as GitHubError
 from .source_http import PROXY_AUTHENTICATION_ERROR, PROXY_CONNECTION_ERROR
 
@@ -106,30 +107,6 @@ def _parse_latest(payload, *, cached):
     return release
 
 
-def _summary_body(value, max_chars):
-    if value is None:
-        return "", False
-    if not isinstance(value, str):
-        raise ValueError("Invalid release body")
-    body = value.replace("\r\n", "\n").replace("\r", "\n").strip()
-    bounded = body[:max_chars].encode("utf-8", errors="replace").decode("utf-8")
-    return bounded, len(body) > max_chars
-
-
-def _release_detail_body(payload, *, cached, release_id, max_chars):
-    record = _object(payload)
-    if cached:
-        if not isinstance(record.get("body"), str) or type(record.get("input_truncated")) is not bool:
-            raise ValueError("Invalid cached release body")
-        if len(record["body"]) > max_chars:
-            raise ValueError("Cached release body exceeds its limit")
-        return record
-    if type(record.get("id")) is not int or record["id"] != release_id or "body" not in record:
-        raise ValueError("Invalid release detail")
-    body, truncated = _summary_body(record["body"], max_chars)
-    return {"body": body, "input_truncated": truncated}
-
-
 def _tag_record(record, cached):
     details = record if cached else _object(record.get("commit"))
     return {"name": _text(record.get("name"), required=True), "sha": _text(details.get("sha"), required=True)}
@@ -213,23 +190,19 @@ class GitHubClient:
         visited_urls = set()
         seen = set()
         records = []
+        notes_options = capture_options(
+            task, detection, capture_release_summary=capture_release_summary, select_initial_release=select_initial_release,
+        )
         select_initial_release = (
             kind == Detection.Kind.RELEASE and select_initial_release
             and task.notify_on_first_check and not detection.first_check_completed
         )
-        max_chars = None
-        if (
-            kind == Detection.Kind.RELEASE and capture_release_summary
-            and (detection.initialized_at is not None or select_initial_release)
-            and task.release_summary_enabled and task.release_summary_provider_id is not None
-        ):
-            max_chars = task.release_summary_provider.max_input_chars
         for page_number in range(1, settings.GITHUB_MAX_PAGES + 1):
             if url in visited_urls:
                 raise GitHubError("pagination", "GitHub list scan incomplete: repeated page URL")
             visited_urls.add(url)
             try:
-                page, url = self._fetch(httpx.URL(url), kind, token, identity, http, max_chars=max_chars)
+                page, url = self._fetch(httpx.URL(url), kind, token, identity, http, **notes_options)
             except GitHubError as exc:
                 raise GitHubError(
                     exc.category,
@@ -290,44 +263,29 @@ class GitHubClient:
         result, _ = fetch_cached(
             url, key,
             request=partial(self._request, self.client if http is None else http, url, token, deadline=deadline),
-            parse=partial(_release_detail_body, release_id=release_id, max_chars=max_chars),
+            parse=partial(summary_detail_body, release_id=release_id, max_chars=max_chars, id_field="id", body_field="body"),
             source="GitHub release details",
             now=self.now,
         )
         return result["body"], result["input_truncated"]
 
-    def _fetch(self, url, kind, token, identity, http, *, max_chars=None):
+    def _fetch(self, url, kind, token, identity, http, **notes_options):
         paginated = kind != Detection.Kind.COMMIT
         cache_identity = [str(url), ACCEPT, API_VERSION, identity]
         if kind == Detection.Kind.RELEASE:
             cache_identity.append("release-notes-v1")
-        summary_inputs = {}
-
-        def parse(payload, *, cached):
-            parsed = _parse_payload(kind, payload, cached=cached)
-            if max_chars is not None and not cached:
-                for raw, record in zip(payload, parsed):
-                    value = raw.get("body")
-                    if "body" in raw and not record["draft"] and (isinstance(value, str) or value is None):
-                        summary_inputs[record["id"]] = _summary_body(value, max_chars)
-            return parsed
-
-        payload, next_url = fetch_cached(
-            url, cache_key(cache_identity),
+        return fetch_with_release_notes(
+            url, cache_identity,
             request=partial(self._request, http, url, token),
-            parse=parse,
+            parse=partial(_parse_payload, kind),
+            body_field="body",
             source="GitHub",
             now=self.now,
             next_page=_response_next if paginated else None,
             validate_next=_next_page_url if paginated else None,
             page_size=PAGE_SIZE,
+            **notes_options,
         )
-        # Keep the conditional list cache in its existing excerpt-only format.
-        if summary_inputs:
-            for record in payload:
-                if record["id"] in summary_inputs:
-                    record["_summary_body"], record["_summary_body_truncated"] = summary_inputs[record["id"]]
-        return payload, next_url
 
     def _check_rate_limit(self, *, skipped=False):
         blocked_until = rate_limit_until()

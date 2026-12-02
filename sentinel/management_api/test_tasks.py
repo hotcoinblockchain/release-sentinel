@@ -81,7 +81,7 @@ class TaskAPITests(TestCase):
         self.assertIn("release_summary.provider", self.patch(pk, {"release_summary": {"provider": None}}, 400))
         self.assertIn("release_summary.enabled", self.patch(pk, {"detections": {"tag": {}}}, 400))
         self.assertIn("release_summary.enabled", self.post(TASKS, github(
-            source="gitlab", target={"gitlab_project": "group/project"},
+            source="gitlab", target={"gitlab_project": "group/project"}, detections={"tag": {}},
             release_summary={"enabled": True, "provider": provider.alias},
         ), 400))
         self.assertEqual(self.client.get(TASKS, {
@@ -184,6 +184,72 @@ class TaskAPITests(TestCase):
         self.assertEqual(filtered["result"], "updated")
         self.assertEqual({key: filtered["detections"]["release"][key] for key in rules}, rules)
         self.assertIsNone(task.detections.get().initialized_at)
+
+    def test_release_emphasis_validates_keywords_and_keeps_runtime_on_update(self):
+        row = self.post(TASKS, github(enabled=True), 201)
+        task = MonitorTask.objects.get(pk=row["id"])
+        task.detections.update(initialized_at=timezone.now(), first_check_completed=True, last_value={"count": 2})
+        runtime = (task.next_check_at, task.schedule_revision, task.request_revision)
+        prior_detection = task.detections.values().get()
+        field = "detections.release.emphasis_keywords"
+        for invalid in ([], {"typo": ["demo"]}, {"mandatory_upgrade": "bad"}, {"mandatory_upgrade": [""]}):
+            with self.subTest(invalid=invalid):
+                self.assertIn(field, self.patch(task.pk, {"detections": {"release": {"emphasis_keywords": invalid}}}, 400))
+        self.assertIn("detections.tag.emphasis_enabled", self.post(TASKS, github(
+            detections={"tag": {"emphasis_enabled": True}},
+        ), 400))
+
+        rules = {"emphasis_enabled": True, "emphasis_keywords": {
+            "mandatory_upgrade": [" custom   upgrade ", "CUSTOM UPGRADE"], "breaking_change": [],
+        }}
+        changes = {"config_id": row["config_id"], "detections": {"release": rules}}
+        path = TASKS + "bulk-upsert/"
+        self.assertEqual(self.post(path, {"items": [changes]}, 200)["items"][0]["result"], "updated")
+        self.assertEqual(self.post(path, {"items": [changes]}, 200)["items"][0]["result"], "unchanged")
+        task.refresh_from_db()
+        record = task.detections.values().get()
+        overrides = {"mandatory_upgrade": ["custom upgrade"], "breaking_change": []}
+        self.assertEqual(record["rules"]["emphasis_keywords"], overrides)
+        self.assertIs(record["rules"]["emphasis_enabled"], True)
+        self.assertEqual({k: v for k, v in record.items() if k not in {"rules", "updated_at"}},
+                         {k: v for k, v in prior_detection.items() if k not in {"rules", "updated_at"}})
+        self.assertEqual((task.next_check_at, task.schedule_revision, task.request_revision), runtime)
+        self.assertFalse(QueueRecord.objects.exists())
+
+        disabled = self.patch(task.pk, {"detections": {"release": {"emphasis_enabled": False}}}, 200)
+        self.assertIs(disabled["detections"]["release"].get("emphasis_enabled", False), False)
+        self.assertEqual(disabled["detections"]["release"]["emphasis_keywords"], overrides)
+        self.patch(task.pk, {"detections": {"release": {"emphasis_enabled": True}}}, 200)
+        reset = self.patch(task.pk, {"detections": {"release": {"emphasis_keywords": {}}}}, 200)
+        self.assertIs(reset["detections"]["release"]["emphasis_enabled"], True)
+        self.assertFalse(reset["detections"]["release"].get("emphasis_keywords"))
+
+        schema = self.client.get("/api/v1/openapi.json").json()["components"]["schemas"]["TaskCreate"]
+        emphasis = schema["properties"]["detections"]["properties"]["release"]["properties"]
+        self.assertEqual(emphasis["emphasis_enabled"]["type"], "boolean")
+        self.assertEqual(emphasis["emphasis_keywords"]["properties"]["mandatory_upgrade"]["items"]["type"], "string")
+
+    def test_gitlab_release_options_are_editable_without_replacing_the_baseline(self):
+        provider = LLMProvider.objects.create(name="Summary", alias="summary", base_url="https://llm.example.test/v1",
+                                              model="test-model")
+        row = self.post(TASKS, github(source="gitlab", target={"gitlab_project": "group/project"}), 201)
+        task = MonitorTask.objects.get(pk=row["id"])
+        baseline = timezone.now()
+        task.detections.update(initialized_at=baseline, first_check_completed=True, last_value={"count": 2})
+        schedule = task.schedule_revision, task.next_check_at
+        release = {"emphasis_enabled": True, "emphasis_keywords": {"breaking_change": ["wire format"]}}
+        summary = {"enabled": True, "provider": provider.alias}
+        changes = {"config_id": row["config_id"], "detections": {"release": release}, "release_summary": summary}
+        path = TASKS + "bulk-upsert/"
+        self.assertEqual(self.post(path, {"items": [changes]}, 200)["items"][0]["result"], "updated")
+        self.assertEqual(self.post(path, {"items": [changes]}, 200)["items"][0]["result"], "unchanged")
+        saved = self.client.get(f"{TASKS}{task.pk}/").json()
+        self.assertEqual({key: saved["detections"]["release"][key] for key in release}, release)
+        self.assertEqual(saved["release_summary"], summary)
+        task.refresh_from_db()
+        item = task.detections.get()
+        self.assertEqual((item.initialized_at, item.last_value), (baseline, {"count": 2}))
+        self.assertEqual((task.schedule_revision, task.next_check_at), schedule)
 
     def test_batch_prep_failure_isolation_dry_run_and_normalized_no_op(self):
         good = github(enabled=True, channels=[], target={"owner": "fixture", "repo": "sample"})
