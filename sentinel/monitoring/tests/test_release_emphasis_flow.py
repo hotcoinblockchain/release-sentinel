@@ -2,6 +2,7 @@ import json
 
 import httpx
 from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from ..checking import check_connection, check_task
 from ..configuration import queue_connection_tests, save_task_configuration
@@ -65,7 +66,9 @@ class ReleaseEmphasisFlowTests(TestCase):
             self.assertIsNone(requests[-1][1])
             self.assertEqual(UpdateEvent.objects.count(), 1)
 
-            releases.insert(0, release(2, "routine changes\n" * 50 + "\nUPGRADE BEFORE CHECKPOINT"))
+            published = release(2, "routine changes\n" * 50 + "\nUPGRADE BEFORE CHECKPOINT")
+            published["published_at"] = timezone.now().isoformat()
+            releases.insert(0, published)
             check_task(task.pk, source)
             check_task(task.pk, source)
 

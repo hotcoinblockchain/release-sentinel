@@ -92,11 +92,21 @@ def release_change(item, now, record, previous, *, capture_summary=False, initia
         phase = "prerelease" if record["prerelease"] else "published"
     seen = list(previous.details["seen_phases"]) if previous else []
     details = {"release_id": record["id"], "title": record["title"], "phase": phase}
+    published_before_baseline = (
+        item.task.source == MonitorTask.Source.GITHUB
+        and previous is None
+        and upstream_at is not None
+        and item.initialized_at is not None
+        and upstream_at < item.initialized_at
+    )
     kind = None
     if phase not in seen:
         if initial_release_id == record["id"]:
             kind = UpdateEvent.Type.INITIAL_OBSERVATION
-        elif phase != "scheduled" and item.initialized_at is not None and "published" not in seen:
+        elif (
+            phase != "scheduled" and item.initialized_at is not None
+            and "published" not in seen and not published_before_baseline
+        ):
             kind = UpdateEvent.Type.RELEASE_PRERELEASED if phase == "prerelease" else UpdateEvent.Type.RELEASE_PUBLISHED
         seen.append(phase)
     change = None

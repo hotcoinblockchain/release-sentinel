@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
 
 from sentinel.system_settings.llm import Completion, LLMError
 from sentinel.system_settings.models import LLMProvider
@@ -145,10 +146,13 @@ class InitialObservationTests(TransactionTestCase):
             check_task(empty_task.pk, source)
             self.assertTrue(empty_task.detections.get().first_check_completed)
             self.assertFalse(UpdateEvent.objects.filter(detection__task=empty_task).exists())
-            releases.append(release(2))
+            releases.append({**release(2), "published_at": timezone.now().isoformat()})
             check_task(empty_task.pk, source)
-            self.assertCountEqual(UpdateEvent.objects.filter(detection__task=empty_task).values_list("event_type", flat=True),
-                                  [UpdateEvent.Type.RELEASE_PUBLISHED] * 2)
+            event = UpdateEvent.objects.get(detection__task=empty_task)
+            self.assertEqual((event.event_type, event.new_value), (UpdateEvent.Type.RELEASE_PUBLISHED, "v2"))
+            self.assertCountEqual(
+                ObservedObject.objects.filter(detection__task=empty_task).values_list("value", flat=True), ["v1", "v2"],
+            )
 
     def test_pause_rule_edit_and_rebaseline_preserve_independent_eligibility(self):
         rules = {COMMIT: {"branch": "main"}, RELEASE: {"include_prereleases": False}}

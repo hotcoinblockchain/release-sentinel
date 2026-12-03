@@ -26,10 +26,11 @@ def commit(sha):
     return {"sha": sha, "message": "Message", "url": "https://github.com/o/r/commit/abc", "upstream_at": None}
 
 
-def release(release_id, tag, *, title="", prerelease=False, draft=False):
+def release(release_id, tag, *, title="", prerelease=False, draft=False, upstream_at=None):
     return {
         "id": release_id, "tag": tag, "title": title, "draft": draft, "prerelease": prerelease,
-        "url": f"https://github.com/o/r/releases/tag/{tag}", "upstream_at": "2025-01-01T00:00:00+00:00",
+        "url": f"https://github.com/o/r/releases/tag/{tag}",
+        "upstream_at": (upstream_at or timezone.now()).isoformat(),
     }
 
 
@@ -152,6 +153,37 @@ class CheckTaskTests(TestCase):
         self.results[RELEASE] = [release(11, "v2"), release(12, "v3")]
         self.check()
         self.assertEqual(list(UpdateEvent.objects.values_list("new_value", flat=True)), ["v3"])
+
+    def test_github_releases_published_before_the_baseline_are_silently_backfilled(self):
+        save_task_configuration(self.task, {RELEASE: {"include_prereleases": True}})
+        self.check()
+        baseline = self.item(RELEASE).initialized_at
+        with patch("sentinel.monitoring.checking.timezone.now", return_value=baseline + timedelta(hours=1)):
+            self.check()
+
+        old = baseline - timedelta(days=180)
+        historical_release = release(12, "v1.0.1-mrc7", upstream_at=old)
+        historical_prerelease = release(13, "v1.0.2-rc1", prerelease=True, upstream_at=old)
+        late_release = release(14, "v3", upstream_at=baseline + timedelta(minutes=30))
+        baseline_releases = self.results[RELEASE]
+        self.results[RELEASE] = [*baseline_releases, historical_release, historical_prerelease, late_release]
+        with patch("sentinel.monitoring.checking.timezone.now", return_value=baseline + timedelta(hours=2)):
+            self.check()
+
+        events = UpdateEvent.objects.values_list("event_type", "new_value")
+        self.assertCountEqual(events.all(), [("release_published", "v3")])
+        self.assertEqual(Delivery.objects.count(), 2)
+        self.assertCountEqual(
+            ObservedObject.objects.values_list("value", flat=True), ["v2", "v1.0.1-mrc7", "v1.0.2-rc1", "v3"],
+        )
+
+        promoted = {**historical_prerelease, "prerelease": False}
+        self.results[RELEASE] = [*baseline_releases, historical_release, promoted, late_release]
+        with patch("sentinel.monitoring.checking.timezone.now", return_value=baseline + timedelta(hours=3)):
+            self.check()
+            self.check()
+        self.assertCountEqual(events.all(), [("release_published", "v3"), ("release_published", "v1.0.2-rc1")])
+        self.assertEqual(Delivery.objects.count(), 4)
 
     def test_scope_edits_preserve_other_baselines_and_history(self):
         two_checks = {COMMIT: RULES[COMMIT], RELEASE: RULES[RELEASE]}

@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import httpx
 from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from ..checking import check_task
 from ..configuration import save_task_configuration
@@ -44,6 +45,8 @@ class ReleaseNotesFlowTests(TestCase):
             self.assertEqual(process_due(robot_http, 10), 0)
             self.assertEqual(received, [])
 
+            if task.source == MonitorTask.Source.GITHUB:
+                published = {**published, "published_at": timezone.now().isoformat()}
             upstream_releases.insert(0, published)
             check_task(task.pk, collector)
             event = UpdateEvent.objects.get(event_type=UpdateEvent.Type.RELEASE_PUBLISHED)
