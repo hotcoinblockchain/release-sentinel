@@ -1,10 +1,16 @@
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.conf import settings
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.test import TestCase
 from django.urls import reverse
+from django.utils import formats, timezone
 
 from sentinel.monitoring.models import Delivery, MonitorTask, QueueRecord, WebhookChannel
+from sentinel.monitoring.source_errors import SourceError
 
 
 class QueueAdminTests(TestCase):
@@ -99,3 +105,27 @@ class QueueAdminTests(TestCase):
         self.assertNotContains(page, self.task.name)
         detail = self.client.get(notification_detail)
         self.assertNotContains(detail, reverse("admin:monitoring_delivery_change", args=(delivery.pk,)))
+
+    def test_task_viewer_can_see_rate_limit_reason_and_when_check_can_resume(self):
+        available = timezone.now() + timedelta(minutes=10)
+        reason = "GitHub 主要额度已用完"
+        record = QueueRecord.objects.create(
+            kind=QueueRecord.Kind.CHECK, task=self.task, object_name=self.task.name,
+            available_at=available, result=reason,
+        )
+        expected_time = formats.date_format(timezone.localtime(available, settings.SYSTEM_TIME_ZONE), "DATETIME_FORMAT")
+        self.client.force_login(self.task_viewer)
+
+        queue_list = self.client.get(self.url)
+        self.assertContains(queue_list, "限流等待")
+        detail = self.client.get(reverse("admin:monitoring_queuerecord_change", args=(record.pk,)))
+        for response in (queue_list, detail):
+            self.assertContains(response, reason)
+            self.assertContains(response, expected_time)
+
+        wait = SourceError("rate_limit", reason, available, skipped=True)
+        with patch("sentinel.monitoring.admin.github_rate_deferral", return_value=wait):
+            task_runtime = self.client.get(reverse("admin:monitoring_monitortask_change", args=(self.task.pk,)))
+        self.assertContains(task_runtime, "GitHub 限流等待")
+        self.assertContains(task_runtime, reason)
+        self.assertContains(task_runtime, expected_time)

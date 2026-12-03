@@ -336,6 +336,17 @@ class GitHubThrottle(models.Model):
     next_allowed_at = models.DateTimeField(null=True, blank=True)
 
 
+class GitHubTokenAccount(models.Model):
+    fingerprint = models.CharField(max_length=64, primary_key=True)
+    account_id = models.PositiveBigIntegerField(null=True)
+
+
+class GitHubRateLimit(models.Model):
+    scope = models.CharField(max_length=128, primary_key=True)
+    next_allowed_at = models.DateTimeField()
+    consecutive_failures = models.PositiveSmallIntegerField(default=0)
+
+
 class GitLabThrottle(models.Model):
     instance = models.CharField(max_length=512, primary_key=True)
     next_allowed_at = models.DateTimeField()
@@ -508,6 +519,7 @@ class QueueRecord(models.Model):
     delivery = models.ForeignKey(Delivery, verbose_name="投递记录", null=True, blank=True, on_delete=models.SET_NULL)
     revision = models.PositiveIntegerField(null=True, blank=True)
     queued_at = models.DateTimeField("排队时间", default=timezone.now)
+    available_at = models.DateTimeField("最早执行时间", null=True, blank=True)
     started_at = models.DateTimeField("开始时间", null=True, blank=True)
     finished_at = models.DateTimeField("结束时间", null=True, blank=True)
     result = models.TextField("执行结果", blank=True)

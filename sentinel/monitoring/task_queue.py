@@ -30,7 +30,7 @@ def enqueue_tasks(queryset, kind, requested_field, revision_field, *, batch_id=N
         requested_field: now, revision_field: F(revision_field) + 1,
     })
     active_task_queue(task_id__in=ids, kind=kind).update(
-        status=QueueRecord.Status.CANCELED, finished_at=now, error="已被同一任务的新请求替代。",
+        status=QueueRecord.Status.CANCELED, finished_at=now, available_at=None, error="已被同一任务的新请求替代。",
     )
     QueueRecord.objects.bulk_create([
         QueueRecord(
@@ -42,8 +42,14 @@ def enqueue_tasks(queryset, kind, requested_field, revision_field, *, batch_id=N
     return len(rows)
 
 
-def defer_task_queue(records, reason):
-    records.update(status=PENDING, started_at=None, result=reason, error="")
+def defer_task_queue(records, reason, *, available_at=None):
+    state = {"status": PENDING, "started_at": None, "result": reason, "error": "", "available_at": available_at}
+    records.exclude(**state).update(**state)
+
+
+def defer_rate_limited_task(task, kind, revision, error):
+    records = active_task_queue(task_id=task.pk, kind=kind, revision=revision)
+    defer_task_queue(records, str(error), available_at=error.retry_at)
 
 
 def sync_paused_check(task):
@@ -57,14 +63,14 @@ def start_task_queue(task, kind, revision):
     records = active_task_queue(task_id=task.pk, kind=kind, revision=revision)
     record_id = records.values_list("pk", flat=True).first()
     if record_id is not None:
-        records.update(status=RUNNING, started_at=timezone.now(), result="", error="")
+        records.update(status=RUNNING, started_at=timezone.now(), available_at=None, result="", error="")
     return record_id
 
 
 def finish_task_queue(record_id, status, *, result="", errors=()):
     if record_id is not None:
         active_task_queue(pk=record_id).update(
-            status=status, finished_at=timezone.now(), result=result, error="\n".join(errors),
+            status=status, finished_at=timezone.now(), available_at=None, result=result, error="\n".join(errors),
         )
 
 

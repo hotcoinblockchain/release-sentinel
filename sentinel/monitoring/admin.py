@@ -14,7 +14,7 @@ from django.db.models import Q, QuerySet
 from django.http import Http404, HttpResponseBadRequest, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
-from django.utils import timezone
+from django.utils import formats, timezone
 from django.utils.decorators import method_decorator
 from django.utils.html import format_html, format_html_join
 from django.utils.text import Truncator
@@ -54,6 +54,7 @@ from .credentials import (
 )
 from .delivery import ACTIVE_STATUSES, enqueue_test, retry_failed
 from .git_remote import git_transport, normalize_git_remote
+from .github_rate_limits import github_rate_deferral
 from .models import (
     CredentialReference,
     Delivery,
@@ -1012,7 +1013,8 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, Mo
     runtime_fields = ("status", "queue_status", "check_requested_at", "last_checked_at", "next_check_at")
     connection_fields = ("connection_test_status", "connection_checked_at", "connection_error")
     readonly_fields = (
-        *runtime_fields, *connection_fields, "extraction_preview", "config_id", "task_source", "notification_channels",
+        *runtime_fields, *connection_fields, "github_rate_wait", "extraction_preview", "config_id", "task_source",
+        "notification_channels",
     )
     fieldsets = TASK_FIELDSETS
 
@@ -1065,9 +1067,12 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, Mo
             )
         if obj is not None:
             connection_fields = self.connection_fields + (("extraction_preview",) if obj.uses_version_detection else ())
+            runtime_fields = self.runtime_fields
+            if obj.enabled and obj.source == MonitorTask.Source.GITHUB:
+                runtime_fields += ("github_rate_wait",)
             return (
                 *fields,
-                ("检查状态", {"fields": (*self.runtime_fields, "config_id"), "classes": ("task-runtime",)}),
+                ("检查状态", {"fields": (*runtime_fields, "config_id"), "classes": ("task-runtime",)}),
                 ("连接测试", {"fields": connection_fields, "classes": ("task-runtime",)}),
             )
         return fields
@@ -1176,6 +1181,13 @@ class MonitorTaskAdmin(ConfigurationDeletionAdminMixin, TaskConfigAdminMixin, Mo
     @admin.display(description="排队状态", ordering="check_requested_at", empty_value="—")
     def queue_status(self, obj):
         return "已排队" if obj.check_requested_at is not None else None
+
+    @admin.display(description="GitHub 限流等待", empty_value="—")
+    def github_rate_wait(self, obj):
+        if wait := github_rate_deferral(obj):
+            available = formats.date_format(timezone.localtime(wait.retry_at), "DATETIME_FORMAT")
+            return format_html("{}<br>最早可执行时间为 {}", wait, available)
+        return None
 
     @admin.display(description="连接测试")
     def connection_test_status(self, obj):
@@ -2087,7 +2099,9 @@ class QueueBatchFilter(admin.SimpleListFilter):
 @admin.register(QueueRecord)
 class QueueRecordAdmin(ReadOnlyAdmin):
     change_list_template = "admin/monitoring/queuerecord/change_list.html"
-    list_display = ("object_name", "kind", "status_label", "queued_at", "finished_at", "result_summary", "error_summary")
+    list_display = (
+        "object_name", "kind", "status_label", "queued_at", "available_at", "finished_at", "result_summary", "error_summary",
+    )
     list_display_links = ("object_name",)
     list_filter = (QueueBatchFilter, "kind", "status")
     search_fields = ("object_name", "result", "error")
@@ -2118,7 +2132,8 @@ class QueueRecordAdmin(ReadOnlyAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         fields = [
-            "object_name", "kind", "status", "queued_at", "started_at", "finished_at", "result", "error", "batch_id",
+            "object_name", "kind", "status", "queued_at", "available_at", "started_at", "finished_at", "result", "error",
+            "batch_id",
         ]
         if obj is not None:
             get_admin = self.admin_site.get_model_admin
@@ -2133,6 +2148,8 @@ class QueueRecordAdmin(ReadOnlyAdmin):
         QueueRecord.Status.SUCCEEDED: "success", QueueRecord.Status.FAILED: "danger", QueueRecord.Status.CANCELED: "warning",
     })
     def status_label(self, obj):
+        if obj.status == QueueRecord.Status.PENDING and obj.available_at is not None:
+            return obj.status, "限流等待"
         return obj.status, obj.get_status_display()
 
     @admin.display(description="执行结果")

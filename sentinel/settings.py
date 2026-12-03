@@ -1,4 +1,6 @@
+import json
 import os
+from ipaddress import ip_address
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -16,6 +18,19 @@ def positive_setting(name, default, convert, *, allow_zero=False):
     if not (0 <= value < float("inf")) or (not allow_zero and value == 0):
         raise ImproperlyConfigured(f"{name} is outside the valid range")
     return value
+
+
+def github_egress_ips():
+    name = "SENTINEL_GITHUB_ANONYMOUS_EGRESS_IPS"
+    try:
+        addresses = json.loads(os.environ.get(name, "{}"))
+        if not isinstance(addresses, dict) or any(
+            not route or not isinstance(address, str) or "%" in address for route, address in addresses.items()
+        ):
+            raise ValueError
+        return {route: str(ip_address(address)) for route, address in addresses.items()}
+    except ValueError as exc:
+        raise ImproperlyConfigured(f"{name} must map direct or proxy routes to IPv4 or IPv6 addresses") from exc
 
 
 DEBUG = os.environ.get("SENTINEL_DEBUG", "1") == "1"
@@ -143,6 +158,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 GITHUB_MIN_REQUEST_INTERVAL = positive_setting(
     "SENTINEL_GITHUB_MIN_REQUEST_INTERVAL", 1.0, float, allow_zero=True
 )
+GITHUB_ANONYMOUS_EGRESS_IPS = github_egress_ips()
 GITHUB_MAX_PAGES = positive_setting("SENTINEL_GITHUB_MAX_PAGES", 100, int)
 GITHUB_TIMEOUT = positive_setting("SENTINEL_GITHUB_TIMEOUT", 10.0, float)
 GITLAB_MAX_PAGES = positive_setting("SENTINEL_GITLAB_MAX_PAGES", GITHUB_MAX_PAGES, int)

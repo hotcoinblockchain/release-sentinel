@@ -1,14 +1,19 @@
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from unittest.mock import patch
 
 import httpx
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from ..github import ACCEPT, API_VERSION, GitHubClient, GitHubError, rate_limit_until
+from sentinel.system_settings.models import ProxyServer
+
+from ..github import ACCEPT, API_VERSION, GitHubClient, GitHubError
+from ..github_rate_limits import SECONDARY, UNRESOLVED_AUTH, github_rate_deferral
 from ..http_cache import cache_key
-from ..models import Detection, MonitorTask, RequestCache
+from ..models import Detection, GitHubRateLimit, GitHubTokenAccount, MonitorTask, RequestCache
 from ..sources import SourceClient
 
 
@@ -31,11 +36,17 @@ class GitHubClientTests(TestCase):
         self.commit = Detection(kind=Detection.Kind.COMMIT, rules={"branch": "release/stable"})
         self.release = Detection(kind=Detection.Kind.RELEASE)
 
-    def make_client(self, *responses, **options):
+    def make_client(self, *responses, accounts=None, account_calls=None, **options):
         queued = iter(responses)
         requests = []
 
         def handle(request):
+            if request.url.path == "/user":
+                if account_calls is not None:
+                    account_calls.append(request)
+                if accounts is not None:
+                    return accounts[request.headers["Authorization"]]
+                return httpx.Response(200, json={"id": 41})
             requests.append(request)
             response = next(queued, None)
             if response is None:
@@ -339,7 +350,7 @@ class GitHubClientTests(TestCase):
             now=lambda: now,
         )
         self.assertEqual(github.scan(self.task, self.commit)["sha"], "a")
-        self.assertEqual(rate_limit_until(), reset)
+        self.assertEqual(GitHubRateLimit.objects.get(pk="anonymous:unknown").next_allowed_at, reset)
 
         restarted, calls = self.make_client(httpx.Response(429, headers={"Retry-After": "90"}), now=lambda: now)
         with self.assertRaises(GitHubError) as raised:
@@ -352,5 +363,162 @@ class GitHubClientTests(TestCase):
         with self.assertRaises(GitHubError) as raised:
             restarted.scan(self.task, self.commit)
         self.assertEqual(raised.exception.category, "rate_limit")
-        self.assertEqual(rate_limit_until(), now + timedelta(seconds=90))
+        self.assertTrue(raised.exception.skipped)
+        self.assertEqual(GitHubRateLimit.objects.get(pk=SECONDARY).next_allowed_at, now + timedelta(seconds=90))
         self.assertEqual(len(calls), 1)
+
+    @patch.dict(os.environ, {"RATED_TOKEN_A": "token-a", "RATED_TOKEN_B": "token-b", "HEALTHY_TOKEN": "token-c"})
+    def test_account_cooldown_groups_tokens_without_blocking_other_accounts_or_anonymous(self):
+        now = datetime(2026, 11, 25, 7, tzinfo=UTC)
+        reset = now + timedelta(minutes=5)
+        accounts = {
+            "Bearer token-a": httpx.Response(200, json={"id": 41}),
+            "Bearer token-b": httpx.Response(200, json={"id": 41}),
+            "Bearer token-c": httpx.Response(200, json={"id": 82}),
+        }
+        token_calls = []
+        first, second, other = (
+            MonitorTask(owner="org", repo=repo, token_env=name) for repo, name in (
+                ("first", "RATED_TOKEN_A"), ("second", "RATED_TOKEN_B"), ("other", "HEALTHY_TOKEN"),
+            )
+        )
+        github, calls = self.make_client(
+            httpx.Response(200, json=commit("a"), headers={"ETag": '"one"'}),
+            httpx.Response(200, json=commit("b")),
+            httpx.Response(200, json=commit("c")),
+            httpx.Response(304, headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(reset.timestamp()))}),
+            httpx.Response(200, json=commit("d")),
+            httpx.Response(200, json=commit("e")),
+            accounts=accounts, account_calls=token_calls, now=lambda: now,
+        )
+        for task in (first, second, other):
+            github.scan(task, self.commit)
+        with self.assertLogs("sentinel.monitoring.github_rate_limits", level="INFO") as diagnostics:
+            self.assertEqual(github.scan(first, self.commit)["sha"], "a")
+        self.assertIn("scope=account:41 status=304 conditional=True", diagnostics.output[0])
+        self.assertIn("X-RateLimit-Remaining=0", diagnostics.output[0])
+        self.assertNotIn("token-a", diagnostics.output[0])
+        self.assertEqual(github_rate_deferral(second, now).retry_at, reset)
+        self.assertIsNone(github_rate_deferral(other, now))
+        restarted = GitHubClient(github.client, now=lambda: now)
+        with self.assertRaises(GitHubError) as raised:
+            restarted.scan(second, self.commit)
+        self.assertTrue(raised.exception.skipped)
+        self.assertEqual(raised.exception.retry_at, reset)
+        self.assertEqual(restarted.scan(other, self.commit)["sha"], "d")
+        self.assertEqual(restarted.scan(self.task, self.commit)["sha"], "e")
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(token_calls), 3)
+        self.assertCountEqual(GitHubTokenAccount.objects.values_list("account_id", flat=True), [41, 41, 82])
+
+    @override_settings(GITHUB_ANONYMOUS_EGRESS_IPS={
+        "direct": "192.0.2.1", "proxy:same": "192.0.2.1", "proxy:other": "192.0.2.2",
+    })
+    def test_anonymous_cooldown_uses_egress_ip(self):
+        now = datetime(2026, 11, 25, 7, tzinfo=UTC)
+        same, other = (
+            MonitorTask(owner="org", repo=alias, proxy=ProxyServer.objects.create(
+                name=alias, alias=alias, scheme="http", host="localhost", port=8888,
+            )) for alias in ("same", "other")
+        )
+        github, calls = self.make_client(
+            httpx.Response(403, headers={"X-RateLimit-Remaining": "0", "Retry-After": "180"}),
+            httpx.Response(200, json=commit("reachable")), now=lambda: now,
+        )
+        for task in (self.task, same):
+            with self.assertRaises(GitHubError) as raised:
+                github.scan(task, self.commit)
+            self.assertEqual(raised.exception.retry_at, now + timedelta(minutes=3))
+        self.assertEqual(github.scan(other, self.commit)["sha"], "reachable")
+        self.assertEqual(len(calls), 2)
+
+    @patch.dict(os.environ, {"GITHUB_TOKEN_UNKNOWN_A": "token-a", "GITHUB_TOKEN_UNKNOWN_B": "token-b"})
+    def test_unresolved_auth_throttle_avoids_probes_and_does_not_block_anonymous(self):
+        now = datetime(2026, 11, 25, 7, tzinfo=UTC)
+        unknown = (
+            MonitorTask(owner="org", repo=name, token_env=name)
+            for name in ("GITHUB_TOKEN_UNKNOWN_A", "GITHUB_TOKEN_UNKNOWN_B")
+        )
+        token_calls = []
+        github, calls = self.make_client(
+            httpx.Response(200, json=commit("anon")), accounts={
+                "Bearer token-a": httpx.Response(429, headers={"X-RateLimit-Remaining": "0", "Retry-After": "90"}),
+            }, account_calls=token_calls, now=lambda: now,
+        )
+        for task in unknown:
+            with self.assertRaises(GitHubError) as raised:
+                github.scan(task, self.commit)
+            self.assertEqual(raised.exception.retry_at, now + timedelta(seconds=90))
+        self.assertEqual(len(token_calls), 1)
+        self.assertEqual(GitHubRateLimit.objects.get().pk, UNRESOLVED_AUTH)
+        self.assertEqual(github.scan(self.task, self.commit)["sha"], "anon")
+        self.assertEqual(len(calls), 1)
+
+    @patch.dict(os.environ, {"GITHUB_LAST_REQUEST_TOKEN": "token-fixture"})
+    def test_account_discovery_with_zero_remaining_records_the_resolved_account(self):
+        self.task.token_env = "GITHUB_LAST_REQUEST_TOKEN"
+        now = datetime(2026, 11, 25, 7, tzinfo=UTC)
+        token_calls = []
+        github, calls = self.make_client(accounts={
+            "Bearer token-fixture": httpx.Response(200, json={"id": 41}, headers={
+                "X-RateLimit-Remaining": "0", "Retry-After": "90",
+            }),
+        }, account_calls=token_calls, now=lambda: now)
+        for client in (github, GitHubClient(github.client, now=lambda: now)):
+            with self.assertRaises(GitHubError) as raised:
+                client.scan(self.task, self.commit)
+            self.assertEqual(raised.exception.retry_at, now + timedelta(seconds=90))
+        self.assertEqual(GitHubRateLimit.objects.get().pk, "account:41")
+        self.assertEqual(len(token_calls), 1)
+        self.assertFalse(calls)
+
+    @patch.dict(os.environ, {"GITHUB_INSTALLATION_TOKEN": "token-fixture"})
+    def test_installation_token_with_unavailable_user_is_cached_as_unresolved(self):
+        self.task.token_env = "GITHUB_INSTALLATION_TOKEN"
+        token_calls = []
+        github, calls = self.make_client(
+            httpx.Response(200, json=commit("a")), httpx.Response(200, json=commit("b")),
+            accounts={"Bearer token-fixture": httpx.Response(403, json={"message": "Resource not accessible by integration"})},
+            account_calls=token_calls,
+        )
+        github.scan(self.task, self.commit)
+        restarted = GitHubClient(github.client)
+        restarted.scan(self.task, self.commit)
+        self.assertEqual(len(token_calls), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(GitHubTokenAccount.objects.get().account_id)
+
+    def test_request_gate_holds_until_the_first_response(self):
+        first_entered, second_queued, second_entered, unblock = (Event() for _ in range(4))
+
+        def respond(request):
+            if request.url.path == "/first":
+                first_entered.set()
+                self.assertTrue(unblock.wait(5))
+            else:
+                second_entered.set()
+            return httpx.Response(200)
+
+        with (
+            httpx.Client(transport=httpx.MockTransport(respond)) as http,
+            ThreadPoolExecutor(max_workers=2) as pool,
+            patch("sentinel.monitoring.github.request_rate_deferral", return_value=None),
+            patch("sentinel.monitoring.github.github_response_limit", return_value=None),
+        ):
+            github = GitHubClient(http)
+
+            def request(path):
+                if path == "second":
+                    second_queued.set()
+                return github._request(http, httpx.URL(f"https://api.github.com/{path}"), "", "anonymous:unknown", {}, operation="test")
+
+            first = pool.submit(request, "first")
+            try:
+                self.assertTrue(first_entered.wait(5))
+                second = pool.submit(request, "second")
+                self.assertTrue(second_queued.wait(5))
+                self.assertFalse(second_entered.wait(0.1))
+            finally:
+                unblock.set()
+            self.assertEqual(first.result(timeout=5).status_code, 200)
+            self.assertEqual(second.result(timeout=5).status_code, 200)

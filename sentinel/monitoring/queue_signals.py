@@ -17,4 +17,4 @@ def cancel_queue_records_for_deleted_target(sender, instance, using, **kwargs):
     status = QueueRecord.Status
     QueueRecord.objects.using(using).filter(
         status__in=(status.PENDING, status.RUNNING, status.RETRY), **target,
-    ).update(status=status.CANCELED, finished_at=timezone.now(), error=reason)
+    ).update(status=status.CANCELED, finished_at=timezone.now(), available_at=None, error=reason)

@@ -250,6 +250,10 @@ Release 的包含和排除规则匹配标签名称，使用区分大小写的 gl
 
 在后台轮换 Token 后，下次检查使用新值和新的请求缓存身份。同一 Token 的仓库访问权限发生变化时，可在任务中把「授权范围版本」从 `v1` 改为 `v2`，以换用新的缓存身份。认证凭据或范围版本调整保留业务基线和历史。
 
+同一个 Worker 内，GitHub 的定时检查、立即检查、连接测试和摘要补取正文共享串行请求入口。Worker 用 GitHub 的 `/user` 识别 Token 所属账号并缓存账号 ID，同一账号的不同 Token 共用主额度的等待时间。匿名请求按已配置的出口 IP 分组。没有填写出口的路由共用一个匿名额度组。无法识别账号的 Token 使用独立的保守分组。二级限流时 GitHub 请求共同等待 `Retry-After` 或退避时间。 [GitHub REST API 限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) · [认证用户接口](https://docs.github.com/en/rest/users/users#get-the-authenticated-user)
+
+在「监控任务 → 运行状态」或「队列记录」查看限流等待原因和最早执行时间。主额度耗尽后，受影响的检查保留排队状态，额度恢复后继续。Worker 日志记录 HTTP 状态（包括 `200`／`304`）、额度分组、额度剩余量、重置时间和 `Retry-After`，不写入 Token 或发布说明。在可以确认各路由公网出口 IP 时，可使用 `SENTINEL_GITHUB_ANONYMOUS_EGRESS_IPS` 配置 `direct` 和 `proxy:<代理别名>`。共用公网出口的路由填同一个 IP。
+
 #### GitHub 与 GitLab Release Notes 摘要
 
 1. 在「系统设置 → LLM 接入」打开新增表单。Base URL 通常以 `/v1` 结尾。API Key 直接填写并加密保存，支持编辑时回显。无需认证的服务可留空。模型请求可单独选择代理。
@@ -259,7 +263,7 @@ Release 的包含和排除规则匹配标签名称，使用区分大小写的 gl
 
 正式检查产生符合条件的 Release 事件时会安排摘要，列表返回有效 304 也可触发。首轮仅为选中的当前 Release 生成摘要。缓存只有摘录时，按该事件的 GitHub Release ID 或 GitLab tag 补取正文。连接测试和无新事件的检查不会安排摘要。GitHub 的「通知中显示 Release notes」独立控制原文摘录。
 
-摘要在 Worker 后台单并发处理，等待期限从发现事件开始计算。期限内完成且尚未回退或取消的结果可正常保存。超时、失败或接入停用后按原配置继续通知。各通道共用保存的内容，迟到结果、重试和补发都不会再次生成摘要。
+摘要在 Worker 后台单并发处理，等待期限从发现事件开始计算。GitHub 正文补取遇到限流时，在现有摘要期限内等待额度，已经取得正文的摘要可继续。期限内完成且尚未回退或取消的结果可正常保存。超时、失败或接入停用后按原配置继续通知。各通道共用保存的内容，迟到结果、重试和补发都不会再次生成摘要。
 
 LLM 接入仍被未删除任务引用时受删除保护，包括暂停或关闭摘要的任务。删除仅被已删除任务引用的接入会解除这些绑定，历史摘要和投递继续保留。 [管理 API 和模型联调示例](docs/API.md#github-与-gitlab-release-notes-摘要)
 
@@ -504,6 +508,7 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 | `SENTINEL_CSRF_TRUSTED_ORIGINS` | 空 | HTTPS 在反向代理终止时允许提交表单的浏览器端来源，以逗号分隔。填写带协议的来源，例如 `https://release-sentinel.example.com`，自定义端口也要包含在内。 |
 | `SENTINEL_GITHUB_MAX_PAGES` | `100` | GitHub 每种分页检测的页数上限。 |
 | `SENTINEL_GITHUB_MIN_REQUEST_INTERVAL` | `1.0` | GitHub 请求的全局最小间隔，单位为秒。 |
+| `SENTINEL_GITHUB_ANONYMOUS_EGRESS_IPS` | `{}` | 匿名出口 IP 的 JSON 配置，例如 `{"direct":"203.0.113.10","proxy:release-egress":"203.0.113.11"}`。省略的路由共用默认匿名额度组。 |
 | `SENTINEL_GITHUB_TIMEOUT` | `10.0` | GitHub 请求的 HTTPX 超时，单位为秒。 |
 | `SENTINEL_GITLAB_MAX_PAGES` | `SENTINEL_GITHUB_MAX_PAGES` | GitLab 每种分页检测的页数上限。 |
 | `SENTINEL_GITLAB_TIMEOUT` | `10.0` | GitLab 请求的 HTTPX 超时，单位为秒。 |

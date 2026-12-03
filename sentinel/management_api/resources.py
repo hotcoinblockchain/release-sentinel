@@ -80,7 +80,7 @@ class QueueRecordSerializer(serializers.ModelSerializer):
     class Meta:
         model = QueueRecord
         fields = ("id", "batch_id", "kind", "status", "object_name", "task_id", "delivery_id", "channel_id",
-                  "revision", "queued_at", "started_at", "finished_at", "result", "error")
+                  "revision", "queued_at", "available_at", "started_at", "finished_at", "result", "error")
 
 
 class ReadResource(APIBase):

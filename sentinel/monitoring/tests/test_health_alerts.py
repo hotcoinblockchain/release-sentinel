@@ -6,9 +6,9 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from sentinel.monitoring.checking import check_connection, check_task
-from sentinel.monitoring.configuration import queue_connection_tests, save_task_configuration, set_tasks_enabled
+from sentinel.monitoring.configuration import queue_checks, queue_connection_tests, save_task_configuration, set_tasks_enabled
 from sentinel.monitoring.delivery import process_due
-from sentinel.monitoring.models import Delivery, Detection, GitHubThrottle, MonitorTask, UpdateEvent, WebhookChannel
+from sentinel.monitoring.models import Delivery, Detection, GitHubRateLimit, MonitorTask, QueueRecord, UpdateEvent, WebhookChannel
 from sentinel.monitoring.source_errors import SourceError
 from sentinel.monitoring.sources import SourceClient
 from sentinel.monitoring.web_versions import extract_versions
@@ -76,7 +76,7 @@ class HealthAlertTests(TestCase):
         self.assertIsNone(self.task.detections.get(kind=COMMIT).incident_id)
         self.assertCountEqual(Delivery.objects.values_list("event__event_type", flat=True), [FAILED, RECOVERED])
 
-    def test_existing_http_cooldown_does_not_count_and_cached_304_can_recover(self):
+    def test_http_cooldown_keeps_healthy_baseline_and_resumes_same_request_with_304(self):
         self.task.failure_threshold = 1
         save_task_configuration(self.task, RULES)
         responses = [
@@ -94,16 +94,29 @@ class HealthAlertTests(TestCase):
 
         with httpx.Client(transport=httpx.MockTransport(respond)) as http:
             check_task(self.task.pk, SourceClient(http))
+            initialized_at = self.task.detections.get(kind=COMMIT).initialized_at
+            queue_checks([self.task.pk])
+            record = QueueRecord.objects.get()
             check_task(self.task.pk, SourceClient(http))
             check_task(self.task.pk, SourceClient(http))
             commit = self.task.detections.get(kind=COMMIT)
-            self.assertEqual(commit.consecutive_failures, 1)
+            self.assertEqual(commit.consecutive_failures, 0)
+            self.assertEqual(commit.initialized_at, initialized_at)
             self.assertEqual(self.task.detections.get(kind=TAG).consecutive_failures, 0)
             self.assertEqual(len(conditionals), 3)
-            GitHubThrottle.objects.update(next_allowed_at=timezone.now() - timedelta(seconds=1))
+            record.refresh_from_db()
+            self.task.refresh_from_db()
+            self.assertEqual(record.status, QueueRecord.Status.PENDING)
+            self.assertIsNotNone(self.task.check_requested_at)
+            self.assertEqual(record.available_at, self.task.next_check_at)
+            self.assertEqual(record.available_at, GitHubRateLimit.objects.get().next_allowed_at)
+            GitHubRateLimit.objects.update(next_allowed_at=timezone.now() - timedelta(seconds=1))
             check_task(self.task.pk, SourceClient(http))
         self.assertEqual(conditionals[3], '"head"')
-        self.assertCountEqual(UpdateEvent.objects.values_list("event_type", flat=True), [FAILED, RECOVERED])
+        record.refresh_from_db()
+        self.assertEqual(record.status, QueueRecord.Status.SUCCEEDED)
+        self.assertIsNone(record.available_at)
+        self.assertFalse(UpdateEvent.objects.exists())
 
     def test_filter_empty_recovers_without_a_false_version_and_short_failure_stays_quiet(self):
         task = MonitorTask(name="Website", source="web", web_url="https://example.org", failure_alerts_enabled=True, failure_threshold=2)

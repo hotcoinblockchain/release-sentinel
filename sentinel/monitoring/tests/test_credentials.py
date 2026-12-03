@@ -22,6 +22,8 @@ class CredentialReferenceTests(TestCase):
         requests = []
 
         def respond(request):
+            if request.url.path == "/user":
+                return httpx.Response(200, json={"id": 41})
             requests.append((request.headers.get("Authorization"), request.headers.get("If-None-Match")))
             if request.headers.get("If-None-Match"):
                 return httpx.Response(304)

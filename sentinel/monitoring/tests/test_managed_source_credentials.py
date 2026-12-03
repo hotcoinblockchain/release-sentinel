@@ -49,6 +49,8 @@ class ManagedSourceCredentialTests(TestCase):
                 def respond(request):
                     self.assertNotIn(shared, str(request.url))
                     self.assertNotIn(replacement, str(request.url))
+                    if request.url.path == "/user":
+                        return httpx.Response(200, json={"id": 41})
                     etag = request.headers.get("If-None-Match")
                     requests.append((request.headers.get(header), etag))
                     if etag is not None:

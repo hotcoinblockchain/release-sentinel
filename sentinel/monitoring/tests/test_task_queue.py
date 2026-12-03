@@ -1,8 +1,10 @@
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 from django.test import TestCase
+from django.utils import timezone
 
 from sentinel.monitoring.checking import check_connection, check_task
 from sentinel.monitoring.configuration import (
@@ -92,6 +94,28 @@ class TaskQueueTests(TestCase):
         self.assertEqual(replacement.status, QueueRecord.Status.SUCCEEDED)
         original.refresh_from_db()
         self.assertEqual(original.status, QueueRecord.Status.FAILED)
+
+    def test_github_connection_wait_keeps_previous_result_and_resumes_same_record(self):
+        queue_connection_tests([self.task.pk])
+        check_connection(self.task.pk, Mock(scan=Mock(return_value=[])))
+        self.task.refresh_from_db()
+        previous_checked = self.task.connection_checked_at
+        retry_at = timezone.now() + timedelta(minutes=5)
+        queue_connection_tests([self.task.pk])
+        record = QueueRecord.objects.latest("id")
+        check_connection(self.task.pk, Mock(scan=Mock(side_effect=SourceError("rate_limit", "正在冷却", retry_at))))
+        self.task.refresh_from_db()
+        record.refresh_from_db()
+        self.assertEqual(record.status, QueueRecord.Status.PENDING)
+        self.assertEqual(record.available_at, retry_at)
+        self.assertEqual(self.task.connection_checked_at, previous_checked)
+        self.assertEqual(self.task.connection_status, MonitorTask.ConnectionStatus.OK)
+        self.assertIsNotNone(self.task.connection_requested_at)
+
+        check_connection(self.task.pk, Mock(scan=Mock(return_value=[])))
+        record.refresh_from_db()
+        self.assertEqual(record.status, QueueRecord.Status.SUCCEEDED)
+        self.assertIsNone(record.available_at)
 
     def test_running_check_defers_if_configuration_changes(self):
         queue_checks([self.task.pk])

@@ -1,9 +1,12 @@
+from datetime import timedelta
 from unittest.mock import Mock, patch
 
 import httpx
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.test import TestCase
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework.test import APIClient
 
 from sentinel.monitoring.checking import check_connection, check_task
@@ -61,6 +64,7 @@ class QueueCorrelationTests(TestCase):
         first_receipt = first["items"][0]
         pending = self.get_record(first["batch_id"], first_receipt, task_id=self.task.pk)
         self.assertEqual(pending["status"], "pending")
+        self.assertIsNone(pending["available_at"])
         self.assertIsNone(pending["started_at"])
         self.assertIsNone(pending["finished_at"])
 
@@ -85,6 +89,27 @@ class QueueCorrelationTests(TestCase):
         self.assertEqual(succeeded["status"], "succeeded")
         self.assertIsNotNone(succeeded["started_at"])
         self.assertIsNotNone(succeeded["finished_at"])
+
+    def test_queue_deferral_exposes_earliest_start_time_and_waiting_reason(self):
+        receipt = self.queue_check()
+        available = timezone.now() + timedelta(minutes=10)
+        reason = "GitHub 主要额度已用完"
+        item = receipt["items"][0]
+        QueueRecord.objects.filter(pk=item["queue_record_id"]).update(available_at=available, result=reason)
+
+        record = self.get_record(receipt["batch_id"], item)
+        self.assertEqual(record["status"], "pending")
+        self.assertEqual(record["result"], reason)
+        self.assertEqual(parse_datetime(record["available_at"]), available)
+        self.assertIsNone(record["started_at"])
+        self.assertEqual(record["error"], "")
+
+        detail = self.client.get(f"/api/v1/queue-records/{record['id']}/")
+        self.assertEqual(detail.data["available_at"], record["available_at"])
+        schema = self.client.get("/api/v1/openapi.json").json()
+        field = schema["components"]["schemas"]["QueueRecord"]["properties"]["available_at"]
+        self.assertEqual(field["format"], "date-time")
+        self.assertTrue(field["nullable"])
 
     def test_batch_includes_only_accepted_receipts_and_keeps_cancellation_queryable(self):
         other = self.create_task("Second Project")

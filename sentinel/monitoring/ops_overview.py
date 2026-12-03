@@ -41,7 +41,8 @@ def monitoring_overview(request, admin_site):
     detection_page = Paginator(detections, 50).get_page(request.GET.get("page"))
     detections = list(detection_page)
     task_ids = {item.task_id for item in detections}
-    available = set(unthrottled_tasks(now).filter(pk__in=task_ids).values_list("pk", flat=True))
+    listed_tasks = MonitorTask.objects.filter(pk__in=task_ids)
+    available = set(unthrottled_tasks(now, listed_tasks).values_list("pk", flat=True))
     for item in detections:
         if not item.task.enabled or not item.enabled:
             item.display_status = "暂停"

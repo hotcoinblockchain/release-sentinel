@@ -168,9 +168,12 @@ def history_schemas():
         "QueueRecord": obj({
             "id": ID, "batch_id": UUID, "kind": choice(QueueRecord.Kind.values), "object_name": TEXT,
             "status": {**choice(QueueRecord.Status.values),
-                       "description": "pending、running、retry 尚未结束。succeeded、failed、canceled 为终态。"},
+                       "description": "pending、running、retry 尚未结束。GitHub 限流延期时仍为 pending。"
+                                      "succeeded、failed、canceled 为终态。"},
             "task_id": nullable(ID), "channel_id": nullable(ID), "delivery_id": nullable(ID),
-            "revision": nullable(INTEGER), "queued_at": TIME, "started_at": nullable(TIME),
+            "revision": nullable(INTEGER), "queued_at": TIME,
+            "available_at": {**nullable(TIME), "description": "限流延期的最早可执行时间，其他情况为 null。"},
+            "started_at": nullable(TIME),
             "finished_at": nullable(TIME), "result": TEXT, "error": TEXT,
         }),
         "Event": obj({
@@ -381,6 +384,7 @@ def build_schema():
         operation(f"/{resource}/{{id}}/", "get", f"查看{label}", response=response)
     paths["/queue-records/"]["get"]["description"] = (
         "按异步响应返回的 batch_id 查询本次受理项。读取全部分页并对照回执中的队列记录 ID。"
+        "GitHub 限流延期时，记录保持 pending，result 提供等待原因，available_at 提供最早可执行时间。"
         "空结果无法确认执行完成。所有受理项进入终态后，分别报告成功、失败与取消。"
     )
     operation("/channels/{id}/test/", "post", "排队测试通知", code=202, response=ref("DeliveryQueued"))

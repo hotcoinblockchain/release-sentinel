@@ -17,7 +17,7 @@ from ..checking import check_connection, check_task
 from ..configuration import delete_monitor_task, queue_connection_tests, save_task_configuration
 from ..delivery import process_due, retry_failed
 from ..executor import run_cycle
-from ..models import Delivery, Detection, MonitorTask, ReleaseSummary, RequestCache, UpdateEvent, WebhookChannel
+from ..models import Delivery, Detection, GitHubRateLimit, MonitorTask, ReleaseSummary, RequestCache, UpdateEvent, WebhookChannel
 from ..release_summaries import ReleaseSummaryWorker
 from ..source_errors import SourceError
 from ..sources import SourceClient
@@ -216,6 +216,29 @@ class ReleaseSummaryTests(TransactionTestCase):
         with httpx.Client(transport=httpx.MockTransport(receive)) as client:
             self.assertEqual(process_due(client, 10), 1)
 
+    def test_github_body_lookup_waits_without_blocking_summaries_with_captured_notes(self):
+        self.scan(2, None)
+        self.scan(3, "正文已经随列表取得")
+        waiting = ReleaseSummary.objects.get(event__new_value="v2")
+        limit = GitHubRateLimit.objects.create(
+            scope="anonymous:unknown", next_allowed_at=timezone.now() + timedelta(seconds=10),
+        )
+        self.collector.release_summary_body.return_value = ("冷却结束后取得的正文", False)
+        with patch("sentinel.monitoring.release_summaries.generate", return_value=Completion("摘要", "fixture-model", 1)):
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            self.finish_worker(worker)
+            waiting.refresh_from_db()
+            self.assertEqual(waiting.status, ReleaseSummary.Status.PENDING)
+            self.assertEqual(ReleaseSummary.objects.get(event__new_value="v3").status, ReleaseSummary.Status.SUCCEEDED)
+            self.collector.release_summary_body.assert_not_called()
+
+            limit.delete()
+            self.finish_worker(worker)
+
+        waiting.refresh_from_db()
+        self.collector.release_summary_body.assert_called_once()
+        self.assertEqual((waiting.status, waiting.input_body), (ReleaseSummary.Status.SUCCEEDED, "冷却结束后取得的正文"))
+
     def test_restart_expiry_close_and_delete_cannot_revive_pending_or_running_summary(self):
         self.scan(2, "已发出的请求")
         ReleaseSummary.objects.update(status="running", started_at=timezone.now())
@@ -316,7 +339,8 @@ class ReleaseSummaryMigrationTests(TransactionTestCase):
         before = ("monitoring", "0012_monitortask_deleted_at")
         after = ("monitoring", "0013_release_summaries")
         executor = MigrationExecutor(connection)
-        self.addCleanup(lambda: MigrationExecutor(connection).migrate([("monitoring", "0015_initial_observation")]))
+        latest = executor.loader.graph.leaf_nodes()
+        self.addCleanup(lambda: MigrationExecutor(connection).migrate(latest))
         executor.migrate([before])
         old = executor.loader.project_state([before]).apps
         task = old.get_model("monitoring", "MonitorTask").objects.create(name="Legacy", owner="example", repo="project")

@@ -263,7 +263,7 @@ def delete_monitor_task(task_id):
 
     cancel_task_summaries(task.pk, reason)
     active_task_queue(task=task, kind__in=(CHECK, CONNECTION_TEST)).update(
-        status=QueueRecord.Status.CANCELED, finished_at=now, result="", error=reason,
+        status=QueueRecord.Status.CANCELED, finished_at=now, available_at=None, result="", error=reason,
     )
     cancel_deliveries(
         Delivery.objects.filter(

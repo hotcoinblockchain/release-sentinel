@@ -1,5 +1,5 @@
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from fnmatch import fnmatchcase
 from functools import partial
 from threading import Lock
@@ -9,13 +9,23 @@ import httpx
 from django.conf import settings
 from django.utils import timezone
 
-from .credentials import credential_environment_name, resolve_environment
+from .credentials import credential_environment_name
+from .github_rate_limits import (
+    UNRESOLVED_AUTH,
+    anonymous_scope,
+    github_response_limit,
+    github_token,
+    known_token_scope,
+    remember_token_scope,
+    request_rate_deferral,
+    token_fingerprint,
+)
 from .http_cache import cache_key, fetch_cached
 from .http_utils import date_field as _date
 from .http_utils import object_payload as _object
-from .http_utils import release_notes_excerpt, retry_after_at, unix_timestamp
+from .http_utils import release_notes_excerpt
 from .http_utils import text_field as _text
-from .models import CredentialReference, Detection, GitHubThrottle
+from .models import CredentialReference, Detection
 from .release_notes_source import capture_options, fetch_with_release_notes, summary_detail_body
 from .source_errors import SourceError as GitHubError
 from .source_http import PROXY_AUTHENTICATION_ERROR, PROXY_CONNECTION_ERROR
@@ -28,22 +38,17 @@ USER_AGENT = "release-sentinel/0.1"
 PAGE_SIZE = 100
 
 
-def rate_limit_until() -> datetime | None:
-    return GitHubThrottle.objects.filter(pk=1).values_list("next_allowed_at", flat=True).first()
-
-
 def _credentials(task):
+    token = github_token(task)
     credential = {"kind": CredentialReference.Kind.TOKEN, "purpose": "GitHub token"}
     reference = task.token_credential
-    token = resolve_environment(reference, task.token_env, required=reference is not None, **credential)
-    if not token.isascii() or any(not 33 <= ord(character) <= 126 for character in token):
-        raise GitHubError("configuration", "GitHub token has an invalid value")
     name = (
         ["managed", reference.pk] if reference is not None and reference.encrypted_data
         else credential_environment_name(reference, task.token_env, **credential)
     )
     identity = cache_key([name, token, task.auth_scope])
-    return token, identity
+    quota_key = token_fingerprint(token) if token else anonymous_scope(task)
+    return token, identity, quota_key
 
 
 def _commit_record(record, cached):
@@ -171,17 +176,16 @@ class GitHubClient:
         self.sleep = sleep
         self.monotonic = monotonic
         self.last_started = None
-        self._request_start_lock = Lock()
+        self._request_lock = Lock()
 
     def scan(self, task, detection, *, http=None, capture_release_summary=False, select_initial_release=False):
         http = self.client if http is None else http
-        self._check_rate_limit(skipped=True)
-        token, identity = _credentials(task)
+        token, identity, quota_key = _credentials(task)
         root = self._repository_url(task)
         kind = detection.kind
         if kind == Detection.Kind.COMMIT:
             ref = quote(f"heads/{detection.rules['branch']}", safe="")
-            payload, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity, http)
+            payload, _ = self._fetch(httpx.URL(f"{root}/commits/{ref}"), kind, token, identity, quota_key, http)
             return payload
 
         endpoint = "releases" if kind == Detection.Kind.RELEASE else "tags"
@@ -202,7 +206,7 @@ class GitHubClient:
                 raise GitHubError("pagination", "GitHub list scan incomplete: repeated page URL")
             visited_urls.add(url)
             try:
-                page, url = self._fetch(httpx.URL(url), kind, token, identity, http, **notes_options)
+                page, url = self._fetch(httpx.URL(url), kind, token, identity, quota_key, http, **notes_options)
             except GitHubError as exc:
                 raise GitHubError(
                     exc.category,
@@ -218,12 +222,14 @@ class GitHubClient:
                 records.append(record)
             if not url:
                 if select_initial_release:
-                    initial_release_id = self._initial_release_id(root, detection.rules, records, token, identity, http)
+                    initial_release_id = self._initial_release_id(
+                        root, detection.rules, records, token, identity, quota_key, http,
+                    )
                     return ReleaseScan(records, initial_release_id=initial_release_id)
                 return records
         raise GitHubError("pagination", f"GitHub list scan incomplete: more than {settings.GITHUB_MAX_PAGES} pages")
 
-    def _initial_release_id(self, root, rules, records, token, identity, http):
+    def _initial_release_id(self, root, rules, records, token, identity, quota_key, http):
         eligible = [record for record in records if github_release_matches(record, rules)]
         if not eligible or rules.get("include_prereleases"):
             return newest_github_release_id(eligible)
@@ -232,7 +238,7 @@ class GitHubClient:
         key = cache_key([str(url), ACCEPT, API_VERSION, identity])
         latest, _ = fetch_cached(
             url, key,
-            request=partial(self._request, http, url, token),
+            request=partial(self._request, http, url, token, quota_key, operation="release_latest"),
             parse=_parse_latest,
             source="GitHub Latest Release",
             now=self.now,
@@ -256,27 +262,29 @@ class GitHubClient:
         if type(release_id) is not int or release_id <= 0:
             raise GitHubError("configuration", "GitHub release identifier is invalid")
         deadline = self.monotonic() + timeout_seconds if timeout_seconds is not None else None
-        self._check_rate_limit(skipped=True)
-        token, identity = _credentials(task)
+        token, identity, quota_key = _credentials(task)
         url = httpx.URL(f"{self._repository_url(task)}/releases/{release_id}")
         key = cache_key([str(url), ACCEPT, API_VERSION, identity, "release-summary-body-v1", max_chars])
         result, _ = fetch_cached(
             url, key,
-            request=partial(self._request, self.client if http is None else http, url, token, deadline=deadline),
+            request=partial(
+                self._request, self.client if http is None else http, url, token, quota_key,
+                deadline=deadline, operation="release_detail",
+            ),
             parse=partial(summary_detail_body, release_id=release_id, max_chars=max_chars, id_field="id", body_field="body"),
             source="GitHub release details",
             now=self.now,
         )
         return result["body"], result["input_truncated"]
 
-    def _fetch(self, url, kind, token, identity, http, **notes_options):
+    def _fetch(self, url, kind, token, identity, quota_key, http, **notes_options):
         paginated = kind != Detection.Kind.COMMIT
         cache_identity = [str(url), ACCEPT, API_VERSION, identity]
         if kind == Detection.Kind.RELEASE:
             cache_identity.append("release-notes-v1")
         return fetch_with_release_notes(
             url, cache_identity,
-            request=partial(self._request, http, url, token),
+            request=partial(self._request, http, url, token, quota_key, operation=str(kind)),
             parse=partial(_parse_payload, kind),
             body_field="body",
             source="GitHub",
@@ -287,69 +295,83 @@ class GitHubClient:
             **notes_options,
         )
 
-    def _check_rate_limit(self, *, skipped=False):
-        blocked_until = rate_limit_until()
-        if blocked_until and blocked_until > self.now():
-            raise GitHubError("rate_limit", "GitHub requests are deferred by a rate limit", blocked_until, skipped=skipped)
+    def _request(self, http, url, token, quota_key, conditional, *, operation, deadline=None):
+        if deadline is None:
+            self._request_lock.acquire()
+        else:
+            remaining = deadline - self.monotonic()
+            if remaining <= 0 or not self._request_lock.acquire(timeout=remaining):
+                raise GitHubError("network", "GitHub release details request timed out")
+        try:
+            known_scope = known_token_scope(quota_key) if token else quota_key
+            scope = known_scope or UNRESOLVED_AUTH
+            if delay := request_rate_deferral(scope, self.now()):
+                raise delay
+            if known_scope is None:
+                scope = self._identify_account(http, token, quota_key, deadline)
+                if delay := request_rate_deferral(scope, self.now()):
+                    raise delay
+            response = self._get(http, url, token, conditional, deadline)
+            self._check_status(response, scope, operation, conditional=bool(conditional))
+            if deadline is not None and self.monotonic() >= deadline:
+                raise GitHubError("network", "GitHub release details request timed out")
+            return response
+        finally:
+            self._request_lock.release()
 
-    def _request(self, http, url, token, conditional, *, deadline=None):
-        self._check_rate_limit()
+    def _identify_account(self, http, token, fingerprint, deadline):
+        response = self._get(http, httpx.URL(f"https://{API_HOST}/user"), token, {}, deadline)
+        account_id = None
+        if response.status_code == 200:
+            try:
+                account_id = _object(response.json()).get("id")
+            except ValueError:
+                pass
+        valid_id = type(account_id) is int and 0 < account_id < 2**63
+        scope = remember_token_scope(fingerprint, account_id) if valid_id else UNRESOLVED_AUTH
+        unsupported = (
+            response.status_code == 403 and "resource not accessible by integration" in response.text[:4096].lower()
+        )
+        self._check_status(response, scope, "account", allow_inaccessible_profile=unsupported)
+        if unsupported:
+            return remember_token_scope(fingerprint, None)
+        if not valid_id:
+            raise GitHubError("parse", "GitHub account response lacks a valid account ID")
+        return scope
+
+    def _get(self, http, url, token, conditional, deadline):
         headers = {"User-Agent": USER_AGENT, "Accept": ACCEPT, "X-GitHub-Api-Version": API_VERSION, **conditional}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        # Coordinate request starts with the executor's background release-detail lookup.
-        with self._request_start_lock:
-            now = self.monotonic()
-            wait = 0 if self.last_started is None else max(0, self.last_started + settings.GITHUB_MIN_REQUEST_INTERVAL - now)
-            if deadline is not None and now + wait >= deadline:
-                raise GitHubError("network", "GitHub release details request timed out")
-            if wait:
-                self.sleep(wait)
-            self.last_started = self.monotonic()
+        now = self.monotonic()
+        wait = 0 if self.last_started is None else max(0, self.last_started + settings.GITHUB_MIN_REQUEST_INTERVAL - now)
+        if deadline is not None and now + wait >= deadline:
+            raise GitHubError("network", "GitHub release details request timed out")
+        if wait:
+            self.sleep(wait)
         timeout = settings.GITHUB_TIMEOUT
         if deadline is not None:
             remaining = deadline - self.monotonic()
             if remaining <= 0:
                 raise GitHubError("network", "GitHub release details request timed out")
             timeout = min(timeout, remaining)
+        self.last_started = self.monotonic()
         try:
-            response = http.get(url, headers=headers, timeout=timeout, follow_redirects=False)
+            return http.get(url, headers=headers, timeout=timeout, follow_redirects=False)
         except httpx.ProxyError:
             raise GitHubError("proxy", PROXY_CONNECTION_ERROR) from None
         except httpx.TimeoutException as exc:
             raise GitHubError("network", "GitHub request timed out") from exc
         except httpx.RequestError as exc:
             raise GitHubError("network", "GitHub connection failed") from exc
-        self._check_status(response)
-        if deadline is not None and self.monotonic() >= deadline:
-            raise GitHubError("network", "GitHub release details request timed out")
-        return response
 
-    def _check_status(self, response):
+    def _check_status(self, response, scope, operation, *, conditional=False, allow_inaccessible_profile=False):
         status = response.status_code
         if status == 407:
             raise GitHubError("proxy", PROXY_AUTHENTICATION_ERROR)
-        remaining = response.headers.get("x-ratelimit-remaining")
-        retry_after = response.headers.get("retry-after")
-        limited = status == 429 or (
-            status == 403
-            and (
-                remaining == "0"
-                or retry_after is not None
-                or any(marker in response.text.lower() for marker in ("rate limit", "abuse detection"))
-            )
-        )
-        if limited or (status in (200, 304) and remaining == "0"):
-            now = self.now()
-            reset_at = unix_timestamp(response.headers.get("x-ratelimit-reset")) if remaining == "0" else None
-            retry_at = max(
-                (value for value in (retry_after_at(retry_after, now), reset_at) if value and value > now),
-                default=now + timedelta(minutes=1),
-            )
-            GitHubThrottle.objects.update_or_create(pk=1, defaults={"next_allowed_at": retry_at})
-            if limited:
-                raise GitHubError("rate_limit", f"GitHub rate limited the request (HTTP {status})", retry_at)
-        if status in (200, 304):
+        if delay := github_response_limit(response, scope, now=self.now(), operation=operation, conditional=conditional):
+            raise delay
+        if status in (200, 304) or allow_inaccessible_profile:
             return
         if status in (401, 403):
             raise GitHubError("authorization", f"GitHub authentication or permissions rejected (HTTP {status})")

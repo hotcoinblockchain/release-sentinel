@@ -21,7 +21,7 @@ from .release_summaries import prepare_summary, wake_release_summaries
 from .source_errors import SourceError
 from .sources import task_source
 from .task_queue import (
-    CHECK, CONNECTION_TEST, PAUSED, active_task_queue, defer_task_queue,
+    CHECK, CONNECTION_TEST, PAUSED, active_task_queue, defer_rate_limited_task, defer_task_queue,
     finish_task_queue, start_task_queue, tracked_task_attempt,
 )
 from .version_selection import newest_comparable_version
@@ -391,7 +391,7 @@ def save_result(snapshot, result=None, *, error=None):
 
 
 @transaction.atomic
-def finish_check(snapshot, retry_at, *, executed, record_id, successes, event_count, errors):
+def finish_check(snapshot, retry_at, *, executed, record_id, successes, event_count, errors, deferral=None):
     task = MonitorTask.objects.filter(pk=snapshot.pk, deleted_at__isnull=True).first()
     if task is None:
         return
@@ -399,14 +399,17 @@ def finish_check(snapshot, retry_at, *, executed, record_id, successes, event_co
     fields = ["status"]
     if task.schedule_revision == snapshot.schedule_revision:
         now = timezone.now()
-        task.next_check_at = now + timedelta(minutes=task.interval_minutes)
-        if retry_at is not None:
-            task.next_check_at = max(task.next_check_at, retry_at)
+        if deferral is not None:
+            task.next_check_at = deferral.retry_at
+        else:
+            task.next_check_at = now + timedelta(minutes=task.interval_minutes)
+            if retry_at is not None:
+                task.next_check_at = max(task.next_check_at, retry_at)
         fields.append("next_check_at")
         if executed:
             task.last_checked_at = now
             fields.append("last_checked_at")
-        if task.request_revision == snapshot.request_revision and task.check_requested_at is not None:
+        if deferral is None and task.request_revision == snapshot.request_revision and task.check_requested_at is not None:
             task.check_requested_at = None
             fields.append("check_requested_at")
     task.save(update_fields=fields)
@@ -414,6 +417,9 @@ def finish_check(snapshot, retry_at, *, executed, record_id, successes, event_co
         return
     if task.schedule_revision != snapshot.schedule_revision and task.check_requested_at is not None:
         defer_task_queue(active_task_queue(pk=record_id), "配置已更新，等待按新配置执行。" if task.enabled else PAUSED)
+        return
+    if deferral is not None:
+        defer_rate_limited_task(snapshot, CHECK, snapshot.request_revision, deferral)
         return
     status = QueueRecord.Status
     if not executed and not errors:
@@ -436,7 +442,7 @@ def check_task(task_id, collector):
             start_task_queue(task, CHECK, task.request_revision) if task.check_requested_at is not None else None
         )
 
-    retry_at = None
+    retry_at = deferral = None
     executed = False
     successes = event_count = 0
     errors = []
@@ -447,6 +453,10 @@ def check_task(task_id, collector):
             try:
                 result = source.scan(task, item)
             except SourceError as error:
+                if is_github_rate_deferral(task, error):
+                    deferral = error
+                    logger.info("task=%s detection=%s result=deferred retry_at=%s", task.pk, item.kind, error.retry_at)
+                    break
                 if error.retry_at is not None:
                     retry_at = max(retry_at, error.retry_at) if retry_at else error.retry_at
                 if error.skipped:
@@ -473,8 +483,12 @@ def check_task(task_id, collector):
 
     finish_check(
         task, retry_at, executed=executed, record_id=record_id, successes=successes,
-        event_count=event_count, errors=errors,
+        event_count=event_count, errors=errors, deferral=deferral,
     )
+
+
+def is_github_rate_deferral(task, error):
+    return task.source == MonitorTask.Source.GITHUB and error.category == "rate_limit" and error.retry_at is not None
 
 
 def connection_preview(result):
@@ -532,6 +546,7 @@ def check_connection(task_id, collector):
         record_id = start_task_queue(task, CONNECTION_TEST, task.connection_request_revision)
 
     errors = []
+    deferral = None
     preview = {}
     with tracked_task_attempt(record_id), task_source(collector, task) as source:
         if task.uses_version_detection:
@@ -553,21 +568,29 @@ def check_connection(task_id, collector):
                 try:
                     source.scan(task, item)
                 except SourceError as error:
+                    if is_github_rate_deferral(task, error):
+                        deferral = error
+                        break
                     errors.append(f"{item.get_kind_display()} [{error.category}] {error}")
                     if error.retry_at is not None:
                         break
-    finish_connection(task, record_id, preview, errors)
+    finish_connection(task, record_id, preview, errors, deferral=deferral)
 
 
 @transaction.atomic
-def finish_connection(task, record_id, preview, errors):
+def finish_connection(task, record_id, preview, errors, *, deferral=None):
     status = MonitorTask.ConnectionStatus
-    changed = MonitorTask.objects.filter(
+    current = MonitorTask.objects.filter(
         pk=task.pk,
         deleted_at__isnull=True,
         schedule_revision=task.schedule_revision,
         connection_request_revision=task.connection_request_revision,
-    ).update(
+    )
+    if deferral is not None and current.exists():
+        defer_rate_limited_task(task, CONNECTION_TEST, task.connection_request_revision, deferral)
+        logger.info("task=%s source=%s connection=deferred retry_at=%s", task.pk, task.source, deferral.retry_at)
+        return
+    changed = deferral is None and current.update(
         connection_requested_at=None,
         connection_checked_at=timezone.now(),
         connection_status=status.FAILED if errors else status.OK,
