@@ -30,7 +30,7 @@
 
 首次观测适用于所有来源。每个检测项首次完整检查成功时，按照既有规则过滤，从符合条件的对象中选出一个当前值生成 `initial_observation`，其余符合条件的对象一并纳入基线。没有可选值时静默建基线。后续发现新版本或 Tag 仍按普通新增事件记录。已结束首次处理的检测项不会因 PATCH、upsert、重启或重建基线补发。
 
-- GitHub Release 的 `scan_pages` 为 1 至 100 的整数，默认 3，每页最多 100 条。带 Token 的任务通过 GraphQL 按 Release 创建时间倒序获取，匿名任务采用 REST 返回顺序。首次通知正式版时优先使用扫描范围内符合规则的 GitHub Latest。`include`、`exclude` 匹配 Release 的 `tag_name`，接受区分大小写的 glob，排除优先。
+- GitHub Release 的 `scan_pages` 为 1 至 10 的整数，默认 3，每页最多 100 条。旧任务保存的更大页数按 10 读取和执行。带 Token 的任务通过 GraphQL 按 Release 创建时间倒序获取，匿名任务采用 REST 返回顺序。首次通知正式版时优先使用扫描范围内符合规则的 GitHub Latest。`include`、`exclude` 匹配 Release 的 `tag_name`，接受区分大小写的 glob，排除优先。
 - Git 仓库的 Tag、官网或下载目录 `all` 和 PyPI 按 PEP 440 比较。Git Tag 的首次事件 `new_value` 为完整标签名。Docker Hub `new` 同样比较版本号，并识别 `1.2.3-alpine` 之类的镜像变体。版本相同时，Docker Hub 优先选择版本段更完整的 Tag，再优先选择无变体后缀的 Tag。`latest` 和 `stable` 等别名仍随其他符合筛选的标签纳入基线。
 - npm `new` 按 SemVer 比较，构建元数据不影响优先级。Maven 优先选择符合筛选的仓库元数据 `release` 或 `latest`，都不可用时选择最高的可比较版本。分支 Commit、官网或目录 `single`／`max`、Docker Hub `digest` 和 npm `dist_tag` 使用各自检测到的当前值。
 

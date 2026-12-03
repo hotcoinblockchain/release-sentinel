@@ -189,7 +189,7 @@ def save_task_configuration(task, rules):
         page_limit_changed = (
             rule_changed and not source_changed and kind == Detection.Kind.RELEASE
             and task.source == MonitorTask.Source.GITHUB
-            and github_release_scan_pages(item.rules) != github_release_scan_pages(new_rules)
+            and github_release_scan_pages(item.rules, allow_legacy=True) != github_release_scan_pages(new_rules)
         )
         if rule_changed and not scope_changed and not source_changed and not (
             task.source in MonitorTask.RELEASE_SOURCES and kind == Detection.Kind.RELEASE

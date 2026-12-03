@@ -234,6 +234,8 @@ def prepare_task(payload, original, identity):
         values[RELEASE_NOTIFICATION_MARKER] = True
         for key in GITHUB_RELEASE_NOTIFICATION_FIELDS:
             values.setdefault(key, True)
+        if same_source and (previous_release := previous["detections"].get("release")) is not None:
+            values.setdefault("github_release_scan_pages", previous_release["scan_pages"])
     channels = resolve_channels(payload, original)
     values.update(channels=[channel.pk for channel in channels], proxy=resolve_proxy(payload, original))
 
@@ -255,6 +257,8 @@ def prepare_task(payload, original, identity):
     rules = form.detection_rules()
     if same_source and "detections" not in payload:
         rules = {item.kind: item.rules for item in original.detections.all() if item.enabled}
+        if source == MonitorTask.Source.GITHUB and "scan_pages" in rules.get("release", {}):
+            rules["release"] = {**rules["release"], "scan_pages": previous["detections"]["release"]["scan_pages"]}
     return task, rules, channels
 
 
@@ -277,7 +281,7 @@ def effective_task(task, rules, channels):
         release_rules = rules["release"]
         if task.source == MonitorTask.Source.GITHUB:
             scopes["release"].update({key: release_rules.get(key, True) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS})
-            scopes["release"]["scan_pages"] = github_release_scan_pages(release_rules)
+            scopes["release"]["scan_pages"] = github_release_scan_pages(release_rules, allow_legacy=True)
         scopes["release"].update(
             emphasis_enabled=release_rules.get("emphasis_enabled", False),
             emphasis_keywords=release_rules.get("emphasis_keywords", {}),

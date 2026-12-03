@@ -242,7 +242,7 @@ Docker PAT 和 npm Token 直接填在对应的任务表单中，使用部署原�
 
 公开仓库可保持「匿名访问」。认证访问时，在「凭据」中新增一条「API Token」凭据，粘贴实际 Token 并保存。回到任务，选择「使用 API Token」和刚保存的凭据。细粒度 Token 应覆盖目标仓库，并具备检测所用 GitHub 接口的读取权限。 [GitHub 细粒度 Token 权限](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 
-GitHub Release 默认扫描前 3 页，每页最多 100 条。新建或编辑任务时，可将「GitHub Release 最大扫描页数」设为 1 至 100。带 Token 的任务使用 GraphQL 按 Release 创建时间倒序分页，匿名任务按 GitHub REST 的返回顺序分页。筛选在读取页面后执行，适用范围以本轮取到的记录为准。调整页数后，任务继续使用已有的 Release 去重记录。扩大扫描范围时，首次观测到的旧 Release 也可能产生发布事件。 [GitHub GraphQL 排序](https://docs.github.com/en/graphql/reference/releases#releaseorderfield) · [GitHub REST 分页](https://docs.github.com/en/rest/releases/releases#list-releases)
+GitHub Release 默认扫描前 3 页，每页最多 100 条。新建或编辑任务时，可将「GitHub Release 最大扫描页数」设为 1 至 10。已保存的更大值按 10 页执行。带 Token 的任务使用 GraphQL 按 Release 创建时间倒序分页，匿名任务按 GitHub REST 的返回顺序分页，两种方式共用同一上限。筛选在读取页面后执行，适用范围以本轮取到的记录为准。调整页数后，任务继续使用已有的 Release 去重记录。扩大扫描范围时，首次观测到的旧 Release 也可能产生发布事件。 [GitHub GraphQL 排序](https://docs.github.com/en/graphql/reference/releases#releaseorderfield) · [GitHub REST 分页](https://docs.github.com/en/rest/releases/releases#list-releases)
 
 勾选 Release 后，可分别选择「通知中显示 Release 标题」和「通知中显示 Release notes」，默认两项都开启。说明取自列表响应，最多保留前 256 个字符，超长以 `…` 标记。修改这两个选项只影响之后新生成的通知，保留检测基线和已排队的投递。
 

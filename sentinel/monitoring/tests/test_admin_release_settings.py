@@ -30,26 +30,28 @@ class GithubReleaseNotificationAdminTests(TestCase):
         initial = self.client.get(self.add)
         self.assertEqual(initial.context["adminform"].form[field].value(), GITHUB_RELEASE_DEFAULT_SCAN_PAGES)
         self.assertIn(field, initial.context["inactive_task_fields"])
-        for invalid_value in ("0", "101", "2.5"):
+        for invalid_value in ("0", "11", "2.5"):
             with self.subTest(value=invalid_value):
                 response = self.client.post(self.add, {**self.data, field: invalid_value})
                 self.assertEqual(set(response.context["adminform"].form.errors), {field})
                 self.assertNotIn(field, response.context["inactive_task_fields"])
         self.assertFalse(MonitorTask.objects.exists())
 
-        tag_only = {**self.data, "name": "Tag only", "checks": ["tag"], field: "101"}
+        tag_only = {**self.data, "name": "Tag only", "checks": ["tag"], field: "11"}
         self.assertRedirects(self.client.post(self.add, tag_only), self.tasks)
         self.assertEqual(Detection.objects.get(task__name="Tag only").kind, Detection.Kind.TAG)
 
     def test_github_release_scan_pages_saves_preserves_and_resets_setting(self):
         field = "github_release_scan_pages"
-        self.assertRedirects(self.client.post(self.add, {**self.data, field: "100"}), self.tasks)
+        self.assertRedirects(self.client.post(self.add, {**self.data, field: "10"}), self.tasks)
         release = Detection.objects.get(kind=Detection.Kind.RELEASE)
-        self.assertEqual(release.rules["scan_pages"], 100)
+        self.assertEqual(release.rules["scan_pages"], 10)
+        release.rules["scan_pages"] = 100
+        release.save(update_fields=["rules"])
 
         edit = reverse("admin:monitoring_monitortask_change", args=[release.task_id])
         page = self.client.get(edit)
-        self.assertEqual(page.context["adminform"].form[field].value(), 100)
+        self.assertEqual(page.context["adminform"].form[field].value(), 10)
         self.assertNotIn(field, page.context["inactive_task_fields"])
         formset = page.context["inline_admin_formsets"][0].formset
         formsets = {field.html_name: field.value() for field in formset.management_form}
@@ -58,7 +60,7 @@ class GithubReleaseNotificationAdminTests(TestCase):
 
         self.assertRedirects(self.client.post(edit, {**self.data, **formsets}), self.tasks)
         release.refresh_from_db()
-        self.assertEqual(release.rules["scan_pages"], 100)
+        self.assertEqual(release.rules["scan_pages"], 10)
         self.assertRedirects(self.client.post(edit, {**self.data, **formsets, field: ""}), self.tasks)
         release.refresh_from_db()
         self.assertEqual(release.rules.get("scan_pages", GITHUB_RELEASE_DEFAULT_SCAN_PAGES), GITHUB_RELEASE_DEFAULT_SCAN_PAGES)
@@ -140,7 +142,7 @@ class GithubReleaseNotificationAdminTests(TestCase):
         data = {
             **self.data, "source": "gitlab", "gitlab_project": "demo/project",
             "notify_release_title": "on", "notify_release_notes": "on", "release_include": "v2.*",
-            "github_release_scan_pages": "101",
+            "github_release_scan_pages": "11",
             "emphasis_enabled": "on", "emphasis_mandatory_upgrade": "custom phrase",
             "release_summary_enabled": "on", "release_summary_provider": provider.pk,
         }

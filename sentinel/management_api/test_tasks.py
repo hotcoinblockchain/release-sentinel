@@ -200,7 +200,7 @@ class TaskAPITests(TestCase):
             return {"detections": {"release": {"scan_pages": scan_pages}}}
 
         field = "detections.release.scan_pages"
-        for invalid in (0, 101, True, "3", 3.5, None):
+        for invalid in (0, 11, 100, True, "3", 3.5, None):
             with self.subTest(invalid=invalid):
                 self.assertIn(field, self.patch(task.pk, rules(invalid), 400))
         self.assertIn(field, self.post(TASKS, github(
@@ -219,14 +219,30 @@ class TaskAPITests(TestCase):
         self.assertEqual(detection.rules["scan_pages"], 2)
         self.assertEqual((detection.generation, detection.initialized_at, detection.first_check_completed),
                          (1, baseline, True))
-        explicit = self.post(TASKS, github(**rules(100)), 201)
-        self.assertEqual(explicit["detections"]["release"]["scan_pages"], 100)
+        explicit = self.post(TASKS, github(**rules(10)), 201)
+        self.assertEqual(explicit["detections"]["release"]["scan_pages"], 10)
 
         schemas = self.client.get("/api/v1/openapi.json").json()["components"]["schemas"]
         for name in ("TaskCreate", "TaskPatch", "Task"):
             schema = schemas[name]["properties"]["detections"]["properties"]["release"]["properties"]["scan_pages"]
-            self.assertEqual((schema["type"], schema["minimum"], schema["maximum"]), ("integer", 1, 100))
+            self.assertEqual((schema["type"], schema["minimum"], schema["maximum"]), ("integer", 1, 10))
             self.assertEqual(schema.get("default"), 3 if name == "TaskCreate" else None)
+
+    def test_github_release_legacy_scan_cap_can_be_read_and_edited(self):
+        created = self.post(TASKS, github(), 201)
+        pk = created["id"]
+        task = MonitorTask.objects.get(pk=pk)
+        task.detections.update(
+            rules={"scan_pages": 100, "include": "v*"}, initialized_at=timezone.now(), first_check_completed=True,
+        )
+        self.assertEqual(self.client.get(f"{TASKS}{pk}/").json()["detections"]["release"]["scan_pages"], 10)
+        self.assertEqual(self.patch(pk, {"detections": {"release": {"include": "v*"}}}, 200)["result"], "unchanged")
+        renamed = self.patch(pk, {"name": "Renamed"}, 200)
+        self.assertEqual(renamed["detections"]["release"]["scan_pages"], 10)
+        self.assertEqual(renamed["detections"]["release"]["include"], "v*")
+        detection = task.detections.get()
+        self.assertEqual((detection.rules["scan_pages"], detection.generation), (10, 1))
+        self.assertTrue(detection.first_check_completed)
 
     def test_release_emphasis_validates_keywords_and_keeps_runtime_on_update(self):
         row = self.post(TASKS, github(enabled=True), 201)

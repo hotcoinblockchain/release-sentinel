@@ -236,7 +236,9 @@ class GitHubClient:
             task, detection, capture_release_summary=capture_release_summary, select_initial_release=select_initial_release,
         )
         try:
-            max_pages = github_release_scan_pages(detection.rules) if releases else settings.GITHUB_MAX_PAGES
+            max_pages = (
+                github_release_scan_pages(detection.rules, allow_legacy=True) if releases else settings.GITHUB_MAX_PAGES
+            )
         except ValueError as exc:
             raise GitHubError("configuration", str(exc)) from None
         if graphql:

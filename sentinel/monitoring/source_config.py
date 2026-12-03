@@ -6,16 +6,18 @@ import httpx
 
 GITLAB_COM_API = "https://gitlab.com/api/v4"
 GITHUB_RELEASE_DEFAULT_SCAN_PAGES = 3
-GITHUB_RELEASE_MAX_SCAN_PAGES = 100
+GITHUB_RELEASE_MAX_SCAN_PAGES = 10
+_GITHUB_RELEASE_PREVIOUS_MAX_SCAN_PAGES = 100
 
 
-def github_release_scan_pages(rules):
+def github_release_scan_pages(rules, *, allow_legacy=False):
     if not isinstance(rules, dict):
         raise ValueError("GitHub Release 规则必须为对象。")
     pages = rules.get("scan_pages", GITHUB_RELEASE_DEFAULT_SCAN_PAGES)
-    if type(pages) is not int or not 1 <= pages <= GITHUB_RELEASE_MAX_SCAN_PAGES:
+    maximum = _GITHUB_RELEASE_PREVIOUS_MAX_SCAN_PAGES if allow_legacy else GITHUB_RELEASE_MAX_SCAN_PAGES
+    if type(pages) is not int or not 1 <= pages <= maximum:
         raise ValueError(f"GitHub Release 的扫描页数须为 1 至 {GITHUB_RELEASE_MAX_SCAN_PAGES} 的整数。")
-    return pages
+    return min(pages, GITHUB_RELEASE_MAX_SCAN_PAGES)
 
 
 def normalize_web_url(value):

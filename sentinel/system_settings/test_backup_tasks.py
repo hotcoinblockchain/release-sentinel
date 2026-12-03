@@ -61,6 +61,19 @@ class TaskBackupTests(TestCase):
         self.assertEqual(restore_task_rows([row], {}, {}), 1)
         self.assertEqual(MonitorTask.objects.get().detections.get().rules, {"scan_pages": 4})
 
+    def test_github_release_scan_pages_restore_normalizes_legacy_caps(self):
+        task = MonitorTask.objects.create(name="Release", owner="team", repo="project")
+        Detection.objects.create(task=task, kind=Detection.Kind.RELEASE, rules={"scan_pages": 100})
+        row, = export_task_rows()
+        self.assertEqual(row["detections"][0]["rules"]["scan_pages"], 10)
+        legacy = deepcopy(row)
+        legacy["detections"][0]["rules"]["scan_pages"] = 100
+        self.assertEqual(restore_task_rows([legacy], {}, {}), 0)
+
+        task.delete()
+        self.assertEqual(restore_task_rows([legacy], {}, {}), 1)
+        self.assertEqual(MonitorTask.objects.get().detections.get().rules, {"scan_pages": 10})
+
     def test_summary_backup_preserves_alias_and_can_restore_a_suspended_provider_link(self):
         provider = LLMProvider.objects.create(name="Summary", alias="summarizer", model="model", enabled=False,
                                               base_url="http://127.0.0.1:8001/v1", encrypted_api_key="not-exported")

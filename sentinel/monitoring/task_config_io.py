@@ -184,7 +184,7 @@ def _export_task(task):
             raise TaskConfigError("选中任务有无效的检测规则值。")
         if task.source == Source.GITHUB and detection.kind == Kind.RELEASE:
             try:
-                selected["scan_pages"] = github_release_scan_pages(selected)
+                selected["scan_pages"] = github_release_scan_pages(selected, allow_legacy=True)
             except ValueError as error:
                 raise TaskConfigError(str(error)) from None
         rules[detection.kind] = selected

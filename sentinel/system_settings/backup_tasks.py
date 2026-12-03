@@ -53,6 +53,15 @@ def _task_queryset():
     )
 
 
+def _normalize_scan_pages(rules):
+    if not isinstance(rules, dict) or "scan_pages" not in rules:
+        return rules
+    try:
+        return {**rules, "scan_pages": github_release_scan_pages(rules, allow_legacy=True)}
+    except ValueError as error:
+        raise BackupError(str(error)) from None
+
+
 @sensitive_variables()
 def _task_row(task):
     fields = {name: getattr(task, name) for name in CONFIG_FIELDS}
@@ -71,7 +80,7 @@ def _task_row(task):
         "proxy": task.proxy.alias if task.proxy_id else None,
         "channels": sorted(channel.alias for channel in task.channels.all()),
         "detections": [
-            {"kind": item.kind, "enabled": item.enabled, "rules": item.rules}
+            {"kind": item.kind, "enabled": item.enabled, "rules": _normalize_scan_pages(item.rules)}
             for item in sorted(task.detections.all(), key=lambda item: item.kind)
         ],
     }
@@ -173,11 +182,6 @@ def _validate_rules(source, kind, enabled, rules):
             normalize_emphasis_keywords(rules["emphasis_keywords"])
         except ValueError as error:
             raise BackupError(str(error)) from None
-    if "scan_pages" in rules:
-        try:
-            github_release_scan_pages(rules)
-        except ValueError as error:
-            raise BackupError(str(error)) from None
     if not enabled:
         return
     if kind == Detection.Kind.COMMIT:
@@ -207,7 +211,7 @@ def _detections(rows, source):
         if not isinstance(kind, str) or kind not in Detection.Kind.values or kind in items or type(enabled) is not bool:
             raise BackupError("任务的检测项类型或启用状态无效或重复。")
         _validate_rules(source, kind, enabled, rules)
-        items[kind] = row
+        items[kind] = {**row, "rules": _normalize_scan_pages(rules)}
     return [items[kind] for kind in sorted(items)]
 
 

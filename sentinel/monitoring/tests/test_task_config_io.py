@@ -159,7 +159,7 @@ class TaskConfigTests(TestCase):
 
     def test_github_release_scan_pages_is_portable_and_rejects_invalid_values(self):
         source = config(label="Default", detections={"release": {}})
-        for invalid in ("4", False, 0, 101):
+        for invalid in ("4", False, 0, 11, 100):
             with self.subTest(invalid=invalid), self.assertRaises(TaskConfigError):
                 invalid_config = config(detections={"release": {"scan_pages": invalid}})
                 prepare_task_configs(json.dumps(invalid_config), MonitorTaskForm)
@@ -169,6 +169,10 @@ class TaskConfigTests(TestCase):
         rows = parse_task_configs(export_task_configs(MonitorTask.objects.all()))
         self.assertEqual({row["name"]: row["detections"]["release"]["scan_pages"] for row in rows},
                          {"Default": 3, "Wide": 7})
+
+        Detection.objects.filter(task__name="Wide").update(rules={"scan_pages": 100})
+        exported, = parse_task_configs(export_task_configs(MonitorTask.objects.filter(name="Wide")))
+        self.assertEqual(exported["detections"]["release"]["scan_pages"], 10)
 
     def test_release_summary_import_validates_alias_and_exports_only_the_reference(self):
         provider = LLMProvider.objects.create(

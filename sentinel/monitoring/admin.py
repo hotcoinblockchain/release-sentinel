@@ -92,6 +92,7 @@ from .source_config import (
     GITHUB_RELEASE_DEFAULT_SCAN_PAGES,
     GITHUB_RELEASE_MAX_SCAN_PAGES,
     GITLAB_COM_API,
+    github_release_scan_pages,
     normalize_gitlab_api_url,
     normalize_gitlab_project,
     normalize_web_url,
@@ -584,7 +585,7 @@ class MonitorTaskForm(forms.ModelForm):
         if release := existing.get(Detection.Kind.RELEASE):
             self.initial.setdefault("include_prereleases", release.rules.get("include_prereleases", False))
             if self.instance.source == MonitorTask.Source.GITHUB and "scan_pages" in release.rules:
-                self.initial.setdefault("github_release_scan_pages", release.rules["scan_pages"])
+                self.initial.setdefault("github_release_scan_pages", github_release_scan_pages(release.rules, allow_legacy=True))
             for option in (*GITHUB_RELEASE_NOTIFICATION_FIELDS, *RELEASE_EMPHASIS_FIELDS):
                 if option in release.rules:
                     self.saved_release_notification_settings[option] = release.rules[option]

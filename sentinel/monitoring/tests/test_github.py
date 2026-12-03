@@ -156,6 +156,22 @@ class GitHubClientTests(TestCase):
             github.scan(self.task, Detection(kind=Detection.Kind.TAG))
         self.assertEqual(len(calls), 4)
 
+    def test_legacy_release_window_stops_before_rest_page_eleven(self):
+        self.release.rules = {"scan_pages": 100}
+        pages = [
+            httpx.Response(
+                200,
+                json=[release(release_id) for release_id in range(page * 100 - 99, page * 100 + 1)],
+                headers={"Link": f'<?per_page=100&page={page + 1}>; rel="next"'},
+            )
+            for page in range(1, 11)
+        ]
+        github, calls = self.make_client(*pages)
+        records = github.scan(self.task, self.release)
+        self.assertEqual(len(records), 1000)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(calls[-1].url.params["page"], "10")
+
     def test_first_full_release_uses_latest_semantics_and_conditional_cache(self):
         latest = release(5, published_at="2026-11-01T00:00:00Z")
         newer = release(8, published_at="2026-11-06T12:00:00Z")
