@@ -185,6 +185,49 @@ class TaskAPITests(TestCase):
         self.assertEqual({key: filtered["detections"]["release"][key] for key in rules}, rules)
         self.assertIsNone(task.detections.get().initialized_at)
 
+    def test_github_release_scan_pages_validates_and_preserves_observations(self):
+        created = self.post(TASKS, github(), 201)
+        self.assertEqual(created["detections"]["release"]["scan_pages"], 3)
+        task = MonitorTask.objects.get(pk=created["id"])
+        detection = task.detections.get()
+        baseline = timezone.now()
+        detection.initialized_at = baseline
+        detection.first_check_completed = True
+        detection.save(update_fields=["initialized_at", "first_check_completed"])
+        task.detections.update(rules={"include_prereleases": False})
+
+        def rules(scan_pages):
+            return {"detections": {"release": {"scan_pages": scan_pages}}}
+
+        field = "detections.release.scan_pages"
+        for invalid in (0, 101, True, "3", 3.5, None):
+            with self.subTest(invalid=invalid):
+                self.assertIn(field, self.patch(task.pk, rules(invalid), 400))
+        self.assertIn(field, self.post(TASKS, github(
+            source="gitlab", target={"gitlab_project": "group/project"}, **rules(2),
+        ), 400))
+
+        self.assertEqual(self.patch(task.pk, rules(3), 200)["result"], "unchanged")
+        updated = self.patch(task.pk, rules(2), 200)
+        self.assertEqual(updated["result"], "updated")
+        self.assertEqual(updated["detections"]["release"]["scan_pages"], 2)
+        self.assertEqual(self.patch(task.pk, rules(2), 200)["result"], "unchanged")
+        self.assertEqual(self.patch(task.pk, {"detections": {"release": {}}}, 200)["result"], "unchanged")
+        renamed = self.patch(task.pk, {"name": "Renamed"}, 200)
+        self.assertEqual(renamed["detections"]["release"]["scan_pages"], 2)
+        detection.refresh_from_db()
+        self.assertEqual(detection.rules["scan_pages"], 2)
+        self.assertEqual((detection.generation, detection.initialized_at, detection.first_check_completed),
+                         (1, baseline, True))
+        explicit = self.post(TASKS, github(**rules(100)), 201)
+        self.assertEqual(explicit["detections"]["release"]["scan_pages"], 100)
+
+        schemas = self.client.get("/api/v1/openapi.json").json()["components"]["schemas"]
+        for name in ("TaskCreate", "TaskPatch", "Task"):
+            schema = schemas[name]["properties"]["detections"]["properties"]["release"]["properties"]["scan_pages"]
+            self.assertEqual((schema["type"], schema["minimum"], schema["maximum"]), ("integer", 1, 100))
+            self.assertEqual(schema.get("default"), 3 if name == "TaskCreate" else None)
+
     def test_release_emphasis_validates_keywords_and_keeps_runtime_on_update(self):
         row = self.post(TASKS, github(enabled=True), 201)
         task = MonitorTask.objects.get(pk=row["id"])

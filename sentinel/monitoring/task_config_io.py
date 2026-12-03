@@ -12,6 +12,7 @@ from .models import CredentialReference, Detection, MonitorTask, WebhookChannel
 from .proxies import proxy_for_alias
 from .registry_config import REGISTRY_SOURCES, normalize_registry_rules
 from .release_emphasis import normalize_emphasis_keywords
+from .source_config import github_release_scan_pages
 
 
 FORMAT_VERSION = 1
@@ -62,6 +63,7 @@ DETECTION_RULES = {
         Kind.COMMIT: COMMIT_RULES,
         Kind.RELEASE: {
             "include_prereleases": ("include_prereleases", bool),
+            "scan_pages": ("github_release_scan_pages", int),
             **RELEASE_RULES,
             **{key: (key, bool) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS},
         },
@@ -180,6 +182,11 @@ def _export_task(task):
         selected = {key: detection.rules[key] for key in allowed_rules if key in detection.rules}
         if any(type(value) is not allowed_rules[key][1] for key, value in selected.items()):
             raise TaskConfigError("选中任务有无效的检测规则值。")
+        if task.source == Source.GITHUB and detection.kind == Kind.RELEASE:
+            try:
+                selected["scan_pages"] = github_release_scan_pages(selected)
+            except ValueError as error:
+                raise TaskConfigError(str(error)) from None
         rules[detection.kind] = selected
     aliases = sorted(channel.alias for channel in task.channels.all())
     if not all(aliases):

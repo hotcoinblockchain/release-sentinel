@@ -123,6 +123,36 @@ class CheckTaskTests(TestCase):
         self.assertEqual(self.task.status, MonitorTask.Status.OK)
         self.assertEqual(self.item(COMMIT).consecutive_failures, 0)
 
+    def test_github_release_page_limit_change_reschedules_and_keeps_observed_releases(self):
+        self.check()
+        baseline = self.item(RELEASE)
+        self.assertTrue(baseline.first_check_completed)
+        self.assertGreater(self.task.next_check_at, timezone.now())
+
+        rules = {**RULES, RELEASE: {**RULES[RELEASE], "scan_pages": 3}}
+        snapshot = self.task.schedule_revision
+        save_task_configuration(self.task, rules)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.schedule_revision, snapshot)
+
+        rules[RELEASE]["scan_pages"] = 1
+        save_task_configuration(self.task, rules)
+        self.task.refresh_from_db()
+        resized = self.item(RELEASE)
+        self.assertEqual(resized.rules["scan_pages"], 1)
+        self.assertEqual(resized.revision, baseline.revision + 1)
+        self.assertEqual(resized.generation, baseline.generation)
+        self.assertEqual(resized.initialized_at, baseline.initialized_at)
+        self.assertEqual(resized.last_value, baseline.last_value)
+        self.assertEqual(self.task.schedule_revision, snapshot + 1)
+        self.assertLessEqual(self.task.next_check_at, timezone.now())
+
+        self.results[RELEASE] = [release(12, "v3")]
+        self.check()
+        self.results[RELEASE] = [release(11, "v2"), release(12, "v3")]
+        self.check()
+        self.assertEqual(list(UpdateEvent.objects.values_list("new_value", flat=True)), ["v3"])
+
     def test_scope_edits_preserve_other_baselines_and_history(self):
         two_checks = {COMMIT: RULES[COMMIT], RELEASE: RULES[RELEASE]}
         save_task_configuration(self.task, two_checks)

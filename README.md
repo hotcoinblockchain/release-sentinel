@@ -186,7 +186,7 @@ release-sentinel init_roles
 
 所有数据源都支持「首次检查通知当前版本」，新建任务默认开启。首次完整成功的正式检查会把符合规则的对象全部纳入基线，每个检测项最多为选中的最新版本、Tag 或当前值建立一条「首次观测」事件。只有已绑定的启用通道会收到通知。批量导入时可关闭此选项，让任务静默建立基线。
 
-- GitHub Release 只监控正式版时优先使用 GitHub Latest。若 Latest 被规则排除，或任务允许预发布，则从符合条件的发布按 `published_at` 选择。GitLab Release 选择已到 `released_at` 且符合条件的最新发布。同一时间使用上游标识确定顺序。
+- GitHub Release 只监控正式版时优先使用扫描范围内符合规则的 GitHub Latest，其余情况在扫描范围内按 `published_at` 选取。GitLab Release 选择已到 `released_at` 且符合条件的最新发布。同一时间使用上游标识确定顺序。
 - GitHub、GitLab 和通用 Git 的 Tag 按完整标签名比较。网页和下载目录的 `all` 按提取出的版本比较，PyPI 按包版本比较。这些模式使用 PEP 440，只从可比较的候选中选出最高版本，例如 `v1.10.0` 高于 `v1.9.0`。
 - Docker Hub「新 Tag」支持带镜像变体后缀的版本 Tag。npm「新版本」按 SemVer 比较，构建元数据不影响优先级。Maven Central 优先使用筛选后可用的上游 `release` 或 `latest`，都不可用时按可比较的版本排序。支持比较常见的 `-Final`、`-GA` 和 `-RELEASE` 后缀。
 - 分支 Commit、网页或目录 `single`／`max`、npm `dist_tag`、Docker Hub 指定 Tag 摘要直接使用各自检测到的当前值。
@@ -242,6 +242,8 @@ Docker PAT 和 npm Token 直接填在对应的任务表单中，使用部署原�
 
 公开仓库可保持「匿名访问」。认证访问时，在「凭据」中新增一条「API Token」凭据，粘贴实际 Token 并保存。回到任务，选择「使用 API Token」和刚保存的凭据。细粒度 Token 应覆盖目标仓库，并具备检测所用 GitHub 接口的读取权限。 [GitHub 细粒度 Token 权限](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
 
+GitHub Release 默认扫描前 3 页，每页最多 100 条。新建或编辑任务时，可将「GitHub Release 最大扫描页数」设为 1 至 100。带 Token 的任务使用 GraphQL 按 Release 创建时间倒序分页，匿名任务按 GitHub REST 的返回顺序分页。筛选在读取页面后执行，适用范围以本轮取到的记录为准。调整页数后，任务继续使用已有的 Release 去重记录。扩大扫描范围时，首次观测到的旧 Release 也可能产生发布事件。 [GitHub GraphQL 排序](https://docs.github.com/en/graphql/reference/releases#releaseorderfield) · [GitHub REST 分页](https://docs.github.com/en/rest/releases/releases#list-releases)
+
 勾选 Release 后，可分别选择「通知中显示 Release 标题」和「通知中显示 Release notes」，默认两项都开启。说明取自列表响应，最多保留前 256 个字符，超长以 `…` 标记。修改这两个选项只影响之后新生成的通知，保留检测基线和已排队的投递。
 
 在「发布告警强调」中勾选「启用强调模式」后，可按标签编辑默认词库，每行填写一个关键词或词组。检测使用完整原文，不区分大小写，最多显示两个命中标签。严重风险使用 🚨 红色，重要更新使用 ⚠️ 橙色，普通发布使用 🔄 蓝色。飞书显示对应卡片标题背景色，Telegram 使用相同的标题标记。关掉 Release Notes 摘录或 AI 摘要仍可使用强调模式。颜色和标签随事件保存，重试及补发沿用该事件的结果。
@@ -250,7 +252,7 @@ Release 的包含和排除规则匹配标签名称，使用区分大小写的 gl
 
 在后台轮换 Token 后，下次检查使用新值和新的请求缓存身份。同一 Token 的仓库访问权限发生变化时，可在任务中把「授权范围版本」从 `v1` 改为 `v2`，以换用新的缓存身份。认证凭据或范围版本调整保留业务基线和历史。
 
-同一个 Worker 内，GitHub 的定时检查、立即检查、连接测试和摘要补取正文共享串行请求入口。Worker 用 GitHub 的 `/user` 识别 Token 所属账号并缓存账号 ID，同一账号的不同 Token 共用主额度的等待时间。匿名请求按已配置的出口 IP 分组。没有填写出口的路由共用一个匿名额度组。无法识别账号的 Token 使用独立的保守分组。二级限流时 GitHub 请求共同等待 `Retry-After` 或退避时间。 [GitHub REST API 限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) · [认证用户接口](https://docs.github.com/en/rest/users/users#get-the-authenticated-user)
+同一个 Worker 内，GitHub 的定时检查、立即检查、连接测试和摘要补取正文共享串行请求入口。Worker 用 GitHub 的 `/user` 识别 Token 所属账号并缓存账号 ID，同一账号的不同 Token 共用对应 API 的主额度等待时间。GraphQL 和 REST 分别计算主额度。匿名请求按已配置的出口 IP 分组。没有填写出口的路由共用一个匿名额度组。无法识别账号的 Token 使用独立的保守分组。二级限流时 GitHub 请求共同等待 `Retry-After` 或退避时间。 [GraphQL 限额](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api) · [GitHub REST API 限额](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
 
 在「监控任务 → 运行状态」或「队列记录」查看限流等待原因和最早执行时间。主额度耗尽后，受影响的检查保留排队状态，额度恢复后继续。Worker 日志记录 HTTP 状态（包括 `200`／`304`）、额度分组、额度剩余量、重置时间和 `Retry-After`，不写入 Token 或发布说明。在可以确认各路由公网出口 IP 时，可使用 `SENTINEL_GITHUB_ANONYMOUS_EGRESS_IPS` 配置 `direct` 和 `proxy:<代理别名>`。共用公网出口的路由填同一个 IP。
 
@@ -491,8 +493,8 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 - Commit 每轮最多记录一次指定分支 HEAD 变化，包含旧 SHA、新 SHA 和可获取的提交说明、链接。两次观测之间的中间提交不在观测范围内。
 - Release 按来源内稳定标识和发布条件识别，多条新发布分别保存，维护分支的发布不受版本号大小影响。GitHub 草稿始终排除，预发布默认排除，可在任务中启用。符合规则的 GitHub 预发布转正式时可记录正式发布事件。
 - Tag 记录新增名称及目标对象 ID，同名标签的目标变化单独记录。包含和排除各接受一个区分大小写的 glob 模式，排除优先。留空可监控所有标签。
-- 各检测项分别保存基线、最近有效观测和错误。取消勾选保留历史和基线，重新勾选同一规则时继续比较。修改某项规则只重建该项基线，切换仓库或来源会重建对应基线。暂停后恢复、改名、调整周期或变更通知绑定保留基线。在「检测项」列表可手动重建所选范围的基线。
-- API 的 Release 和 Tag 按完整列表扫描，每页最多 100 条，每种检测默认最多扫描 100 页。有效空列表可建立空基线。分页失败或到达上限后仍存在下一页时，记录检测错误并保留上一次完整基线。历史以实际完成的观测为准，覆盖新增与上述变化类型。
+- 各检测项分别保存基线、最近有效观测和错误。取消勾选保留历史和基线，重新勾选同一规则时继续比较。修改匹配规则、切换仓库或来源会重建对应基线。暂停后恢复、改名、调整周期、调整 GitHub Release 页数或变更通知绑定保留基线。在「检测项」列表可手动重建所选范围的基线。
+- GitHub Release 读完任务设置的页数或遇到末页时，该轮扫描成功。GitHub Tag 和 GitLab Release、Tag 仍按完整列表扫描，每页最多 100 条，默认最多扫描 100 页。完整列表到达上限时若仍有下一页，或扫描范围内任一页请求失败，检测会记录错误并保留上一次基线。有效空列表可建立空基线。
 - HTTP 来源按请求和页保存上游实际提供的 ETag、Last-Modified、有效解析结果及分页信息。重启后可继续发送条件请求。GitLab 限流按实例延期，其他来源可继续执行。GitHub REST API 固定为 `2026-03-10`。 [API 版本](https://docs.github.com/en/rest/about-the-rest-api/api-versions) · [GitHub 请求最佳实践](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api)
 
 ## 环境设置
@@ -506,7 +508,7 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 | `SENTINEL_SECRET_KEY` | 开发用内置值 | 设置 `SENTINEL_DEBUG=0` 时必填。 |
 | `SENTINEL_ALLOWED_HOSTS` | `127.0.0.1,localhost,[::1]` | 允许的 Django 主机名，以逗号分隔。 |
 | `SENTINEL_CSRF_TRUSTED_ORIGINS` | 空 | HTTPS 在反向代理终止时允许提交表单的浏览器端来源，以逗号分隔。填写带协议的来源，例如 `https://release-sentinel.example.com`，自定义端口也要包含在内。 |
-| `SENTINEL_GITHUB_MAX_PAGES` | `100` | GitHub 每种分页检测的页数上限。 |
+| `SENTINEL_GITHUB_MAX_PAGES` | `100` | GitHub Tag 完整扫描的页数上限。 |
 | `SENTINEL_GITHUB_MIN_REQUEST_INTERVAL` | `1.0` | GitHub 请求的全局最小间隔，单位为秒。 |
 | `SENTINEL_GITHUB_ANONYMOUS_EGRESS_IPS` | `{}` | 匿名出口 IP 的 JSON 配置，例如 `{"direct":"203.0.113.10","proxy:release-egress":"203.0.113.11"}`。省略的路由共用默认匿名额度组。 |
 | `SENTINEL_GITHUB_TIMEOUT` | `10.0` | GitHub 请求的 HTTPX 超时，单位为秒。 |

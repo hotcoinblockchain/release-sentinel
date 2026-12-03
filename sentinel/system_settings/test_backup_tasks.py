@@ -49,6 +49,18 @@ class TaskBackupTests(TestCase):
         self.assertEqual(restored.release_summary_provider, provider)
         self.assertEqual(restored.detections.get().rules, rules)
 
+    def test_github_release_scan_pages_round_trips_and_rejects_invalid_values(self):
+        task = MonitorTask.objects.create(name="Release", owner="team", repo="project")
+        Detection.objects.create(task=task, kind=Detection.Kind.RELEASE, rules={"scan_pages": 4})
+        row, = export_task_rows()
+        task.delete()
+        invalid = deepcopy(row)
+        invalid["detections"][0]["rules"]["scan_pages"] = 101
+        with self.assertRaises(BackupError):
+            restore_task_rows([invalid], {}, {})
+        self.assertEqual(restore_task_rows([row], {}, {}), 1)
+        self.assertEqual(MonitorTask.objects.get().detections.get().rules, {"scan_pages": 4})
+
     def test_summary_backup_preserves_alias_and_can_restore_a_suspended_provider_link(self):
         provider = LLMProvider.objects.create(name="Summary", alias="summarizer", model="model", enabled=False,
                                               base_url="http://127.0.0.1:8001/v1", encrypted_api_key="not-exported")

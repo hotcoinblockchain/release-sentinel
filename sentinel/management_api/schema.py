@@ -5,6 +5,7 @@ from sentinel.monitoring.models import (
     CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, ReleaseSummary, UpdateEvent, WebhookChannel,
 )
 from sentinel.monitoring.release_emphasis import GROUP_LABELS, MAX_KEYWORD_LENGTH, MAX_KEYWORDS_PER_GROUP
+from sentinel.monitoring.source_config import GITHUB_RELEASE_DEFAULT_SCAN_PAGES, GITHUB_RELEASE_MAX_SCAN_PAGES
 from sentinel.monitoring.task_config_io import DETECTION_RULES, TARGET_FIELDS
 from sentinel.system_settings.models import LLMProvider, ProxyServer
 
@@ -49,18 +50,23 @@ def page(items):
     return obj({"count": INTEGER, "next": link, "previous": link, "results": array(items)})
 
 
-def config_schemas():
+def config_schemas(*, create=False):
     targets = {
         key: TEXT
         for keys in TARGET_FIELDS.values() for key in keys if not key.endswith("_env")
     }
     targets["registry_token"] = SECRET
     rules = {}
+    rule_types = {bool: BOOLEAN, int: INTEGER, str: TEXT, dict: DETAIL}
     for kinds in DETECTION_RULES.values():
         for kind, fields in kinds.items():
-            rules.setdefault(str(kind), {}).update({name: BOOLEAN if value[1] is bool else TEXT
-                                                    for name, value in fields.items()})
+            rules.setdefault(str(kind), {}).update({name: rule_types[value[1]] for name, value in fields.items()})
     rules["release"].update(
+        scan_pages={
+            **INTEGER, "minimum": 1, "maximum": GITHUB_RELEASE_MAX_SCAN_PAGES,
+            "description": "仅适用于 GitHub Release。每次检查最多扫描的页数。"
+            f"新建默认 {GITHUB_RELEASE_DEFAULT_SCAN_PAGES} 页，修改现有 Release 检测时省略则保留原值。",
+        },
         emphasis_enabled={**BOOLEAN, "description": "适用于 GitHub 和 GitLab Release。新建默认关闭，更新时省略则保留原值。"},
         emphasis_keywords={
             **obj({
@@ -72,6 +78,8 @@ def config_schemas():
             "省略分组或提交空对象使用默认关键词，分组空数组停用该组。",
         },
     )
+    if create:
+        rules["release"]["scan_pages"]["default"] = GITHUB_RELEASE_DEFAULT_SCAN_PAGES
     detection_properties = {kind: obj(fields) for kind, fields in rules.items()}
     detection_properties["release"]["description"] = "GitHub、GitLab 的 include 和 exclude 按标签名称匹配 glob，排除优先。"
     return {
@@ -203,7 +211,8 @@ def build_schema():
         "errors": DETAIL, "status_code": INTEGER, **receipt,
     }, ("index", "id", "result", "errors"))
     schemas = {
-        "TaskCreate": obj({**config, "notify_on_first_check": {**config["notify_on_first_check"], "default": True}},
+        "TaskCreate": obj({**config_schemas(create=True),
+                           "notify_on_first_check": {**config["notify_on_first_check"], "default": True}},
                           ("name", "source", "target", "detections")),
         "TaskPatch": obj({**config, "config_id": {**UUID, "description": "可提交原 UUID，不可修改。"}}),
         "Task": obj({**config, "id": ID, "runtime": DETAIL,

@@ -157,6 +157,19 @@ class TaskConfigTests(TestCase):
         exported, = parse_task_configs(export_task_configs(MonitorTask.objects.all()))
         self.assertEqual({key: exported["detections"]["release"][key] for key in rules}, rules)
 
+    def test_github_release_scan_pages_is_portable_and_rejects_invalid_values(self):
+        source = config(label="Default", detections={"release": {}})
+        for invalid in ("4", False, 0, 101):
+            with self.subTest(invalid=invalid), self.assertRaises(TaskConfigError):
+                invalid_config = config(detections={"release": {"scan_pages": invalid}})
+                prepare_task_configs(json.dumps(invalid_config), MonitorTaskForm)
+        explicit, = config(label="Wide", detections={"release": {"scan_pages": 7}})["tasks"]
+        source["tasks"].append(explicit)
+        self.assertEqual(apply_task_configs(json.dumps(source), MonitorTaskForm), 2)
+        rows = parse_task_configs(export_task_configs(MonitorTask.objects.all()))
+        self.assertEqual({row["name"]: row["detections"]["release"]["scan_pages"] for row in rows},
+                         {"Default": 3, "Wide": 7})
+
     def test_release_summary_import_validates_alias_and_exports_only_the_reference(self):
         provider = LLMProvider.objects.create(
             name="Summary", alias="local-llm", base_url="http://127.0.0.1:8001/v1", model="local-model",

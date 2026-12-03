@@ -7,6 +7,7 @@ from rest_framework.exceptions import ValidationError
 from sentinel.monitoring.admin import MonitorTaskForm, RELEASE_NOTIFICATION_MARKER
 from sentinel.monitoring.configuration import GITHUB_RELEASE_NOTIFICATION_FIELDS, detection_scope
 from sentinel.monitoring.models import MonitorTask, WebhookChannel
+from sentinel.monitoring.source_config import github_release_scan_pages
 from sentinel.monitoring.task_config_io import (
     CREDENTIAL_FIELDS,
     DETECTION_RULES,
@@ -276,6 +277,7 @@ def effective_task(task, rules, channels):
         release_rules = rules["release"]
         if task.source == MonitorTask.Source.GITHUB:
             scopes["release"].update({key: release_rules.get(key, True) for key in GITHUB_RELEASE_NOTIFICATION_FIELDS})
+            scopes["release"]["scan_pages"] = github_release_scan_pages(release_rules)
         scopes["release"].update(
             emphasis_enabled=release_rules.get("emphasis_enabled", False),
             emphasis_keywords=release_rules.get("emphasis_keywords", {}),

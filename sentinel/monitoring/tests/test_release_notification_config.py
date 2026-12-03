@@ -20,7 +20,7 @@ class ReleaseNotificationConfigTests(TestCase):
         detection = Detection.objects.get()
         self.assertEqual(detection.rules, rules)
         self.assertEqual(parse_task_configs(export_task_configs(MonitorTask.objects.all()))[0]["detections"],
-                         {"release": rules})
+                         {"release": {**rules, "scan_pages": 3}})
 
         rows = export_task_rows()
         MonitorTask.objects.all().delete()

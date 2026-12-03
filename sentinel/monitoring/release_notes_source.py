@@ -62,36 +62,47 @@ def _cached_emphasis(value):
     return {"severity": value["severity"], "labels": value["labels"]}
 
 
-def fetch_with_release_notes(url, cache_identity, *, parse, body_field, max_chars=None, emphasis=None, **options):
-    classify = None
-    if emphasis is not None:
-        keyword_identity, classify = emphasis
-        cache_identity = [*cache_identity, "release-emphasis-v1", keyword_identity]
+def process_release_notes(payload, records, *, body_field, max_chars=None, emphasis=None, cached=False):
+    classify = emphasis[1] if emphasis is not None else None
     summary_inputs = {}
+    if classify is None and (max_chars is None or cached):
+        return summary_inputs
+    for raw, record in zip(payload, records):
+        if record.get("draft"):
+            continue
+        value = raw.get(body_field)
+        if max_chars is not None and not cached and body_field in raw and (isinstance(value, str) or value is None):
+            summary_inputs[record["id"]] = _summary_body(value, max_chars)
+        if classify is not None:
+            if cached:
+                record["release_emphasis"] = _cached_emphasis(raw.get("release_emphasis"))
+            else:
+                if value is not None and not isinstance(value, str):
+                    raise ValueError("Invalid release body")
+                record["release_emphasis"] = classify(value or "")
+    return summary_inputs
 
-    def parse_page(payload, *, cached):
-        parsed = parse(payload, cached=cached)
-        if classify is None and (max_chars is None or cached):
-            return parsed
-        for raw, record in zip(payload, parsed):
-            if record.get("draft"):
-                continue
-            value = raw.get(body_field)
-            if max_chars is not None and not cached and body_field in raw and (isinstance(value, str) or value is None):
-                summary_inputs[record["id"]] = _summary_body(value, max_chars)
-            if classify is not None:
-                if cached:
-                    record["release_emphasis"] = _cached_emphasis(raw.get("release_emphasis"))
-                else:
-                    if value is not None and not isinstance(value, str):
-                        raise ValueError("Invalid release body")
-                    record["release_emphasis"] = classify(value or "")
-        return parsed
 
-    records, next_url = fetch_cached(url, cache_key(cache_identity), parse=parse_page, **options)
-    # The page cache holds the excerpt and optional emphasis result. Summary input is transient.
+def attach_summary_inputs(records, summary_inputs):
     if summary_inputs:
         for record in records:
             if record["id"] in summary_inputs:
                 record["_summary_body"], record["_summary_body_truncated"] = summary_inputs[record["id"]]
+
+
+def fetch_with_release_notes(url, cache_identity, *, parse, body_field, max_chars=None, emphasis=None, **options):
+    if emphasis is not None:
+        cache_identity = [*cache_identity, "release-emphasis-v1", emphasis[0]]
+    summary_inputs = {}
+
+    def parse_page(payload, *, cached):
+        parsed = parse(payload, cached=cached)
+        summary_inputs.update(process_release_notes(
+            payload, parsed, body_field=body_field, max_chars=max_chars, emphasis=emphasis, cached=cached,
+        ))
+        return parsed
+
+    records, next_url = fetch_cached(url, cache_key(cache_identity), parse=parse_page, **options)
+    # The page cache holds the excerpt and optional emphasis result. Summary input is transient.
+    attach_summary_inputs(records, summary_inputs)
     return records, next_url

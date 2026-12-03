@@ -1,4 +1,5 @@
 import logging
+from collections import defaultdict
 from datetime import timedelta
 from hashlib import sha256
 
@@ -8,7 +9,7 @@ from django.utils import timezone
 
 from .credentials import resolve_environment
 from .http_utils import retry_after_at, unix_timestamp
-from .models import CredentialReference, GitHubRateLimit, GitHubThrottle, GitHubTokenAccount, MonitorTask
+from .models import CredentialReference, Detection, GitHubRateLimit, GitHubThrottle, GitHubTokenAccount, MonitorTask
 from .source_errors import SourceError
 
 
@@ -41,6 +42,10 @@ def anonymous_scope(task):
 
 def _account_scope(account_id):
     return UNRESOLVED_AUTH if account_id is None else f"account:{account_id}"
+
+
+def graphql_scope(primary_scope):
+    return f"graphql:{primary_scope}"
 
 
 def known_token_scope(fingerprint):
@@ -84,7 +89,7 @@ def request_rate_deferral(primary_scope, now):
     return _deferral(_active_limits(now, (primary_scope,)), primary_scope)
 
 
-def github_rate_deferrals(tasks, now=None):
+def github_rate_deferrals(tasks, now=None, *, rest_only=False):
     limits = _active_limits(now if now is not None else timezone.now())
     if not limits:
         return {}
@@ -108,8 +113,22 @@ def github_rate_deferrals(tasks, now=None):
 
     if authenticated:
         accounts = dict(GitHubTokenAccount.objects.filter(pk__in=set(authenticated.values())).values_list("pk", "account_id"))
+        active = defaultdict(set)
+        if not rest_only:
+            for task_id, kind in Detection.objects.filter(
+                task_id__in=authenticated, enabled=True,
+            ).values_list("task_id", "kind"):
+                active[task_id].add(kind)
         for task_id, fingerprint in authenticated.items():
-            delay = _deferral(limits, _account_scope(accounts.get(fingerprint)))
+            scope = _account_scope(accounts.get(fingerprint))
+            kinds = active[task_id]
+            scopes = []
+            if Detection.Kind.RELEASE in kinds:
+                scopes.append(graphql_scope(scope))
+            if kinds != {Detection.Kind.RELEASE} or fingerprint not in accounts:
+                scopes.append(scope)
+            delays = (_deferral(limits, required_scope) for required_scope in scopes)
+            delay = max((value for value in delays if value is not None), key=lambda value: value.retry_at, default=None)
             if delay is not None:
                 affected[task_id] = delay
     return affected
@@ -142,18 +161,24 @@ def _record_cooldown(scope, now, requested_until=None):
     return requested_until
 
 
-def github_response_limit(response, primary_scope, *, now, operation, conditional):
+def github_response_limit(response, primary_scope, *, now, operation, conditional, graphql_errors=()):
     status = response.status_code
     headers = response.headers
     remaining = _header_count(headers.get("X-RateLimit-Remaining"))
     reset = unix_timestamp(headers.get("X-RateLimit-Reset"))
     retry_header = headers.get("Retry-After")
     retry = retry_after_at(retry_header, now)
-    message = response.text[:4096].lower() if status in (403, 429) else ""
+    message = response.text[:4096].lower() if status in (403, 429) else " ".join(
+        value[:4096].lower() for error in graphql_errors if isinstance(value := error.get("message"), str)
+    )
     secondary_reported = any(marker in message for marker in ("secondary rate limit", "abuse detection"))
+    graphql_limited = bool(graphql_errors) and (
+        remaining == 0 or retry is not None or "rate limit" in message or secondary_reported
+        or any(error.get("type") == "RATE_LIMITED" for error in graphql_errors)
+    )
     limited = status == 429 or (
         status == 403 and (remaining == 0 or retry is not None or "rate limit" in message or secondary_reported)
-    )
+    ) or graphql_limited
     primary = remaining == 0 and (limited or status in (200, 304))
     secondary = limited and (not primary or secondary_reported)
     waits = {}

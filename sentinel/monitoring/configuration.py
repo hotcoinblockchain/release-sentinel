@@ -8,6 +8,7 @@ from django.utils import timezone
 from .delivery import cancel_deliveries
 from .models import CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, UpdateEvent, WebhookChannel
 from .registry_config import DEFAULT_NPM_REGISTRY, REGISTRY_SOURCES, REGISTRY_TARGET_FIELDS, normalize_registry_rules
+from .source_config import github_release_scan_pages
 from .task_queue import CHECK, CONNECTION_TEST, active_task_queue, enqueue_tasks, sync_paused_check
 
 
@@ -120,11 +121,14 @@ def detection_scope(source, kind, rules):
     if kind == Detection.Kind.TAG:
         return {"include": "", "exclude": "", **rules}
     if kind == Detection.Kind.RELEASE and source in MonitorTask.RELEASE_SOURCES:
-        defaults = {"include_prereleases": False} if source == MonitorTask.Source.GITHUB else {}
-        display_fields = (*GITHUB_RELEASE_NOTIFICATION_FIELDS, *RELEASE_EMPHASIS_FIELDS)
+        defaults = {}
+        fields_without_baseline_effect = {*GITHUB_RELEASE_NOTIFICATION_FIELDS, *RELEASE_EMPHASIS_FIELDS}
+        if source == MonitorTask.Source.GITHUB:
+            defaults["include_prereleases"] = False
+            fields_without_baseline_effect.add("scan_pages")
         return {
             **defaults, "include": "", "exclude": "",
-            **{key: value for key, value in rules.items() if key not in display_fields},
+            **{key: value for key, value in rules.items() if key not in fields_without_baseline_effect},
         }
     return rules
 
@@ -137,6 +141,8 @@ def save_task_configuration(task, rules):
         raise ValueError("仓库任务应使用对应的 Commit、Release 或 Tag 检测项。")
     if task.source == MonitorTask.Source.GIT and Detection.Kind.RELEASE in rules:
         raise ValueError("通用 Git 仅支持 Commit 和 Tag 检测。")
+    if task.source == MonitorTask.Source.GITHUB and Detection.Kind.RELEASE in rules:
+        github_release_scan_pages(rules[Detection.Kind.RELEASE])
     if task.is_registry_source:
         rules = {Detection.Kind.VERSION: normalize_registry_rules(task.source, rules[Detection.Kind.VERSION])}
     if task.pk is None:
@@ -180,6 +186,11 @@ def save_task_configuration(task, rules):
         scope_changed = rule_changed and (
             detection_scope(current.source, kind, item.rules) != detection_scope(task.source, kind, new_rules)
         )
+        page_limit_changed = (
+            rule_changed and not source_changed and kind == Detection.Kind.RELEASE
+            and task.source == MonitorTask.Source.GITHUB
+            and github_release_scan_pages(item.rules) != github_release_scan_pages(new_rules)
+        )
         if rule_changed and not scope_changed and not source_changed and not (
             task.source in MonitorTask.RELEASE_SOURCES and kind == Detection.Kind.RELEASE
         ):
@@ -187,7 +198,7 @@ def save_task_configuration(task, rules):
             new_rules, rule_changed = item.rules, False
         reset = source_changed or scope_changed
         toggle = item.enabled != enabled
-        if not (reset or auth_changed or proxy_changed or eligibility_changed or toggle or alert_change):
+        if not (reset or page_limit_changed or auth_changed or proxy_changed or eligibility_changed or toggle or alert_change):
             if rule_changed:
                 item.rules = new_rules
                 item.save(update_fields=["rules"])
@@ -207,7 +218,7 @@ def save_task_configuration(task, rules):
             canceled_ids.append(item.pk)
         item.save(update_fields=fields)
         reschedule = True
-        connection_changed = connection_changed or toggle or (
+        connection_changed = connection_changed or page_limit_changed or toggle or (
             rule_changed and kind in (Detection.Kind.COMMIT, Detection.Kind.VERSION)
         )
 

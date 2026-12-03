@@ -88,7 +88,14 @@ from .registry_config import (
     normalize_registry_token,
 )
 from .release_emphasis import DEFAULT_KEYWORDS, GROUP_LABELS, normalize_emphasis_keywords
-from .source_config import GITLAB_COM_API, normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url
+from .source_config import (
+    GITHUB_RELEASE_DEFAULT_SCAN_PAGES,
+    GITHUB_RELEASE_MAX_SCAN_PAGES,
+    GITLAB_COM_API,
+    normalize_gitlab_api_url,
+    normalize_gitlab_project,
+    normalize_web_url,
+)
 from .source_errors import SourceError
 from .task_config_admin import TaskConfigAdminMixin
 from .web_versions import MAX_PATTERN_LENGTH, validate_version_rules
@@ -125,7 +132,7 @@ TASK_FIELDSETS = (
         "maven_group", "registry_target", "registry_url", "registry_auth", "registry_username", "registry_token",
     )}),
     ("检测规则", {"fields": (
-        "checks", "commit_branch", "include_prereleases", *GITHUB_RELEASE_NOTIFICATION_FIELDS,
+        "checks", "commit_branch", "github_release_scan_pages", "include_prereleases", *GITHUB_RELEASE_NOTIFICATION_FIELDS,
         "release_include", "release_exclude", "tag_include", "tag_exclude",
         "entry_type", "version_pattern", "entry_include", "entry_exclude", "version_strategy", "version_strip_v",
         "version_include", "version_exclude", "registry_mode", "registry_tag", "registry_include", "registry_exclude",
@@ -151,8 +158,8 @@ TASK_FIELD_CONDITIONS = {
     "ssh_key_credential": (("git", "ssh_key"),),
     "checks": tuple((source,) for source in REPOSITORY_SOURCES),
     "commit_branch": (("commit",),),
-    "include_prereleases": (("github", "release"),),
-    **dict.fromkeys(GITHUB_RELEASE_NOTIFICATION_FIELDS, (("github", "release"),)),
+    **dict.fromkeys(("github_release_scan_pages", "include_prereleases", *GITHUB_RELEASE_NOTIFICATION_FIELDS),
+                   (("github", "release"),)),
     **dict.fromkeys(("release_include", "release_exclude"), RELEASE_SOURCE_GROUPS),
     "tag_include": (("tag",),),
     "tag_exclude": (("tag",),),
@@ -313,6 +320,11 @@ class MonitorTaskForm(forms.ModelForm):
     commit_branch = forms.CharField(
         label="Commit 分支", max_length=255, required=False, strip=False,
         help_text="启用 Commit 时请填写分支名，例如 release/1.x。修改分支后，Commit 将建立新基线。",
+    )
+    github_release_scan_pages = forms.IntegerField(
+        label="GitHub Release 最大扫描页数", required=False, initial=GITHUB_RELEASE_DEFAULT_SCAN_PAGES,
+        min_value=1, max_value=GITHUB_RELEASE_MAX_SCAN_PAGES, widget=unfold_widgets.UnfoldAdminIntegerFieldWidget,
+        help_text=f"每次从第一页开始扫描，每页最多 100 条。留空使用默认 {GITHUB_RELEASE_DEFAULT_SCAN_PAGES} 页。",
     )
     include_prereleases = forms.BooleanField(label="GitHub 包含预发布", required=False)
     notify_release_title = forms.BooleanField(label="通知中显示 Release 标题", required=False, initial=True)
@@ -571,6 +583,8 @@ class MonitorTaskForm(forms.ModelForm):
             self.initial.setdefault("commit_branch", commit.rules.get("branch", ""))
         if release := existing.get(Detection.Kind.RELEASE):
             self.initial.setdefault("include_prereleases", release.rules.get("include_prereleases", False))
+            if self.instance.source == MonitorTask.Source.GITHUB and "scan_pages" in release.rules:
+                self.initial.setdefault("github_release_scan_pages", release.rules["scan_pages"])
             for option in (*GITHUB_RELEASE_NOTIFICATION_FIELDS, *RELEASE_EMPHASIS_FIELDS):
                 if option in release.rules:
                     self.saved_release_notification_settings[option] = release.rules[option]
@@ -921,6 +935,11 @@ class MonitorTaskForm(forms.ModelForm):
             options = RELEASE_EMPHASIS_FIELDS
             if github:
                 release_rules["include_prereleases"] = cleaned["include_prereleases"]
+                scan_pages = cleaned.get("github_release_scan_pages")
+                if self.add_prefix("github_release_scan_pages") not in self.data:
+                    scan_pages = self.initial.get("github_release_scan_pages")
+                if scan_pages not in (None, GITHUB_RELEASE_DEFAULT_SCAN_PAGES):
+                    release_rules["scan_pages"] = scan_pages
                 options = (*options, *GITHUB_RELEASE_NOTIFICATION_FIELDS)
             release_rules.update({name: self.saved_release_notification_settings[name] for name in options
                                   if name in self.saved_release_notification_settings})

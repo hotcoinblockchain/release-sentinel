@@ -1,3 +1,4 @@
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -11,7 +12,7 @@ from django.utils import timezone
 from sentinel.system_settings.models import ProxyServer
 
 from ..github import ACCEPT, API_VERSION, GitHubClient, GitHubError
-from ..github_rate_limits import SECONDARY, UNRESOLVED_AUTH, github_rate_deferral
+from ..github_rate_limits import SECONDARY, UNRESOLVED_AUTH, github_rate_deferral, github_rate_deferrals
 from ..http_cache import cache_key
 from ..models import Detection, GitHubRateLimit, GitHubTokenAccount, MonitorTask, RequestCache
 from ..sources import SourceClient
@@ -27,6 +28,19 @@ def commit(sha):
 
 def release(release_id, **overrides):
     return {"id": release_id, "tag_name": f"v{release_id}", "draft": False, "prerelease": False, **overrides}
+
+
+def graphql_release(release_id, **overrides):
+    return {
+        "databaseId": release_id, "tagName": f"v{release_id}", "isDraft": False, "isPrerelease": False,
+        "isLatest": False, "publishedAt": "2026-11-06T11:00:00Z", **overrides,
+    }
+
+
+def graphql_page(nodes, next_cursor=None, *, headers=None):
+    return httpx.Response(200, headers=headers, json={"data": {"repository": {"releases": {
+        "nodes": nodes, "pageInfo": {"hasNextPage": bool(next_cursor), "endCursor": next_cursor},
+    }}}})
 
 
 @override_settings(GITHUB_MIN_REQUEST_INTERVAL=0, GITHUB_MAX_PAGES=10)
@@ -125,10 +139,22 @@ class GitHubClientTests(TestCase):
         self.assertEqual(str(calls[5].url), url)
         self.assertEqual(calls[4].headers["If-None-Match"], '"first"')
         self.assertEqual(calls[5].headers["If-None-Match"], '"second"')
-        with override_settings(GITHUB_MAX_PAGES=1):
-            with self.assertRaisesMessage(GitHubError, "more than 1 pages"):
-                github.scan(self.task, self.release)
+        self.release.rules = {"scan_pages": 1}
+        self.assertEqual([item["id"] for item in github.scan(self.task, self.release)], [5])
         self.assertEqual(len(calls), 7)
+
+    @override_settings(GITHUB_MAX_PAGES=1)
+    def test_default_release_window_is_three_pages_but_tag_guard_is_global(self):
+        github, calls = self.make_client(*(
+            httpx.Response(200, json=[release(page)], headers={"Link": f'<?per_page=100&page={page + 1}>; rel="next"'})
+            for page in range(1, 4)
+        ), httpx.Response(200, json=[{"name": "v1", "commit": {"sha": "a"}}], headers={
+            "Link": '<?per_page=100&page=2>; rel="next"',
+        }))
+        self.assertEqual([record["id"] for record in github.scan(self.task, self.release)], [1, 2, 3])
+        with self.assertRaisesMessage(GitHubError, "more than 1 pages"):
+            github.scan(self.task, Detection(kind=Detection.Kind.TAG))
+        self.assertEqual(len(calls), 4)
 
     def test_first_full_release_uses_latest_semantics_and_conditional_cache(self):
         latest = release(5, published_at="2026-11-01T00:00:00Z")
@@ -146,14 +172,12 @@ class GitHubClientTests(TestCase):
             httpx.Response(304),
             httpx.Response(304),
         )
-        self.task.token_env = "RS_TEST_FIRST_RELEASE_TOKEN"
-        with patch.dict(os.environ, {self.task.token_env: "test-token"}):
-            preview = github.scan(self.task, self.release)
-            first = github.scan(self.task, self.release, select_initial_release=True)
-            restarted = GitHubClient(github.client)
-            retried = restarted.scan(self.task, self.release, select_initial_release=True)
-            self.release.first_check_completed = True
-            later = restarted.scan(self.task, self.release, select_initial_release=True)
+        preview = github.scan(self.task, self.release)
+        first = github.scan(self.task, self.release, select_initial_release=True)
+        restarted = GitHubClient(github.client)
+        retried = restarted.scan(self.task, self.release, select_initial_release=True)
+        self.release.first_check_completed = True
+        later = restarted.scan(self.task, self.release, select_initial_release=True)
 
         self.assertEqual([record["id"] for record in first], [8, 5])
         self.assertEqual(first.initial_release_id, 5)
@@ -163,12 +187,94 @@ class GitHubClientTests(TestCase):
         self.assertEqual(len(calls), 10)
         latest_calls = [call for call in calls if call.url.path.endswith("/latest")]
         self.assertEqual(latest_calls, [calls[4], calls[7]])
-        self.assertEqual(latest_calls[0].headers["Authorization"], "Bearer test-token")
+        self.assertNotIn("Authorization", latest_calls[0].headers)
         self.assertEqual(latest_calls[0].headers["Accept"], ACCEPT)
         self.assertEqual(latest_calls[0].headers["X-GitHub-Api-Version"], API_VERSION)
         self.assertEqual(latest_calls[1].headers["If-None-Match"], '"latest"')
         self.assertEqual(calls[2].headers["If-None-Match"], '"first"')
         self.assertEqual(calls[3].headers["If-None-Match"], '"second"')
+
+    def test_first_release_uses_in_window_match_when_rest_latest_is_outside(self):
+        candidate = release(5, published_at="2026-11-01T00:00:00Z")
+        github, calls = self.make_client(
+            httpx.Response(200, json=[candidate], headers={"Link": '<?per_page=100&page=2>; rel="next"'}),
+            httpx.Response(200, json=release(1)),
+        )
+        self.release.rules = {"scan_pages": 1}
+        result = github.scan(self.task, self.release, select_initial_release=True)
+        self.assertEqual(result.initial_release_id, 5)
+        self.assertEqual([call.url.path for call in calls], ["/repos/team/project/releases", "/repos/team/project/releases/latest"])
+
+    @patch.dict(os.environ, {"RS_TEST_GRAPHQL_TOKEN": "test-token"})
+    def test_graphql_lists_release_ids_in_creation_order_up_to_requested_page_limit(self):
+        from sentinel.system_settings.models import LLMProvider
+
+        self.task.token_env = "RS_TEST_GRAPHQL_TOKEN"
+        self.task.release_summary_enabled = True
+        self.task.release_summary_provider = LLMProvider(pk=1, max_input_chars=350)
+        self.release.rules = {"scan_pages": 2, "emphasis_enabled": True}
+        notes = "a" * 500
+        github, calls = self.make_client(
+            graphql_page([graphql_release(8, description=notes)], "first-cursor"),
+            graphql_page([graphql_release(5, isLatest=True, description=None)], "unused"),
+        )
+        result = github.scan(self.task, self.release, capture_release_summary=True, select_initial_release=True)
+        self.assertEqual([record["id"] for record in result], [8, 5])
+        self.assertEqual(result.initial_release_id, 5)
+        self.assertEqual(result[0]["release_notes"], "a" * 256 + "…")
+        self.assertEqual(result[0]["_summary_body"], "a" * 350)
+        self.assertTrue(result[0]["_summary_body_truncated"])
+        self.assertIn("release_emphasis", result[0])
+        self.assertFalse(RequestCache.objects.exists())
+        self.assertEqual(len(calls), 2)
+        for call, cursor in zip(calls, (None, "first-cursor")):
+            self.assertEqual(call.method, "POST")
+            self.assertEqual(str(call.url), "https://api.github.com/graphql")
+            self.assertEqual(call.headers["Authorization"], "Bearer test-token")
+            request = json.loads(call.content)
+            self.assertIn("orderBy: {field: CREATED_AT, direction: DESC}", request["query"])
+            self.assertEqual(request["variables"], {"owner": "team", "repo": "project", "first": 100, "after": cursor})
+
+    @patch.dict(os.environ, {"RS_TEST_GRAPHQL_TOKEN": "test-token"})
+    def test_graphql_rejects_errors_duplicates_and_repeated_cursors(self):
+        self.task.token_env = "RS_TEST_GRAPHQL_TOKEN"
+        for response, category in (
+            (graphql_page([graphql_release(5)]), "pagination"),
+            (graphql_page([graphql_release(6)], "first-cursor"), "pagination"),
+            (httpx.Response(200, json={"data": {}, "errors": [{"type": "FORBIDDEN", "message": "external"}]}), "authorization"),
+        ):
+            with self.subTest(category=category, response=response):
+                github, calls = self.make_client(graphql_page([graphql_release(5)], "first-cursor"), response)
+                with self.assertRaises(GitHubError) as raised:
+                    github.scan(self.task, self.release)
+                self.assertEqual(raised.exception.category, category)
+                self.assertNotIn("external", str(raised.exception))
+                self.assertEqual(len(calls), 2)
+
+    @patch.dict(os.environ, {"RS_TEST_GRAPHQL_TOKEN": "test-token"})
+    def test_graphql_primary_limit_defers_releases_without_blocking_rest(self):
+        now = datetime(2026, 11, 25, 7, tzinfo=UTC)
+        reset = now + timedelta(minutes=5)
+        self.task.token_env = "RS_TEST_GRAPHQL_TOKEN"
+        self.task.save()
+        self.release.task = self.task
+        self.release.save()
+        github, calls = self.make_client(
+            httpx.Response(200, json={"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]},
+                           headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(reset.timestamp()))}),
+            httpx.Response(200, json=commit("a")), now=lambda: now,
+        )
+        with self.assertRaises(GitHubError) as raised:
+            github.scan(self.task, self.release)
+        self.assertEqual(raised.exception.retry_at, reset)
+        self.assertTrue(raised.exception.skipped)
+        self.assertEqual(GitHubRateLimit.objects.get().pk, "graphql:account:41")
+        self.assertEqual(github_rate_deferral(self.task, now).retry_at, reset)
+        self.assertEqual(github_rate_deferrals([self.task], now, rest_only=True), {})
+        self.assertEqual(github.scan(self.task, self.commit)["sha"], "a")
+        with self.assertRaises(GitHubError):
+            github.scan(self.task, self.release)
+        self.assertEqual(len(calls), 2)
 
     def test_first_release_with_prereleases_ranks_publication_time_and_id(self):
         github, calls = self.make_client(httpx.Response(200, json=[

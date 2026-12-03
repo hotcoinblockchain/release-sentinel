@@ -20,7 +20,9 @@ from sentinel.monitoring.registry_config import (
     normalize_registry_token,
 )
 from sentinel.monitoring.release_emphasis import normalize_emphasis_keywords
-from sentinel.monitoring.source_config import normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url
+from sentinel.monitoring.source_config import (
+    github_release_scan_pages, normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url,
+)
 from sentinel.monitoring.task_config_io import (
     DETECTION_RULES, ReleaseSummaryConfigError, release_summary_fields, release_summary_settings,
 )
@@ -169,6 +171,11 @@ def _validate_rules(source, kind, enabled, rules):
     if "emphasis_keywords" in rules:
         try:
             normalize_emphasis_keywords(rules["emphasis_keywords"])
+        except ValueError as error:
+            raise BackupError(str(error)) from None
+    if "scan_pages" in rules:
+        try:
+            github_release_scan_pages(rules)
         except ValueError as error:
             raise BackupError(str(error)) from None
     if not enabled:

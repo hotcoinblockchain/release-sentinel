@@ -94,7 +94,7 @@ def _claim_summary():
         summary.event.detection.task_id: summary.event.detection.task for summary in summaries
         if summary.input_body is None and summary.event.source == MonitorTask.Source.GITHUB
     }
-    waits = github_rate_deferrals(tasks_needing_body.values(), now) if tasks_needing_body else {}
+    waits = github_rate_deferrals(tasks_needing_body.values(), now, rest_only=True) if tasks_needing_body else {}
     for summary in summaries:
         task = summary.event.detection.task
         queryset = ReleaseSummary.objects.filter(pk=summary.pk)
