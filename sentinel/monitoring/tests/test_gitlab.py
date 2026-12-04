@@ -93,7 +93,9 @@ class GitLabClientTests(TestCase):
     def test_releases_follow_headers_cache_304_and_never_synthesize_validator(self):
         gitlab, requests = self.make_client(
             httpx.Response(200, json=[release("v2", upcoming=True)], headers={
-                "ETag": '"one"', "Link": f'<{RELEASES}?page=2&per_page=100>; rel="next"',
+                "ETag": '"one"',
+                "Link": (f'<{RELEASES}?id=group%2Fsubgroup%2Fproject&order_by=released_at&'
+                         'page=2&per_page=100&sort=desc>; rel="next"'),
             }),
             httpx.Response(200, json=[release("maintenance")], headers={"X-Next-Page": ""}),
         )

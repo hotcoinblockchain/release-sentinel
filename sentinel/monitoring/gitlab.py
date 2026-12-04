@@ -1,7 +1,7 @@
 import time
 from datetime import timedelta
 from functools import partial
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from django.conf import settings
@@ -106,13 +106,19 @@ def _validate_next(current, target):
         or following.path != current.path
     ):
         raise SourceError("pagination", "GitLab pagination link has an unexpected origin or endpoint")
+    parameters = following.params.multi_items()
+    if current.path.endswith("/releases"):
+        project = current.raw_path.partition(b"?")[0].split(b"/")[-2].decode("ascii")
+        defaults = {"id": unquote(project), "order_by": "released_at", "sort": "desc"}
+        # GitLab echoes the project and default sort in Release pagination links.
+        parameters = [(name, value) for name, value in parameters if defaults.get(name) != value]
     if (
         _page_number(following.params.get("page")) != _page_number(current.params.get("page", "1")) + 1
         or following.params.get("per_page") != current.params.get("per_page")
-        or len(following.params.multi_items()) != 2
+        or len(parameters) != 2
     ):
         raise SourceError("pagination", "GitLab pagination link does not advance to the next page")
-    return str(following)
+    return str(current.copy_with(params=parameters))
 
 
 def _response_next(response, url, payload):
