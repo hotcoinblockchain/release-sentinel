@@ -137,10 +137,10 @@ class LLMProvider(models.Model):
         ProxyServer, verbose_name="代理", on_delete=models.PROTECT, related_name="llm_providers", null=True, blank=True,
     )
     timeout_seconds = models.PositiveSmallIntegerField(
-        "请求超时（秒）", default=20, validators=[MinValueValidator(1), MaxValueValidator(120)],
+        "请求超时（秒）", default=45, validators=[MinValueValidator(1), MaxValueValidator(120)],
     )
     wait_seconds = models.PositiveSmallIntegerField(
-        "通知等待摘要上限（秒）", default=30, validators=[MinValueValidator(1), MaxValueValidator(300)],
+        "通知等待摘要上限（秒）", default=75, validators=[MinValueValidator(1), MaxValueValidator(300)],
     )
     max_input_chars = models.PositiveIntegerField(
         "正文输入上限（字符）", default=20000, validators=[MinValueValidator(256), MaxValueValidator(200000)],

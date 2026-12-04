@@ -50,7 +50,7 @@ class ModelDiscoveryTransportTests(SimpleTestCase):
                     self.assertEqual(result.models, ("Model-A", "model-z", "vendor:latest"))
             self.assertFalse(transport.call_args.kwargs["follow_redirects"])
             self.assertFalse(transport.call_args.kwargs["trust_env"])
-            self.assertEqual(transport.call_args.kwargs["timeout"], 20)
+            self.assertEqual(transport.call_args.kwargs["timeout"], 45)
         self.assertEqual(len(requests), 3)
 
     def test_discovers_large_catalog_with_model_metadata(self):

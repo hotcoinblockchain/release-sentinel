@@ -45,6 +45,30 @@ class NotificationPresentationTests(SimpleTestCase):
                 self.assertEqual(result.error, "")
         return bodies
 
+    @override_settings(SYSTEM_TIME_ZONE=ZoneInfo("Asia/Singapore"))
+    def test_release_notifications_show_publication_time_and_discovery_time(self):
+        cases = (
+            ({"event_type": "release_published"}, "2026-12-04T03:11:17Z"),
+            ({"event_type": "release_prereleased", "source": "github"}, "2026-12-04T03:11:17Z"),
+            ({"event_type": "release_published", "source": "gitlab"}, "2026-12-04T03:11:17Z"),
+            ({"event_type": "release_published"}, None),
+            ({"event_type": "tag_created"}, "2026-12-04T03:11:17Z"),
+        )
+        for event, upstream_at in cases:
+            with self.subTest(event=event, upstream_at=upstream_at):
+                lark, telegram = self.render({
+                    "task_name": "示例节点", "new_value": "v2.0",
+                    "discovered_at": "2026-12-04T03:20:00Z", "upstream_at": upstream_at,
+                    **event,
+                })
+                lark_text, = [item["text"]["content"] for item in lark["card"]["elements"]]
+                for message in (lark_text, telegram["text"]):
+                    self.assertIn("发生时间：2026-12-04 11:20:00+08:00", message.splitlines())
+                    if upstream_at and event["event_type"] != "tag_created":
+                        self.assertIn("发布时间：2026-12-04 11:11:17+08:00", message.splitlines())
+                    else:
+                        self.assertNotIn("发布时间：", message)
+
     def test_release_title_and_links_keep_special_characters_and_utf16_offsets(self):
         task_name = "钱包 & <冷链> (香港) 🚀"
         url = "https://releases.example/发布(v1.8.0)?ref=(最新)&from=飞书#说明"

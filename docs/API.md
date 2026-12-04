@@ -229,8 +229,8 @@ jq -nc --arg credential "$credential_alias" --arg proxy "$proxy_alias" --arg cha
 | `enabled` | 布尔值，默认 `true` |
 | `api_key` | 模型服务的 Key，仅写入。用 `""` 清除。无需认证的服务可省略 |
 | `proxy` | 已启用代理的唯一别名，`null` 或省略表示直连。模型请求使用接入自己的代理 |
-| `timeout_seconds` | 模型请求超时，整数 1–120，默认 20 |
-| `wait_seconds` | 事件等待摘要上限，整数 1–300，默认 30 |
+| `timeout_seconds` | 模型请求超时，整数 1–120，默认 45 秒 |
+| `wait_seconds` | 事件等待摘要上限，整数 1–300，默认 75 秒 |
 | `max_input_chars` | Release 正文输入上限，整数 256–200000，默认 20000 |
 | `max_output_tokens` | 模型输出请求上限，整数 1–8192，默认 800 |
 | `output_token_parameter` | 发送输出上限时使用的参数名，`max_tokens`（默认）或 `max_completion_tokens` |
@@ -264,7 +264,7 @@ api -X POST "$BASE/llm-providers/$provider_id/test/"
 
 在后台填写或修改连接信息后会自动获取列表，可编辑的已有接入打开时也会查询一次。可搜索并选择返回的 ID，也可直接输入列表外的 ID。刷新、空列表或查询失败均保留当前模型，是否改选由用户决定。
 
-- `POST llm-providers/discover-models/` 使用尚未保存的连接信息，需要 `system_settings.add_llmprovider` 权限。`base_url` 必填，`api_key` 可省略或为空，`proxy` 可选已启用代理别名或 `null`，`timeout_seconds` 可选 1 至 120 的整数，默认 20 秒。无需提供接入 ID、名称、别名或模型。
+- `POST llm-providers/discover-models/` 使用尚未保存的连接信息，需要 `system_settings.add_llmprovider` 权限。`base_url` 必填，`api_key` 可省略或为空，`proxy` 可选已启用代理别名或 `null`，`timeout_seconds` 可选 1 至 120 的整数，默认 45 秒。无需提供接入 ID、名称、别名或模型。
 - `POST llm-providers/{id}/models/` 需要 `system_settings.change_llmprovider` 权限。空请求使用已保存配置。提供任一连接字段只覆盖本次查询，字段省略时使用已保存值。`api_key: ""` 表示本次无认证，`proxy: null` 表示本次直连。
 
 ```bash

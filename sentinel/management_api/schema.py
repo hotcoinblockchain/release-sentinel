@@ -248,8 +248,14 @@ def build_schema():
         "enabled": {**BOOLEAN, "default": True}, "base_url": {**TEXT, "format": "uri", "maxLength": 500},
         "model": {**TEXT, "maxLength": 200},
         "proxy": {**nullable(TEXT), "description": "代理的唯一别名，null 表示直连。"},
-        "timeout_seconds": {**INTEGER, "minimum": 1, "maximum": 120, "default": 20},
-        "wait_seconds": {**INTEGER, "minimum": 1, "maximum": 300, "default": 30},
+        "timeout_seconds": {
+            **INTEGER, "minimum": 1, "maximum": 120,
+            "default": LLMProvider._meta.get_field("timeout_seconds").get_default(),
+        },
+        "wait_seconds": {
+            **INTEGER, "minimum": 1, "maximum": 300,
+            "default": LLMProvider._meta.get_field("wait_seconds").get_default(),
+        },
         "max_input_chars": {**INTEGER, "minimum": 256, "maximum": 200000, "default": 20000},
         "max_output_tokens": {**INTEGER, "minimum": 1, "maximum": 8192, "default": 800},
         "output_token_parameter": {

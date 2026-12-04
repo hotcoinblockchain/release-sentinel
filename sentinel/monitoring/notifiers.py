@@ -254,6 +254,7 @@ def _details_link(payload):
 def _message_text(payload, prefix):
     event_type = payload.get("event_type")
     initial = event_type == UpdateEvent.Type.INITIAL_OBSERVATION
+    is_release = _is_release(payload)
     lines = []
     if prefix:
         lines.append(prefix.replace("<", "＜").replace(">", "＞"))
@@ -272,8 +273,8 @@ def _message_text(payload, prefix):
             lines.append(f"项目：{target}")
     if observed := _display_time(payload.get("discovered_at")):
         lines.append(f"{'观测时间' if initial else '发生时间'}：{observed}")
-    if initial and (upstream := _display_time(payload.get("upstream_at"))):
-        lines.append(f"{'发布时间' if _is_release(payload) else '上游时间'}：{upstream}")
+    if (initial or is_release) and (upstream := _display_time(payload.get("upstream_at"))):
+        lines.append(f"{'发布时间' if is_release else '上游时间'}：{upstream}")
     if new := _plain(payload.get("new_value"), 260):
         old = _plain(payload.get("old_value"), 260)
         lines.append(f"变化：{old} → {new}" if old else f"{'当前值' if initial else '新值'}：{new}")
