@@ -1,4 +1,4 @@
 # Files exempt from redaction AND built-in/Gitleaks scanning.
 # Include/exclude filters still apply. Review unchanged mapper contents before sharing.
-src/main/resources/mybatis/**/*.xml
-src/main/resources/mybatis/*.xml
+path:src/main/resources/mybatis/**/*.xml
+path:src/main/resources/mybatis/*.xml
