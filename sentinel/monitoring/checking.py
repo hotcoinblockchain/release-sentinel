@@ -1,10 +1,10 @@
 import logging
 from datetime import timedelta
-from fnmatch import fnmatchcase
 from functools import partial
 from itertools import batched, islice
 from urllib.parse import quote
 from uuid import uuid4
+from .pattern_filters import matches_patterns as match_patterns
 
 from django.db import transaction
 from django.db.models import F
@@ -80,9 +80,7 @@ def eligible_records(item, result):
 
 
 def matches_patterns(name, rules):
-    include, exclude = rules.get("include", ""), rules.get("exclude", "")
-    return (not include or fnmatchcase(name, include)) and not (exclude and fnmatchcase(name, exclude))
-
+    return match_patterns(name, rules.get("include", ""), rules.get("exclude", ""),)
 
 def release_change(item, now, record, previous, *, capture_summary=False, initial_release_id=None):
     upstream_at = parse_datetime(record["upstream_at"]) if record["upstream_at"] else None

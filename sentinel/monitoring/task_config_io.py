@@ -1,7 +1,7 @@
 import json
 from dataclasses import dataclass
 from uuid import UUID
-
+from .pattern_filters import serialize_patterns
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
@@ -21,6 +21,15 @@ MAX_BYTES = 512 * 1024
 
 Source = MonitorTask.Source
 Kind = Detection.Kind
+PATTERN_RULE = object()
+
+
+def normalize_detection_rule_value(value, expected_type):
+    if expected_type is PATTERN_RULE:
+        return serialize_patterns(value)
+    if type(value) is not expected_type:
+        raise ValueError("检测规则字段类型不正确。")
+    return value
 
 TARGET_FIELDS = {
     Source.GITHUB: ("owner", "repo", "auth_scope", "token_env", "token_credential"),
@@ -46,16 +55,21 @@ CREDENTIAL_FIELDS = {
     "ssh_key_credential": "ssh_key_env",
 }
 COMMIT_RULES = {"branch": ("commit_branch", str)}
-TAG_RULES = {"include": ("tag_include", str), "exclude": ("tag_exclude", str)}
+TAG_RULES = {"include": ("tag_include", PATTERN_RULE), "exclude": ("tag_exclude", PATTERN_RULE)}
 RELEASE_RULES = {
-    "include": ("release_include", str), "exclude": ("release_exclude", str),
+    "include": ("release_include", PATTERN_RULE), "exclude": ("release_exclude", PATTERN_RULE),
     "emphasis_enabled": ("emphasis_enabled", bool), "emphasis_keywords": ("emphasis_keywords", dict),
 }
 VERSION_RULES = {
     "pattern": ("version_pattern", str), "strategy": ("version_strategy", str),
-    "strip_v": ("version_strip_v", bool), "include": ("version_include", str), "exclude": ("version_exclude", str),
+    "strip_v": ("version_strip_v", bool),
+    "include": ("version_include", PATTERN_RULE), "exclude": ("version_exclude", PATTERN_RULE),
 }
-REGISTRY_VERSION_RULES = {key: (f"registry_{key}", str) for key in ("mode", "include", "exclude")}
+REGISTRY_VERSION_RULES = {
+    "mode": ("registry_mode", str),
+    "include": ("registry_include", PATTERN_RULE),
+    "exclude": ("registry_exclude", PATTERN_RULE),
+}
 REGISTRY_PRERELEASE_RULE = {"include_prereleases": ("registry_include_prereleases", bool)}
 REGISTRY_TAG_RULE = {"tag": ("registry_tag", str)}
 DETECTION_RULES = {
@@ -78,7 +92,8 @@ DETECTION_RULES = {
     Source.WEB: {Kind.VERSION: VERSION_RULES},
     Source.DIRECTORY: {Kind.VERSION: {
         **VERSION_RULES,
-        "entry_type": ("entry_type", str), "entry_include": ("entry_include", str), "entry_exclude": ("entry_exclude", str),
+        "entry_type": ("entry_type", str),
+        "entry_include": ("entry_include", PATTERN_RULE), "entry_exclude": ("entry_exclude", PATTERN_RULE),
     }},
     Source.DOCKER: {Kind.VERSION: {**REGISTRY_VERSION_RULES, **REGISTRY_TAG_RULE}},
     Source.PYPI: {Kind.VERSION: {
@@ -179,9 +194,14 @@ def _export_task(task):
         allowed_rules = DETECTION_RULES[task.source].get(detection.kind)
         if allowed_rules is None or not isinstance(detection.rules, dict):
             raise TaskConfigError("选中任务有不支持的检测项或规则。")
-        selected = {key: detection.rules[key] for key in allowed_rules if key in detection.rules}
-        if any(type(value) is not allowed_rules[key][1] for key, value in selected.items()):
-            raise TaskConfigError("选中任务有无效的检测规则值。")
+        try:
+            selected = {
+                key: normalize_detection_rule_value(detection.rules[key], expected_type)
+                for key, (_, expected_type) in allowed_rules.items()
+                if key in detection.rules
+            }
+        except ValueError as error:
+            raise TaskConfigError(str(error)) from None
         if task.source == Source.GITHUB and detection.kind == Kind.RELEASE:
             try:
                 selected["scan_pages"] = github_release_scan_pages(selected, allow_legacy=True)
@@ -314,8 +334,10 @@ def _detection_data(detections, source):
             raise TaskConfigError("检测项包含不支持的规则。")
         for key, value in rule.items():
             field, expected_type = fields[key]
-            if type(value) is not expected_type:
-                raise TaskConfigError(f"检测规则字段 {key} 类型不正确。")
+            try:
+                value = normalize_detection_rule_value(value, expected_type)
+            except ValueError as error:
+                raise TaskConfigError(f"检测规则字段 {key} 无效：{error}") from None
             if key == "emphasis_keywords":
                 try:
                     value = normalize_emphasis_keywords(value)

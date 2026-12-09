@@ -1,8 +1,9 @@
-from fnmatch import fnmatchcase
+
 from html.parser import HTMLParser
 from posixpath import normpath
 from time import monotonic
 from urllib.parse import unquote, urlsplit
+from .pattern_filters import matches_patterns, normalize_patterns
 
 import httpx
 import regex
@@ -34,8 +35,8 @@ def _compile_rules(kind, rules):
         if rules.get("entry_type", "any") not in ("any", "file", "directory"):
             raise ValueError("目录条目类型请选择任意、文件或目录。")
         filters.extend(("entry_include", "entry_exclude"))
-    if any(not isinstance(rules.get(key, ""), str) for key in filters):
-        raise ValueError("包含和排除规则必须为 glob 文本。")
+    for key in filters:
+        normalize_patterns( rules.get(key, ""), label=f"{key} 规则" )
     try:
         compiled = regex.compile(pattern, regex.VERSION0)
     except (regex.error, ValueError, OverflowError, RecursionError, MemoryError):
@@ -50,8 +51,7 @@ def validate_version_rules(kind, rules):
 
 
 def _included(value, include, exclude):
-    return (not include or fnmatchcase(value, include)) and not (exclude and fnmatchcase(value, exclude))
-
+    return matches_patterns(value, include, exclude)
 
 def _resolve_link(base, value):
     if not value or not (value := value.strip()) or any(ord(char) < 32 or char == "\\" for char in value):

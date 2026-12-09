@@ -4,7 +4,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import F, Q
 from django.utils import timezone
-
+from .pattern_filters import normalize_patterns
 from .delivery import cancel_deliveries
 from .models import CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, UpdateEvent, WebhookChannel
 from .registry_config import DEFAULT_NPM_REGISTRY, REGISTRY_SOURCES, REGISTRY_TARGET_FIELDS, normalize_registry_rules
@@ -103,6 +103,15 @@ def authentication_scope(task):
         credentials = ()
     return task.git_auth, credentials
 
+def normalized_pattern_scope(rules, keys):
+    scope = dict(rules)
+    try:
+        for key in keys:
+            scope[key] = normalize_patterns(scope.get(key, ""), label=f"{key} 规则")
+    except ValueError:
+        # 保留异常历史配置的原始值，让现有保存流程继续处理。
+        return scope
+    return scope
 
 def detection_scope(source, kind, rules):
     # Previously saved rules may omit optional defaults now carried by the form.
@@ -110,28 +119,30 @@ def detection_scope(source, kind, rules):
         return rules
     if source in REGISTRY_SOURCES and kind == Detection.Kind.VERSION:
         try:
-            return normalize_registry_rules(source, rules)
+            normalized = normalize_registry_rules(source, rules)
         except (ValueError, TypeError, AttributeError):
             return rules
+        return normalized_pattern_scope(normalized, ("include", "exclude")) if normalized.get("mode") == "new" else normalized
     if kind == Detection.Kind.VERSION:
         defaults = {"strategy": "single", "strip_v": False, "include": "", "exclude": ""}
+        pattern_fields = ["include", "exclude"]
         if source == MonitorTask.Source.DIRECTORY:
             defaults.update(strategy="all", entry_type="any", entry_include="", entry_exclude="")
-        return {**defaults, **rules}
+            pattern_fields.extend(("entry_include", "entry_exclude"))
+        return normalized_pattern_scope({**defaults, **rules}, pattern_fields)
     if kind == Detection.Kind.TAG:
-        return {"include": "", "exclude": "", **rules}
+        return normalized_pattern_scope({"include": "", "exclude": "", **rules}, ("include", "exclude"))
     if kind == Detection.Kind.RELEASE and source in MonitorTask.RELEASE_SOURCES:
         defaults = {}
         fields_without_baseline_effect = {*GITHUB_RELEASE_NOTIFICATION_FIELDS, *RELEASE_EMPHASIS_FIELDS}
         if source == MonitorTask.Source.GITHUB:
             defaults["include_prereleases"] = False
             fields_without_baseline_effect.add("scan_pages")
-        return {
+        scope = {
             **defaults, "include": "", "exclude": "",
-            **{key: value for key, value in rules.items() if key not in fields_without_baseline_effect},
-        }
+            **{key: value for key, value in rules.items() if key not in fields_without_baseline_effect}}
+        return normalized_pattern_scope(scope, ("include", "exclude"))
     return rules
-
 
 @transaction.atomic
 def save_task_configuration(task, rules):

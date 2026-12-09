@@ -1,6 +1,6 @@
 import re
 from urllib.parse import unquote, urlsplit
-
+from .pattern_filters import serialize_patterns
 import httpx
 from packaging.utils import InvalidName, canonicalize_name
 
@@ -115,10 +115,7 @@ def normalize_registry_rules(source, rules):
 
     result = {"mode": mode}
     for key in ("include", "exclude"):
-        pattern = rules.get(key, "")
-        if not isinstance(pattern, str) or len(pattern) > 255 or "\x00" in pattern:
-            raise ValueError("包含／排除规则必须为不超过 255 字符的 glob。")
-        result[key] = pattern
+        result[key] = serialize_patterns(rules.get(key, ""), label=f"{key} 规则")
     for key, sources in (("include_prereleases", ("pypi", "npm")), ("include_yanked", ("pypi",))):
         if source in sources:
             flag = rules.get(key, False)

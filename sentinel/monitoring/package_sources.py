@@ -1,10 +1,9 @@
 import re
 from collections import Counter
-from fnmatch import fnmatchcase
 from functools import partial
 from urllib.parse import quote
 from xml.etree import ElementTree
-
+from .pattern_filters import matches_patterns
 from django.views.decorators.debug import sensitive_variables
 from packaging.utils import canonicalize_version, parse_sdist_filename, parse_wheel_filename
 from packaging.version import Version
@@ -86,13 +85,12 @@ def _collection(metadata, cached, rules):
         exclude_flags.add("prerelease")
     if not rules.get("include_yanked"):
         exclude_flags.add("yanked")
-    include, exclude = rules["include"], rules["exclude"]
     excluded = Counter(metadata["excluded"])
     observed = []
     for row in metadata["items"]:
         reason = next((flag for flag in row["flags"] if flag in exclude_flags), None)
         value = row["value"]
-        if reason is None and ((include and not fnmatchcase(value, include)) or (exclude and fnmatchcase(value, exclude))):
+        if reason is None and not matches_patterns( value, rules.get("include", ""), rules.get("exclude", "")):
             reason = "name_filter"
         if reason is None:
             observed.append(row)

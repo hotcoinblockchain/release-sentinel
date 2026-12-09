@@ -1,8 +1,8 @@
 import base64
-from fnmatch import fnmatchcase
 import re
 from urllib.parse import urlencode
 from urllib.request import parse_http_list
+from .pattern_filters import matches_patterns
 
 import httpx
 from django.conf import settings
@@ -313,12 +313,10 @@ def scan_tags(registry, request, repository, rules):
     except SourceError as error:
         error.preview = {"mode": "new", "received": len(tags), "cached": cached, "complete": False}
         raise
-
-    include, exclude = rules.get("include", ""), rules.get("exclude", "")
     records = [
         record(repository, tag, tag)
         for tag in tags
-        if (not include or fnmatchcase(tag, include)) and not (exclude and fnmatchcase(tag, exclude))
+        if matches_patterns(tag, rules.get("include", ""), rules.get("exclude", ""))
     ]
     excluded = {"name_filter": len(tags) - len(records)} if len(records) != len(tags) else {}
     return scan_result("new", records, len(tags), excluded, cached)

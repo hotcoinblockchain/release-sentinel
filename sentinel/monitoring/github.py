@@ -1,9 +1,9 @@
 import time
 from datetime import datetime
-from fnmatch import fnmatchcase
 from functools import partial
 from threading import Lock
 from urllib.parse import quote
+from .pattern_filters import matches_patterns
 
 import httpx
 from django.conf import settings
@@ -132,12 +132,9 @@ class ReleaseScan(list):
 
 
 def github_release_matches(record, rules):
-    if record["draft"] or (record["prerelease"] and not rules.get("include_prereleases")):
+    if record["draft"] or (record["prerelease"]and not rules.get("include_prereleases")):
         return False
-    include, exclude = rules.get("include", ""), rules.get("exclude", "")
-    tag = record["tag"]
-    return (not include or fnmatchcase(tag, include)) and not (exclude and fnmatchcase(tag, exclude))
-
+    return matches_patterns(record["tag"], rules.get("include", ""), rules.get("exclude", "") )
 
 def newest_github_release_id(records):
     return max(

@@ -21,6 +21,7 @@ from sentinel.monitoring.task_config_io import (
     _source_fields,
     _target_data,
     release_summary_fields,
+    normalize_detection_rule_value,
 )
 from sentinel.system_settings.models import ProxyServer
 
@@ -159,16 +160,18 @@ def target_input(payload, source, previous_target):
 def detection_input(detections, source):
     detections = object_value(detections, "detections")
     check_keys(detections, DETECTION_RULES[source], "detections.")
+    errors = {}
     for kind, values in detections.items():
         values = object_value(values, f"detections.{kind}")
         allowed = DETECTION_RULES[source][kind]
         check_keys(values, allowed, f"detections.{kind}.")
-        errors = {
-            f"detections.{kind}.{key}": ["检测规则字段类型不正确。"]
-            for key, value in values.items() if type(value) is not allowed[key][1]
-        }
-        if errors:
-            raise ValidationError(errors)
+        for key, value in values.items():
+            try:
+                normalize_detection_rule_value(value, allowed[key][1])
+            except ValueError as error:
+                errors[f"detections.{kind}.{key}"] = [str(error)]
+    if errors:
+        raise ValidationError(errors)
     try:
         return _detection_data(detections, source)
     except ReleaseEmphasisConfigError as error:
