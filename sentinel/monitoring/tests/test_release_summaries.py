@@ -172,9 +172,12 @@ class ReleaseSummaryTests(TransactionTestCase):
         )
         body = "Text beyond the old excerpt " * 17
         self.collector.release_summary_body.return_value = (body, False)
-        with patch("sentinel.monitoring.release_summaries.generate", side_effect=simulated) as model:
-            worker = ReleaseSummaryWorker(self.pool, self.collector)
-            for release_id, error in enumerate(simulated, start=2):
+        worker = ReleaseSummaryWorker(self.pool, self.collector)
+        for release_id, error in enumerate(simulated, start=2):
+            with (
+                patch("sentinel.monitoring.release_summaries.generate", side_effect=error) as model,
+                patch("sentinel.monitoring.release_summaries.sleep"),
+            ):
                 self.scan(release_id, None)
                 summary = ReleaseSummary.objects.get(event__new_value=f"v{release_id}")
                 self.assertIsNone(summary.input_body)
@@ -186,10 +189,14 @@ class ReleaseSummaryTests(TransactionTestCase):
                 self.assertNotIn("release_summary", Delivery.objects.get(event_id=summary.pk).payload)
                 self.assertEqual(self.collector.release_summary_body.call_args.args[1], release_id)
                 self.assertEqual(json.loads(model.call_args.kwargs["user_message"])["notes"], body)
-            self.scan(5, " ")
-            worker.tick()
-            self.assertEqual(ReleaseSummary.objects.get(event__new_value="v5").status, "skipped")
-            self.assertEqual(model.call_count, 3)
+                expected_calls = 1 if error.category == "authorization" else 6
+                self.assertEqual(model.call_count, expected_calls)
+                self.assertTrue(all(
+                    call.kwargs["timeout_seconds"] <= 30 for call in model.call_args_list
+                ))
+        self.scan(5, " ")
+        worker.tick()
+        self.assertEqual(ReleaseSummary.objects.get(event__new_value="v5").status, "skipped")
         self.assertEqual(self.task.detections.get().consecutive_failures, 0)
         self.assertFalse(UpdateEvent.objects.filter(event_type="source_failed").exists())
         with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(204))) as client:

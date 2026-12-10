@@ -323,12 +323,20 @@ def _lark_plain_text(content):
     return {"tag": "plain_text", "content": content}
 
 
-def _ai_summary_text(payload):
+def _ai_summary_text(payload, *, include_failure=False):
     summary = payload.get("release_summary") or {}
-    if not (text := summary.get("text")):
+    if text := summary.get("text"):
+        label = "AI 摘要（基于截断后的原文）" if summary.get("input_truncated") else "AI 摘要"
+        return f"{label}\n{text.replace('<', '＜').replace('>', '＞').replace('@', '＠')}"
+    failure_labels = {"failed": "生成失败", "skipped": "未生成", "canceled": "已取消"}
+    status = summary.get("status")
+    if not include_failure or status not in failure_labels:
         return ""
-    label = "AI 摘要（基于截断后的原文）" if summary.get("input_truncated") else "AI 摘要"
-    return f"{label}\n{text.replace('<', '＜').replace('>', '＞').replace('@', '＠')}"
+    reason = _plain(summary.get("error"), 500)
+    _, separator, detail = reason.partition(":")
+    if separator:
+        reason = detail.strip()
+    return f"AI 摘要\n{failure_labels[status]}：{reason or '未知原因。'}"
 
 
 def _lark_body(payload, target, now):
@@ -366,7 +374,7 @@ def _lark_body(payload, target, now):
 
     text = _message_text(payload, target.prefix)
     text = _fit_text(text, lambda candidate: len(encode(candidate)) <= LARK_MAX_BYTES)
-    if ai := _ai_summary_text(payload):
+    if ai := _ai_summary_text(payload, include_failure=True):
         ai_element = {"tag": "div", "text": _lark_plain_text("")}
         elements.insert(1, ai_element)
 
