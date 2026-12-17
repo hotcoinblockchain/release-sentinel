@@ -151,6 +151,7 @@ def process_due(client: httpx.Client, limit: int) -> int:
     for delivery_id in delivery_ids:
         delivery = due.select_related(
             "channel__url_credential", "channel__signing_credential", "channel__bot_token_credential",
+            "channel__proxy",
             "event__detection",
         ).filter(pk=delivery_id).first()
         if delivery is not None and _deliver(client, delivery):
@@ -192,7 +193,7 @@ def _deliver(client: httpx.Client, delivery: Delivery) -> bool:
         }
     if not _start_queue_attempt(delivery):
         return False
-    result = post_notification(client, target, payload, now)
+    result = post_notification(client, target, payload, now, delivery_id=delivery.pk)
     _record_outcome(delivery, result, target.cooldown_key)
     return True
 
@@ -223,6 +224,8 @@ def _record_outcome(delivery, result, cooldown_key=None):
             next_attempt_at=next_attempt_at,
             last_error=error,
             response_status=result.status_code,
+            upstream_request_id=result.upstream_request_id,
+            upstream_code=result.upstream_code,
             updated_at=now,
         )
         if stored and _track_explicit_delivery(delivery):
@@ -245,7 +248,9 @@ def _record_outcome(delivery, result, cooldown_key=None):
 def _record_queue_outcome(delivery, status, outcome, attempts, now):
     http_status = f"（HTTP {outcome.status_code}）" if outcome.status_code is not None else ""
     if status == Delivery.Status.SENT:
-        queue_status, result = QueueRecord.Status.SUCCEEDED, f"已送达{http_status}"
+        accepted = delivery.channel.kind in (WebhookChannel.Kind.DINGTALK, WebhookChannel.Kind.BARK)
+        detail = "接口已接受" if accepted else "已送达"
+        queue_status, result = QueueRecord.Status.SUCCEEDED, f"{detail}{http_status}"
     elif status == Delivery.Status.RETRY:
         queue_status, result = QueueRecord.Status.RETRY, f"第 {attempts} 次尝试失败{http_status}，等待重试。"
     else:

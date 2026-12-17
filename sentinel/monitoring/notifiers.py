@@ -3,17 +3,26 @@ import hmac
 import json
 import re
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import httpx
 
 from sentinel.presentation_time import local_timestamp
 
+from .channel_config import (
+    channel_bark_device_key, channel_dingtalk_app_secret, normalize_bark_icon_url, normalize_bark_server_url,
+)
 from .credentials import decrypt_secret, resolve_environment
 from .http_cache import cache_key
 from .http_utils import release_notes_excerpt, retry_after_at
-from .models import CredentialReference, Detection, MonitorTask, UpdateEvent, WebhookChannel
+from .models import DINGTALK_STANDARD_CARD, CredentialReference, Detection, MonitorTask, UpdateEvent, WebhookChannel
+from .proxies import ProxyConfig, proxy_config
 from .registry_config import REGISTRY_SOURCES
 from .source_errors import SourceError
+from .source_http import SOCKS_DEPENDENCY_ERROR, source_http_options
+
+if TYPE_CHECKING:
+    from .provider_notifications import BarkConfig, DingTalkConfig
 
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
@@ -116,6 +125,9 @@ class Target:
     chat_id: str = ""
     thread_id: int | None = None
     prefix: str = ""
+    dingtalk: "DingTalkConfig | None" = field(default=None, repr=False)
+    bark: "BarkConfig | None" = field(default=None, repr=False)
+    proxy: ProxyConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +138,8 @@ class Outcome:
     rate_limited: bool = False
     retry_after: str | None = None
     retry_seconds: int | None = None
+    upstream_request_id: str = ""
+    upstream_code: str = ""
 
     def retry_at(self, now):
         dates = [retry_after_at(self.retry_after, now)]
@@ -136,6 +150,8 @@ class Outcome:
 
 def resolve_target(channel):
     kind = WebhookChannel.Kind
+    if channel.kind in (kind.DINGTALK, kind.BARK):
+        return _resolve_provider_target(channel)
     if channel.kind == kind.TELEGRAM:
         try:
             token = normalize_telegram_bot_token(channel_bot_token(channel))
@@ -157,6 +173,43 @@ def resolve_target(channel):
         raise SourceError("configuration", str(error)) from None
     secret = channel_signing_secret(channel) if channel.kind == kind.LARK else ""
     return Target(channel.kind, url, cache_key(["webhook", str(url)]), secret, prefix=channel.message_prefix)
+
+
+def _resolve_provider_target(channel):
+    from .provider_notifications import DINGTALK_CARD_URL, BarkConfig, DingTalkConfig
+
+    proxy = None
+    if channel.proxy_id is not None:
+        if not channel.proxy.enabled:
+            raise SourceError("configuration", "通知通道关联的代理已停用。")
+        proxy = proxy_config(channel.proxy)
+    kind = WebhookChannel.Kind
+    if channel.kind == kind.DINGTALK:
+        if not all((channel.dingtalk_app_key.strip(), channel.dingtalk_robot_code.strip(),
+                    channel.dingtalk_open_conversation_id.strip())):
+            raise SourceError("configuration", "DingTalk 应用、机器人或群会话配置不完整。")
+        if channel.dingtalk_card_template_id != DINGTALK_STANDARD_CARD:
+            raise SourceError("configuration", "DingTalk 普通版互动卡片要求使用 StandardCard。")
+        config = DingTalkConfig(
+            app_key=channel.dingtalk_app_key, app_secret=channel_dingtalk_app_secret(channel),
+            robot_code=channel.dingtalk_robot_code, open_conversation_id=channel.dingtalk_open_conversation_id,
+            card_template_id=channel.dingtalk_card_template_id,
+        )
+        return Target(kind.DINGTALK, httpx.URL(DINGTALK_CARD_URL), cache_key(["dingtalk", config.app_key]),
+                      dingtalk=config, proxy=proxy)
+
+    try:
+        url = httpx.URL(f"{normalize_bark_server_url(channel.bark_server_url)}/push")
+        icon_url = normalize_bark_icon_url(channel.bark_icon_url)
+    except ValueError as error:
+        raise SourceError("configuration", str(error)) from None
+    if channel.bark_level not in WebhookChannel.BarkLevel.values:
+        raise SourceError("configuration", "Bark 通知优先级无效。")
+    config = BarkConfig(
+        device_key=channel_bark_device_key(channel), group=channel.bark_group, level=channel.bark_level,
+        sound=channel.bark_sound, icon_url=icon_url,
+    )
+    return Target(kind.BARK, url, cache_key(["bark", str(url), config.device_key]), bark=config, proxy=proxy)
 
 
 def _one_line(value, limit):
@@ -493,9 +546,22 @@ def _telegram_result(response):
     return Outcome(status, "protocol: Telegram 响应缺少可识别的 ok 状态")
 
 
-def post_notification(client, target, payload, now):
+def post_notification(client, target, payload, now, *, delivery_id=None):
     kind = WebhookChannel.Kind
     try:
+        if target.kind in (kind.DINGTALK, kind.BARK):
+            from .provider_notifications import post_provider_notification
+
+            if target.proxy is None:
+                return post_provider_notification(client, target, payload, delivery_id)
+            try:
+                options = source_http_options(target.proxy)
+                with httpx.Client(timeout=client.timeout, **options) as proxied:
+                    return post_provider_notification(proxied, target, payload, delivery_id)
+            except SourceError:
+                return Outcome(None, "configuration: 通知通道的代理或 TLS 信任配置无效。")
+            except ImportError:
+                return Outcome(None, f"configuration: {SOCKS_DEPENDENCY_ERROR}")
         if target.kind == kind.WEBHOOK:
             request = {"json": payload}
         else:

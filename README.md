@@ -1,6 +1,6 @@
 # Release Sentinel
 
-Release Sentinel 在单台机器上监控 GitHub、GitLab、通用 Git、静态官网页面、HTTP 下载目录、Docker Hub、PyPI、npm 和 Maven Central。Django Admin 提供配置、运行状态和历史查看。独立 worker 执行检测，并通过通用 HTTP Webhook、飞书／Lark 或 Telegram 投递通知。
+Release Sentinel 在单台机器上监控 GitHub、GitLab、通用 Git、静态官网页面、HTTP 下载目录、Docker Hub、PyPI、npm 和 Maven Central。Django Admin 提供配置、运行状态和历史查看。独立 worker 执行检测，并通过通用 HTTP Webhook、飞书／Lark、Telegram、钉钉互动卡片和 Bark 投递通知。
 
 ## 安装和启动
 
@@ -121,6 +121,8 @@ docker compose exec web release-sentinel createsuperuser
 首次接入 GitHub Release Notes 摘要时，迁移为旧任务保留关闭状态。`system_settings.0005_llm_output_token_parameter` 为已有接入保留 `max_tokens`。`monitoring.0014_release_summary_provider_deletion` 更新 LLM 引用的删除规则，历史记录随数据库保留。
 
 `monitoring.0015_initial_observation` 将已有任务的首次通知开关设为关闭，并结束旧检测项的首次资格，包括从未检查成功的检测项。
+
+`monitoring.0017_dingtalk_bark_channels` 增加钉钉、Bark 的通道配置和上游投递回执字段。已有通道、任务绑定、历史事件及待投递记录继续保留。
 
 ```bash
 source .venv/bin/activate
@@ -399,13 +401,15 @@ Webhook 以实际 HTTP POST 发送 JSON，任意 HTTP 2xx 均视为成功。更�
 
 ### 通道
 
-Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各自的通道记录中，并在管理员编辑页回显实际值。清空飞书签名密钥会停用签名，清空 Telegram 话题 ID 会使用默认话题。历史通道仍可兼容读取旧配置。在表单保存后，当前类型会使用填写的值。
+Webhook URL、飞书签名密钥、Telegram Bot Token、钉钉 AppSecret 和 Bark Device Key 直接加密保存在各自的通道记录中，并在管理员编辑页回显实际值。清空飞书签名密钥会停用签名，清空 Telegram 话题 ID 会使用默认话题。历史通道仍可兼容读取旧配置。在表单保存后，当前类型会使用填写的值。
 
 | 通道 | 配置 |
 | --- | --- |
 | 通用 Webhook | 在「Webhook URL」填写实际 HTTP 或 HTTPS 地址。接收任意 HTTP 2xx 时视为成功。 |
 | 飞书／Lark | 填写机器人的 Webhook URL。机器人启用签名时，填写「签名密钥」。可填固定前缀以满足机器人关键词要求。每次尝试生成新的签名，平台业务状态成功后才标记送达。 |
 | Telegram | 填写实际 Bot Token 和聊天 ID。聊天 ID 可填写数字形式，例如 `-1001234567890`，或支持的 `@username`。论坛话题可填写正整数话题 ID。通过 Bot API `sendMessage` 发送纯文本，按响应中的 `ok` 判断成功。 |
+| DingTalk | 使用企业机器人的应用凭证和群会话 ID 发送原生互动卡片，模板使用 `StandardCard`。可为应用认证和卡片发送指定同一个代理。 |
+| Bark | 填写设备注册所在的 Bark Server URL 和 Device Key。可设置分组、优先级、铃声、图标和代理。 |
 
 同一任务可绑定多个通道。飞书／Lark 发送消息卡片，Telegram 发送文本消息。GitHub 或 GitLab 的 Release 有发布说明时，两种通道都可显示「Release notes」，超过 256 个字符时显示开头 256 个字符并加 `…`。通知保留可点击的发布详情链接。 [飞书自定义机器人](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot) · [Lark 自定义机器人](https://open.larksuite.com/document/client-docs/bot-v3/add-custom-bot) · [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage)
 
@@ -425,6 +429,42 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 
 停用通道会保留已有队列，恢复启用后继续投递。存在待投递或重试记录时，修改通道类型或替换目标地址须等待队列处理完成。目标修改后，旧目标的历史失败记录无法再补发。换群时可新建通道并调整任务绑定。
 
+#### 钉钉企业机器人
+
+1. 在钉钉开发者后台创建企业内部应用。在应用凭证页复制 Client ID（AppKey）和 Client Secret（AppSecret）。为应用启用并发布机器人能力，开通普通版互动卡片接口要求的权限，将企业机器人加入目标群。 [创建机器人应用](https://open-dingtalk.github.io/developerpedia/docs/explore/tutorials/stream/bot/go/create-bot/) · [普通版卡片接口与权限](https://open.dingtalk.com/document/group/robots-send-interactive-cards)
+2. 取得企业机器人的 Robot Code。钉钉开发者教程中的企业机器人使用应用的 Client ID 作为 Robot Code。获取目标群的 `openConversationId`，新建群可从创建群会话接口读取，既有群可从选择会话接口读取。 [企业机器人群发示例](https://open-dingtalk.github.io/developerpedia/docs/explore/tutorials/stream/bot/go/send-streaming-card/) · [企业机器人群聊接入](https://dingtalk.apifox.cn/doc-3550098)
+3. 在「通知管理 → 通知通道」新增 `DingTalk`，填入应用凭证、Robot Code、群会话 ID 和 `StandardCard`。如需代理，在「网络」选中一个已配置的代理。留空时沿用 Worker 的默认通知网络。备注可留空。普通自定义机器人的 Webhook URL 无法用于此接口。
+4. 保存通道，选中它并执行「发送测试通知」。从队列记录查看执行结果，并在目标群确认卡片显示。钉钉返回的受理结果和请求标识可用于定位投递，客户端最终是否显示需到群里确认。
+
+钉钉普通版接口 `POST /v1.0/im/v1.0/robot/interactiveCards/send` 使用内置 `StandardCard`，卡片布局和动态内容由 Release Sentinel 生成。自定义发布模板需要钉钉的高级卡片 API。本通道支持企业机器人群聊，单聊、互动回调及编辑已发送卡片超出当前支持范围。 [钉钉机器人接口说明](https://dingtalk.apifox.cn/doc-3549982)
+
+Worker 缓存同一应用凭证和代理路线取得的 Token，过期或被平台拒绝后重新获取。同一条队列投递在重试时沿用同一个 `cardBizId`。钉钉接口的受理结果无法核实客户端最终显示，也无法保证外部严格只展示一次。 [企业应用 Token](https://open.dingtalk.com/document/development/obtain-the-access-token-of-an-internal-app.md)
+
+卡片把事件标题填入 `header.title.text`，把事件类型、数据源、版本变化、发现时间和发布时间填入 `contents` 的文字组件。有 AI 摘要或已配置的原文摘录时，追加对应的文字组件。有效详情地址作为「查看发布详情」按钮的跳转值，缺少地址时省略按钮。以下为 `cardData` 内的布局数据，该字段在钉钉接口中以 JSON 字符串发送。
+
+```json
+{
+  "config": {"autoLayout": true, "enableForward": true},
+  "header": {"title": {"type": "text", "text": "Bitcoin Core · v30.0"}},
+  "contents": [
+    {"type": "text", "id": "event", "text": "类型：正式发布\n来源：Github · release\n变化：v29.2 → v30.0"},
+    {"type": "action", "id": "details", "actions": [{
+      "type": "button", "id": "details_button", "status": "primary", "actionType": "openLink",
+      "label": {"type": "text", "id": "details_label", "text": "查看发布详情"},
+      "url": {"all": "https://github.com/bitcoin/bitcoin/releases/tag/v30.0"}
+    }]}
+  ]
+}
+```
+
+#### Bark iOS 推送
+
+1. 在 iOS Bark App 中查看对应服务器生成的 Device Key。使用默认服务时将 Server URL 保持为 `https://api.day.app`。使用自建服务时，先在 App 添加该服务器并取得它的 Device Key，再在通道填写相同服务的基础 URL，例如 `https://bark.example.com`。Worker 会在基础地址后追加 `/push`。 [Bark Server 部署](https://github.com/Finb/bark-server#installation) · [Bark Push API V2](https://github.com/Finb/bark-server/blob/master/docs/API_V2.md)
+2. 新建 `Bark` 通道，在「基本连接」填写 Server URL、Device Key。在「通知选项」可改分组和优先级，默认分别是 `Release Sentinel` 和 `active`。其他级别为 `timeSensitive`、`passive`、`critical`。铃声和图标 URL 可留空。在「网络」可以为 worker 指定代理。每台设备分别建一条通道，再在任务中多选绑定。
+3. 选中通道并执行「发送测试通知」，查看投递结果和手机上的推送。点按测试推送可打开 Bark V2 文档。服务器受理只确认请求被接受。`critical` 提醒效果取决于设备的 iOS 通知权限和 Bark App 设置。
+
+Bark 通知优先显示已有 AI 摘要，缺少摘要时使用事件描述及可用摘录。正文按移动通知预览长度截断，详情链接随点击动作发送。当前通道支持单设备的常规 V2 推送。设备注册在 Bark App 中完成，当前通道不提供批量设备和端到端加密配置。
+
 ### 角色
 
 运行 `release-sentinel init_roles` 幂等创建角色组。普通后台账号需在 Django 用户管理中启用「职员状态」并手动分配组，初始化不会给现有账号自动分组。
@@ -443,7 +483,7 @@ Webhook URL、飞书签名密钥和 Telegram Bot Token 直接加密保存在各�
 
 #### 备份与还原
 
-超级管理员可在「系统设置 → 数据维护 → 备份与还原」下载 `.rsbackup` 文件。导出时可多选代理、LLM 接入、访问凭据、通知通道和监控任务，默认全选。每项包含整类配置及已保存的认证信息，包括代理用户名和密码、LLM API Key、通知 Webhook URL、Bot Token 和签名密钥，以及监控任务的包仓库认证。文件使用独立密码加密。异机还原时使用相同的备份密码，已保存的秘密会按目标部署的 `SENTINEL_CREDENTIAL_KEY` 重新加密。
+超级管理员可在「系统设置 → 数据维护 → 备份与还原」下载 `.rsbackup` 文件。导出时可多选代理、LLM 接入、访问凭据、通知通道和监控任务，默认全选。每项包含整类配置及已保存的认证信息，包括代理用户名和密码、LLM API Key、通知 Webhook URL、Bot Token、签名密钥、钉钉 AppSecret、Bark Device Key，以及监控任务的包仓库认证。文件使用独立密码加密。异机还原时使用相同的备份密码，已保存的秘密会按目标部署的 `SENTINEL_CREDENTIAL_KEY` 重新加密。
 
 全选备份时，引用的代理、LLM 接入、访问凭据和通道会一并还原。若只导出部分配置，目标环境需要已有这些引用对应的别名。旧版 `.rsbackup` 仍可还原，旧文件缺少的代理和 LLM 接入可先在目标环境按原别名建好。旧环境变量配置会恢复引用关系，实际值由目标部署提供。
 

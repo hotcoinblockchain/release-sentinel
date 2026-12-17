@@ -12,7 +12,10 @@ from rest_framework import serializers, status
 from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.response import Response
 
-from sentinel.monitoring.admin import CredentialReferenceForm, WebhookChannelForm, replace_encrypted_value
+from sentinel.monitoring.admin import (
+    BARK_CONNECTION_FIELDS, BARK_NOTIFICATION_FIELDS, DINGTALK_FIELDS, NEW_CHANNEL_SECRET_FIELDS,
+    CredentialReferenceForm, WebhookChannelForm, replace_encrypted_value,
+)
 from sentinel.monitoring.configuration import (
     clear_default_channels, save_channel_configuration, save_credential_configuration, set_default_channel,
 )
@@ -44,10 +47,24 @@ def form_errors(form):
 
 
 class ChannelSerializer(serializers.ModelSerializer):
+    proxy = serializers.SlugRelatedField(slug_field="alias", read_only=True)
+
     class Meta:
         model = WebhookChannel
-        fields = ("id", "name", "alias", "kind", "enabled", "is_default", "chat_id", "message_thread_id", "message_prefix",
-                  "created_at", "updated_at")
+        fields = (
+            "id", "name", "alias", "kind", "enabled", "is_default", "chat_id", "message_thread_id", "message_prefix",
+            *(field for field in (*DINGTALK_FIELDS, *BARK_CONNECTION_FIELDS, *BARK_NOTIFICATION_FIELDS)
+              if field not in NEW_CHANNEL_SECRET_FIELDS),
+            "proxy", "created_at", "updated_at",
+        )
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.kind in (WebhookChannel.Kind.DINGTALK, WebhookChannel.Kind.BARK):
+            inactive = CHANNEL_MATERIAL - CHANNEL_FIELDS[instance.kind]
+        else:
+            inactive = CHANNEL_FIELDS[WebhookChannel.Kind.DINGTALK] | CHANNEL_FIELDS[WebhookChannel.Kind.BARK]
+        return {field: value for field, value in data.items() if field not in inactive}
 
 
 class CredentialSerializer(serializers.ModelSerializer):
@@ -66,6 +83,8 @@ CHANNEL_FIELDS = {
     "webhook": {"webhook_url"},
     "lark": {"webhook_url", "signing_secret", "message_prefix"},
     "telegram": {"bot_token", "chat_id", "message_thread_id"},
+    "dingtalk": {*DINGTALK_FIELDS, "proxy"},
+    "bark": {*BARK_CONNECTION_FIELDS, *BARK_NOTIFICATION_FIELDS, "proxy"},
 }
 CHANNEL_MATERIAL = set().union(*CHANNEL_FIELDS.values())
 CREDENTIAL_MATERIAL = set().union(*MANAGED_FIELDS.values())
@@ -76,6 +95,11 @@ class ChannelPatchForm(WebhookChannelForm):
         super().__init__(*args, **kwargs)
         self.keep_material = self.instance.pk is not None and self.data["kind"] == self.instance.kind
         self.supplied = supplied
+
+    def clean_provider_secret(self, name):
+        if self.keep_material and name not in self.supplied and getattr(self.instance, NEW_CHANNEL_SECRET_FIELDS[name]):
+            return
+        super().clean_provider_secret(name)
 
     def clean_telegram_material(self):
         if not self.keep_material or "bot_token" in self.supplied:
@@ -291,10 +315,13 @@ class Channels(Resource):
     model = WebhookChannel
     serializer_class = ChannelSerializer
     form_class = ChannelPatchForm
-    string_fields = ("name", "alias", "kind", "webhook_url", "signing_secret", "bot_token", "chat_id", "message_prefix")
+    string_fields = (
+        "name", "alias", "kind", "webhook_url", "signing_secret", "bot_token", "chat_id", "message_prefix",
+        *DINGTALK_FIELDS, *BARK_CONNECTION_FIELDS, *BARK_NOTIFICATION_FIELDS, "proxy",
+    )
     number_fields = ("message_thread_id",)
     boolean_fields = ("enabled",)
-    nullable_fields = ("message_thread_id",)
+    nullable_fields = ("message_thread_id", "proxy")
     filters = {
         **resource_identity_filters(model),
         "name": (serializers.CharField(), "name__icontains"),
@@ -304,13 +331,17 @@ class Channels(Resource):
     }
     linked_error = "通知通道仍被投递记录引用，无法删除。"
 
+    def get_queryset(self):
+        return super().get_queryset().select_related("proxy")
+
     @sensitive_variables()
     def make_form(self, obj, data):
         fields = model_to_dict(obj, fields=self.form_class.Meta.fields)
+        fields["proxy"] = obj.proxy.alias if obj.proxy_id else None
         fields.update(data)
         kind = fields["kind"]
         if kind not in CHANNEL_FIELDS:
-            raise ValidationError({"kind": ["请选择 webhook、lark 或 telegram。"]})
+            raise ValidationError({"kind": ["请选择 webhook、lark、telegram、dingtalk 或 bark。"]})
         check_applicability(data, CHANNEL_MATERIAL, CHANNEL_FIELDS[kind])
         return self.form_class(fields, instance=obj, supplied=data.keys())
 
@@ -432,7 +463,7 @@ class Proxies(Resource):
         "scheme": (serializers.ChoiceField(ProxyServer.Scheme), "scheme"),
         "enabled": (serializers.BooleanField(), "enabled"),
     }
-    linked_error = "代理仍被监控任务或 LLM 接入引用，无法删除。"
+    linked_error = "代理仍被监控任务、通知通道或 LLM 接入引用，无法删除。"
 
     @sensitive_variables()
     def make_form(self, obj, data):

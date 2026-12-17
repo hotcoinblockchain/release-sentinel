@@ -12,6 +12,8 @@ github_repo = RegexValidator(r"\A(?!\.{1,2}\Z)[A-Za-z0-9_.-]+\Z", "请输入 Git
 telegram_chat = RegexValidator(
     r"\A(?:-?[1-9][0-9]{0,15}|@[A-Za-z0-9_]{1,64})\Z", "请输入 Telegram 数字聊天 ID 或 @username。",
 )
+DINGTALK_STANDARD_CARD = "StandardCard"
+BARK_DEFAULT_SERVER_URL = "https://api.day.app"
 
 
 def channel_alias():
@@ -64,6 +66,14 @@ class WebhookChannel(models.Model):
         WEBHOOK = "webhook", "通用 Webhook"
         LARK = "lark", "飞书／Lark"
         TELEGRAM = "telegram", "Telegram"
+        DINGTALK = "dingtalk", "DingTalk"
+        BARK = "bark", "Bark"
+
+    class BarkLevel(models.TextChoices):
+        ACTIVE = "active", "active"
+        TIME_SENSITIVE = "timeSensitive", "timeSensitive"
+        PASSIVE = "passive", "passive"
+        CRITICAL = "critical", "critical"
 
     name = models.CharField("名称", max_length=150)
     alias = models.SlugField("通道别名", max_length=80, unique=True, default=channel_alias)
@@ -90,6 +100,25 @@ class WebhookChannel(models.Model):
     message_prefix = models.CharField("消息前缀", max_length=128, blank=True)
     chat_id = models.CharField("Telegram 聊天 ID", max_length=65, blank=True, validators=[telegram_chat])
     message_thread_id = models.PositiveIntegerField("Telegram 话题 ID", null=True, blank=True, validators=[MinValueValidator(1)])
+    dingtalk_app_key = models.CharField("AppKey / Client ID", max_length=256, blank=True)
+    encrypted_dingtalk_app_secret = models.TextField(blank=True, editable=False)
+    dingtalk_robot_code = models.CharField("Robot Code", max_length=256, blank=True)
+    dingtalk_open_conversation_id = models.CharField("群会话 ID", max_length=512, blank=True)
+    dingtalk_card_template_id = models.CharField(
+        "Card Template ID", max_length=256, choices=[(DINGTALK_STANDARD_CARD, DINGTALK_STANDARD_CARD)],
+        default=DINGTALK_STANDARD_CARD,
+    )
+    dingtalk_notes = models.TextField("备注", blank=True)
+    bark_server_url = models.CharField("Server URL", max_length=2048, blank=True, default=BARK_DEFAULT_SERVER_URL)
+    encrypted_bark_device_key = models.TextField(blank=True, editable=False)
+    bark_group = models.CharField("分组", max_length=128, blank=True, default="Release Sentinel")
+    bark_level = models.CharField("通知优先级", max_length=16, choices=BarkLevel, default=BarkLevel.ACTIVE)
+    bark_sound = models.CharField("铃声", max_length=128, blank=True)
+    bark_icon_url = models.CharField("图标 URL", max_length=2048, blank=True)
+    proxy = models.ForeignKey(
+        "system_settings.ProxyServer", verbose_name="代理", null=True, blank=True,
+        on_delete=models.PROTECT, related_name="notification_channels",
+    )
     target_revision = models.PositiveIntegerField(default=0)
     enabled = models.BooleanField("启用", default=True)
     is_default = models.BooleanField("全局默认通知通道", default=False, editable=False)
@@ -475,6 +504,8 @@ class Delivery(models.Model):
     next_attempt_at = models.DateTimeField("下次投递", default=timezone.now, null=True, blank=True)
     last_error = models.TextField("最后错误", blank=True)
     response_status = models.PositiveSmallIntegerField("HTTP 状态", null=True, blank=True)
+    upstream_request_id = models.CharField("上游请求标识", max_length=200, blank=True)
+    upstream_code = models.CharField("上游业务码", max_length=120, blank=True)
     created_at = models.DateTimeField("创建时间", auto_now_add=True)
     updated_at = models.DateTimeField("更新时间", auto_now=True)
 
@@ -489,6 +520,11 @@ class Delivery(models.Model):
 
     def __str__(self):
         return f"{self.channel} · {self.get_status_display()} #{self.pk}"
+
+    def get_status_display(self):
+        if self.status == self.Status.SENT and (self.upstream_request_id or self.upstream_code):
+            return "接口已接受"
+        return dict(self.Status.choices).get(self.status, self.status)
 
 
 class DeliveryCooldown(models.Model):

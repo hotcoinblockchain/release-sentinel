@@ -27,7 +27,12 @@ from unfold.widgets import UnfoldAdminTextInputWidget, UnfoldAdminTextareaWidget
 
 from sentinel.admin_labels import SOURCE_LABELS
 from sentinel.presentation_time import local_timestamp
+from sentinel.system_settings.models import ProxyServer
 
+from .channel_config import (
+    channel_bark_device_key, channel_dingtalk_app_secret, normalize_bark_icon_url, normalize_bark_server_url,
+    valid_native_channel_secret,
+)
 from .configuration import (
     GITHUB_RELEASE_NOTIFICATION_FIELDS,
     RELEASE_EMPHASIS_FIELDS,
@@ -56,6 +61,7 @@ from .delivery import ACTIVE_STATUSES, enqueue_test, retry_failed
 from .git_remote import git_transport, normalize_git_remote
 from .github_rate_limits import github_rate_deferral
 from .models import (
+    DINGTALK_STANDARD_CARD,
     CredentialReference,
     Delivery,
     Detection,
@@ -1636,6 +1642,18 @@ class UpdateEventAdmin(DeletableReadOnlyAdmin):
         return deleted, counts, permissions, protected
 
 
+DINGTALK_IDENTIFIERS = ("dingtalk_app_key", "dingtalk_robot_code", "dingtalk_open_conversation_id")
+DINGTALK_FIELDS = (
+    "dingtalk_app_key", "dingtalk_app_secret", "dingtalk_robot_code", "dingtalk_open_conversation_id",
+    "dingtalk_card_template_id", "dingtalk_notes",
+)
+BARK_CONNECTION_FIELDS = ("bark_server_url", "bark_device_key")
+BARK_NOTIFICATION_FIELDS = ("bark_group", "bark_level", "bark_sound", "bark_icon_url")
+NEW_CHANNEL_SECRET_FIELDS = {
+    "dingtalk_app_secret": "encrypted_dingtalk_app_secret",
+    "bark_device_key": "encrypted_bark_device_key",
+}
+
 CHANNEL_FIELDSETS = (
     (None, {"fields": ("name", "alias", "kind", "enabled", "is_default")}),
     ("通用 Webhook 与飞书／Lark", {
@@ -1650,6 +1668,20 @@ CHANNEL_FIELDSETS = (
         "fields": ("bot_token", "chat_id", "message_thread_id"),
         "classes": ("show-for-telegram",),
     }),
+    ("DingTalk · 群聊互动卡片", {
+        "fields": DINGTALK_FIELDS,
+        "description": "使用企业应用和机器人发送原生互动卡片。普通自定义机器人 Webhook URL 不能用于此接口。",
+        "classes": ("show-for-dingtalk",),
+    }),
+    ("Bark · 基本连接", {
+        "fields": BARK_CONNECTION_FIELDS,
+        "classes": ("show-for-bark",),
+    }),
+    ("Bark · 通知选项", {
+        "fields": BARK_NOTIFICATION_FIELDS,
+        "classes": ("show-for-bark",),
+    }),
+    ("网络", {"fields": ("proxy",), "classes": ("show-for-dingtalk", "show-for-bark")}),
 )
 
 
@@ -1669,27 +1701,49 @@ class WebhookChannelForm(forms.ModelForm):
         label="Bot Token", required=False, max_length=256,
         widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
     )
+    dingtalk_app_secret = forms.CharField(
+        label="AppSecret / Client Secret", required=False, max_length=1024,
+        widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
+    )
+    bark_device_key = forms.CharField(
+        label="Device Key", required=False, max_length=512,
+        widget=UnfoldAdminTextInputWidget(attrs={"autocomplete": "off"}),
+    )
+    proxy = forms.ModelChoiceField(
+        label="代理", queryset=ProxyServer.objects.none(), to_field_name="alias", required=False,
+        empty_label="未指定通道代理", widget=unfold_widgets.UnfoldAdminSelectWidget,
+        help_text="未指定通道代理时沿用 Worker 默认通知网络。",
+        error_messages={"invalid_choice": "请选择已启用的代理，或保留当前绑定的已停用代理。"},
+    )
 
     class Meta:
         model = WebhookChannel
         fields = (
             "name", "alias", "kind", "enabled", "webhook_url", "signing_secret",
             "bot_token", "chat_id", "message_thread_id", "message_prefix",
+            *DINGTALK_FIELDS, *BARK_CONNECTION_FIELDS, *BARK_NOTIFICATION_FIELDS, "proxy",
         )
         help_texts = {
             "alias": "用于任务配置的导入和导出。",
             "chat_id": "填写数字聊天 ID 或 @username。群组数字 ID 可为负数。",
             "message_thread_id": "填写正整数话题 ID，留空使用默认话题。",
             "message_prefix": "飞书／Lark 可选。机器人配置关键词时，可将关键词作为文本前缀。",
+            "dingtalk_card_template_id": "普通版群聊互动卡片使用固定模板 StandardCard。",
+            "bark_server_url": "填写 Bark 服务的 HTTP 或 HTTPS 基础地址。系统会追加 /push。",
+            "bark_level": "critical 的提醒行为取决于设备的系统权限和设置。",
         }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        for field in ("alias", "kind"):
+        for field in ("alias", "kind", "dingtalk_card_template_id", "bark_level"):
             if field in self.fields:
                 self.fields[field].required = False
-        for field in ("webhook_url", "signing_secret", "bot_token"):
+        for field in ("webhook_url", "signing_secret", "bot_token", *NEW_CHANNEL_SECRET_FIELDS):
             self.initial.pop(field, None)
+        if proxy := self.fields.get("proxy"):
+            proxy.queryset = ProxyServer.objects.filter(Q(enabled=True) | Q(pk=self.instance.proxy_id))
+            if self.instance.proxy_id:
+                self.initial["proxy"] = self.instance.proxy.alias
         if self.is_bound:
             self.discard_inactive_inputs()
         elif self.load_channel_values and self.instance.pk is not None:
@@ -1697,12 +1751,9 @@ class WebhookChannelForm(forms.ModelForm):
 
     def discard_inactive_inputs(self):
         kind = self.data.get(self.add_prefix("kind")) or self.instance.kind
-        active = f"{CONDITIONAL_PREFIX}{kind}"
         inactive_keys = [
             self.add_prefix(name)
-            for _, options in CHANNEL_FIELDSETS
-            if options.get("classes") and active not in options["classes"]
-            for name in options["fields"]
+            for name in inactive_configuration_fields(CHANNEL_FIELDSETS, kind)
             if self.add_prefix(name) in self.data
         ]
         if inactive_keys:
@@ -1718,6 +1769,12 @@ class WebhookChannelForm(forms.ModelForm):
             ("signing_secret", channel.encrypted_signing_secret, lambda: channel_signing_secret(channel)),
             ("bot_token", channel.encrypted_bot_token, lambda: channel_bot_token(channel, required=False)),
         )
+        if channel.kind == WebhookChannel.Kind.DINGTALK:
+            fields += (("dingtalk_app_secret", channel.encrypted_dingtalk_app_secret,
+                        lambda: channel_dingtalk_app_secret(channel, required=False)),)
+        elif channel.kind == WebhookChannel.Kind.BARK:
+            fields += (("bark_device_key", channel.encrypted_bark_device_key,
+                        lambda: channel_bark_device_key(channel, required=False)),)
         for name, ciphertext, load in fields:
             if name not in self.fields:
                 continue
@@ -1738,11 +1795,61 @@ class WebhookChannelForm(forms.ModelForm):
         kind = cleaned["kind"] or self.instance.kind
         cleaned["kind"] = kind
         preserve_hidden_fields(self, CHANNEL_FIELDSETS, kind)
+        if kind not in (WebhookChannel.Kind.DINGTALK, WebhookChannel.Kind.BARK) and "proxy" in cleaned:
+            cleaned["proxy"] = None
         if kind == WebhookChannel.Kind.TELEGRAM:
             self.clean_telegram_material()
+        elif kind == WebhookChannel.Kind.DINGTALK:
+            self.clean_dingtalk_material()
+        elif kind == WebhookChannel.Kind.BARK:
+            self.clean_bark_material()
         else:
             self.clean_webhook_material(kind)
         return cleaned
+
+    def provider_field_value(self, name):
+        if name in self.cleaned_data and self.add_prefix(name) not in self.data:
+            self.cleaned_data[name] = getattr(self.instance, name)
+        return self.cleaned_data.get(name)
+
+    def clean_dingtalk_material(self):
+        for name in DINGTALK_IDENTIFIERS:
+            if name in self.cleaned_data and not self.cleaned_data[name]:
+                self.add_error(name, "此字段为必填项。")
+        template = self.provider_field_value("dingtalk_card_template_id")
+        if template is not None and template != DINGTALK_STANDARD_CARD:
+            self.add_error("dingtalk_card_template_id", "普通版群聊互动卡片的模板 ID 必须为 StandardCard。")
+        self.clean_provider_secret("dingtalk_app_secret")
+
+    def clean_bark_material(self):
+        self.provider_field_value("bark_group")
+        if self.provider_field_value("bark_level") == "":
+            self.add_error("bark_level", "请选择通知优先级。")
+        for name, normalize in (("bark_server_url", normalize_bark_server_url), ("bark_icon_url", normalize_bark_icon_url)):
+            value = self.provider_field_value(name)
+            if value is not None:
+                try:
+                    self.cleaned_data[name] = normalize(value)
+                except ValueError as error:
+                    self.add_error(name, str(error))
+        self.clean_provider_secret("bark_device_key")
+
+    @sensitive_variables()
+    def clean_provider_secret(self, name):
+        if name not in self.cleaned_data:
+            return
+        secret = self.cleaned_data[name]
+        if not valid_native_channel_secret(secret):
+            self.add_error(name, "请输入有效的值，不能包含空白或控制字符。")
+        if self.errors:
+            return
+        field = NEW_CHANNEL_SECRET_FIELDS[name]
+        try:
+            ciphertext = replace_encrypted_value(secret, getattr(self.instance, field))
+        except SourceError as error:
+            self.add_error(None, str(error))
+        else:
+            setattr(self.instance, field, ciphertext)
 
     @sensitive_variables()
     def clean_telegram_material(self):
@@ -1843,7 +1950,7 @@ class WebhookChannelAdmin(ConditionalFieldsAdminMixin, ConfigurationDeletionAdmi
         form.load_channel_values = obj is not None and self.has_change_permission(request, obj)
         return form
 
-    @method_decorator(sensitive_post_parameters("webhook_url", "signing_secret", "bot_token"))
+    @method_decorator(sensitive_post_parameters("webhook_url", "signing_secret", "bot_token", *NEW_CHANNEL_SECRET_FIELDS))
     def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
         return super().changeform_view(request, object_id, form_url, extra_context)
 

@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.views.decorators.debug import sensitive_variables
 
+from sentinel.monitoring.channel_config import normalize_bark_icon_url, normalize_bark_server_url, valid_native_channel_secret
 from sentinel.monitoring.credentials import (
     MANAGED_FIELDS,
     decrypt_secret,
@@ -16,7 +17,9 @@ from sentinel.monitoring.notifiers import normalize_telegram_bot_token, normaliz
 from sentinel.monitoring.source_errors import SourceError
 
 from .backup_codec import BackupError, read_backup, seal_backup
-from .backup_resources import export_provider_rows, export_proxy_rows, restore_provider_rows, restore_proxy_rows
+from .backup_resources import (
+    backup_proxy_for_alias, export_provider_rows, export_proxy_rows, restore_provider_rows, restore_proxy_rows,
+)
 from .backup_tasks import REFERENCE_KINDS, export_task_rows, restore_task_rows
 
 
@@ -37,6 +40,23 @@ CHANNEL_REFERENCES = {
     "signing_credential": CredentialReference.Kind.SIGNING_SECRET,
     "bot_token_credential": CredentialReference.Kind.BOT_TOKEN,
 }
+NEW_CHANNEL_TEXT_FIELDS = {
+    WebhookChannel.Kind.DINGTALK: (
+        "dingtalk_app_key", "dingtalk_robot_code", "dingtalk_open_conversation_id", "dingtalk_card_template_id",
+        "dingtalk_notes",
+    ),
+    WebhookChannel.Kind.BARK: ("bark_server_url", "bark_group", "bark_level", "bark_sound", "bark_icon_url"),
+}
+NEW_CHANNEL_VALUES = {
+    WebhookChannel.Kind.DINGTALK: {"dingtalk_app_secret": "encrypted_dingtalk_app_secret"},
+    WebhookChannel.Kind.BARK: {"bark_device_key": "encrypted_bark_device_key"},
+}
+NEW_CHANNEL_ROW_FIELDS = {
+    kind: {*fields, *NEW_CHANNEL_VALUES[kind], "proxy"}
+    for kind, fields in NEW_CHANNEL_TEXT_FIELDS.items()
+}
+REQUIRED_DINGTALK_FIELDS = ("dingtalk_app_key", "dingtalk_robot_code", "dingtalk_open_conversation_id")
+CHANNEL_SECRET_LIMITS = {"dingtalk_app_secret": 1024, "bark_device_key": 512}
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,9 +81,12 @@ def _channel_row(channel):
     for field in CHANNEL_REFERENCES:
         reference = getattr(channel, field)
         row[field] = reference.alias if reference else None
-    for name, field in CHANNEL_VALUES.items():
+    for name, field in (CHANNEL_VALUES | NEW_CHANNEL_VALUES.get(channel.kind, {})).items():
         ciphertext = getattr(channel, field)
         row[name] = decrypt_secret(ciphertext) if ciphertext else ""
+    if channel.kind in NEW_CHANNEL_TEXT_FIELDS:
+        row.update({field: getattr(channel, field) for field in NEW_CHANNEL_TEXT_FIELDS[channel.kind]})
+        row["proxy"] = channel.proxy.alias if channel.proxy_id is not None else None
     return row
 
 
@@ -74,7 +97,8 @@ def _export_credentials():
 
 @sensitive_variables()
 def _export_channels():
-    return [_channel_row(channel) for channel in WebhookChannel.objects.select_related(*CHANNEL_REFERENCES).order_by("alias")]
+    channels = WebhookChannel.objects.select_related(*CHANNEL_REFERENCES, "proxy").order_by("alias")
+    return [_channel_row(channel) for channel in channels]
 
 
 @transaction.atomic
@@ -107,10 +131,14 @@ def create_backup(password: str, *, sections=None) -> bytes:
 
 
 @sensitive_variables()
-def _by_alias(rows, fields, label):
+def _by_alias(rows, fields, label, *, extra_fields=None):
     records = {}
     for index, row in enumerate(rows, start=1):
-        if not isinstance(row, dict) or set(row) != fields:
+        if not isinstance(row, dict):
+            raise BackupError(f"备份中的第 {index} 条{label}格式无效。")
+        kind = row.get("kind")
+        extended_fields = extra_fields.get(kind, ()) if extra_fields and isinstance(kind, str) else ()
+        if set(row) != fields.union(extended_fields):
             raise BackupError(f"备份中的第 {index} 条{label}格式无效。")
         alias = row["alias"]
         if not isinstance(alias, str) or not alias or len(alias) > 80:
@@ -159,13 +187,28 @@ def _restore_credentials(rows):
 
 @sensitive_variables()
 def _channel_configuration(row, credentials):
+    kind = row["kind"]
+    if not isinstance(kind, str):
+        raise BackupError("备份中的通知通道类型无效。")
+    provider_fields = NEW_CHANNEL_TEXT_FIELDS.get(kind, ())
+    provider_values = NEW_CHANNEL_VALUES.get(kind, {})
     if (
-        any(not isinstance(row[field], str) for field in (*CHANNEL_TEXT_FIELDS, *CHANNEL_VALUES))
+        any(not isinstance(row[field], str) for field in (
+            *CHANNEL_TEXT_FIELDS, *CHANNEL_VALUES, *provider_fields, *provider_values,
+        ))
         or any(type(row[field]) is not bool for field in CHANNEL_BOOLEAN_FIELDS)
         or (row["message_thread_id"] is not None and type(row["message_thread_id"]) is not int)
     ):
         raise BackupError("备份中的通知通道包含无效字段。")
-    config = {field: row[field] for field in CHANNEL_FIELDS}
+    if kind == WebhookChannel.Kind.DINGTALK and any(not row[field].strip() for field in REQUIRED_DINGTALK_FIELDS):
+        raise BackupError("备份中的钉钉应用或目标标识缺失。")
+    for field in provider_values:
+        value = row[field]
+        if len(value) > CHANNEL_SECRET_LIMITS[field] or not valid_native_channel_secret(value):
+            raise BackupError("备份中的通知通道认证值无效。")
+    config = {field: row[field] for field in (*CHANNEL_FIELDS, *provider_fields)}
+    if provider_fields:
+        config["proxy"] = backup_proxy_for_alias(row["proxy"])
     for field, kind in CHANNEL_REFERENCES.items():
         alias = row[field]
         if alias is None:
@@ -181,13 +224,22 @@ def _channel_configuration(row, credentials):
             normalize_telegram_bot_token(row["bot_token"])
     except ValueError:
         raise BackupError("备份中的 Webhook URL 或 Telegram Bot Token 无效。") from None
+    if kind == WebhookChannel.Kind.BARK:
+        try:
+            config["bark_server_url"] = normalize_bark_server_url(row["bark_server_url"])
+            config["bark_icon_url"] = normalize_bark_icon_url(row["bark_icon_url"])
+        except ValueError:
+            raise BackupError("备份中的 Bark 服务地址或图标 URL 无效。") from None
     return config
 
 
 @sensitive_variables()
 def _restore_channels(rows, credentials):
-    records = _by_alias(rows, {*CHANNEL_FIELDS, *CHANNEL_REFERENCES, *CHANNEL_VALUES}, "通知通道")
-    channels = WebhookChannel.objects.select_related(*CHANNEL_REFERENCES).in_bulk(records, field_name="alias")
+    records = _by_alias(
+        rows, {*CHANNEL_FIELDS, *CHANNEL_REFERENCES, *CHANNEL_VALUES}, "通知通道",
+        extra_fields=NEW_CHANNEL_ROW_FIELDS,
+    )
+    channels = WebhookChannel.objects.select_related(*CHANNEL_REFERENCES, "proxy").in_bulk(records, field_name="alias")
     created = 0
     for alias, row in records.items():
         config = _channel_configuration(row, credentials)
@@ -200,7 +252,7 @@ def _restore_channels(rows, credentials):
         if channel.is_default and WebhookChannel.objects.filter(is_default=True).exists():
             raise BackupError("备份中的全局默认通道与当前设置冲突。")
         _validate_record(channel, "通知通道")
-        for name, field in CHANNEL_VALUES.items():
+        for name, field in (CHANNEL_VALUES | NEW_CHANNEL_VALUES.get(channel.kind, {})).items():
             if value := row[name]:
                 setattr(channel, field, encrypt_secret(value))
         channel.save(force_insert=True)

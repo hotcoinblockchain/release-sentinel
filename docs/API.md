@@ -160,10 +160,15 @@ api "$BASE/proxies/?alias=local-proxy"
 
 ### 创建并引用通知通道
 
-创建时 `name` 为必填字符串。可设置字符串 `alias` 和布尔值 `enabled`，省略时分别由服务端生成和设为 `true`。字符串 `kind` 可为 `webhook`（默认）、`lark` 或 `telegram`。
+创建时 `name` 为必填字符串。可设置字符串 `alias` 和布尔值 `enabled`，省略时分别由服务端生成和设为 `true`。字符串 `kind` 可为 `webhook`（默认）、`lark`、`telegram`、`dingtalk` 或 `bark`。
 
 - `webhook` 和 `lark` 必填 HTTP(S) 字符串 `webhook_url`。Lark 可选字符串 `signing_secret`、`message_prefix`。
 - `telegram` 必填字符串 `bot_token`、`chat_id`，可选正整数或 `null` 的 `message_thread_id`。
+- `dingtalk` 必填字符串 `dingtalk_app_key`、`dingtalk_app_secret`、`dingtalk_robot_code`、`dingtalk_open_conversation_id`，可选字符串 `dingtalk_notes`。`dingtalk_card_template_id` 可省略，固定为 `StandardCard`。
+- `bark` 必填字符串 `bark_device_key`。`bark_server_url` 是 HTTP(S) 基础地址，默认 `https://api.day.app`。`bark_group` 默认 `Release Sentinel`。`bark_level` 可取 `active`（默认）、`timeSensitive`、`passive`、`critical`。`bark_sound` 和 HTTP(S) 的 `bark_icon_url` 可留空。
+- `dingtalk` 和 `bark` 可设置启用的代理别名 `proxy`，设为 `null` 时沿用 Worker 的默认通知网络。它是通道自己的网络配置。钉钉获取应用 Token 和发送卡片都使用此代理。
+
+通道 API 与后台表单使用相同的校验。`dingtalk_app_secret` 和 `bark_device_key` 为写入字段，API 响应包含其余连接配置，实际密钥可在有权限的管理后台编辑页查看。PATCH 省略字段时保留原值。已有待投递或重试记录时，修改通道目标仍受投递快照保护。
 
 ```bash
 channel=$(api -X POST "$BASE/channels/" -d '{
@@ -177,7 +182,25 @@ channel_alias=$(jq -er '.alias' <<< "$channel")
 api --get "$BASE/channels/" --data-urlencode "alias=$channel_alias"
 ```
 
-`POST channels/{id}/test/` 可测试通道，包括已停用的通道。测试和通过 `POST` 或 `DELETE channels/{id}/default/` 设置或清除默认通道都需要 `monitoring.change_webhookchannel`。
+```bash
+api -X POST "$BASE/channels/" -d '{
+  "name":"示例钉钉群", "alias":"release-dingtalk", "kind":"dingtalk",
+  "dingtalk_app_key":"replace-with-client-id",
+  "dingtalk_app_secret":"replace-with-client-secret",
+  "dingtalk_robot_code":"replace-with-robot-code",
+  "dingtalk_open_conversation_id":"replace-with-open-conversation-id"
+}'
+api -X POST "$BASE/channels/" -d '{
+  "name":"示例 Bark 设备", "alias":"release-bark", "kind":"bark",
+  "bark_server_url":"https://bark.example.invalid",
+  "bark_device_key":"replace-with-device-key",
+  "bark_level":"timeSensitive"
+}'
+```
+
+在任务的 `channels` 列表中使用各通道的 `alias`，例如 `["release-lark", "release-dingtalk", "release-bark"]`。单条新建、PATCH、批量 upsert、dry-run 和任务 JSON 导入导出都使用别名。每个绑定通道独立投递，同一类型可同时绑定多个别名。显式空列表取消所有绑定。
+
+`POST channels/{id}/test/` 可显式排队测试通道，包括已停用的通道。保存或读取配置只操作配置。测试投递自带测试标识，无正式版本事件。根据响应的 `queue_record_id` 或 `delivery_id` 查询本次结果。钉钉的 `processQueryKey` 表示卡片请求受理，Bark 以 HTTP 成功且业务 `code` 为 `200` 表示请求受理。两种回执均需结合客户端确认实际显示。测试和通过 `POST` 或 `DELETE channels/{id}/default/` 设置或清除默认通道都需要 `monitoring.change_webhookchannel`。 [查询本次排队结果](#查询本次排队结果)
 
 ### 创建并引用共享凭据
 
@@ -326,7 +349,7 @@ api "$BASE/events/$event_id/" | jq '.release_summary'
 
 正式检查产生符合条件的 Release 或首次观测事件时会安排自动摘要，GitHub 的预发布事件也支持。首轮只为选中的 Release 安排一次摘要，各通道共用。HTTP 304 的有效缓存也可产生事件。缓存只有摘录时，摘要按事件保存的 GitHub Release ID 或 GitLab tag 补取正文。静默建基线、无新事件的检查、连接测试、配置保存、预检查、浏览历史、投递重试与人工补发均不调用模型。`input_truncated` 表示摘要采用截断输入。GitHub 通知的 256 字符原文摘录由 `detections.release.notify_release_notes` 控制，GitLab 发布说明存在时会显示摘录。
 
-各通道等待该事件的摘要结果或回退决定。成功时 Telegram 和飞书／Lark 添加「AI 摘要」，通用 Webhook 增加独立的 `release_summary`。原 Release 链接照常保留。摘要为空、失败、超时或停用时按原通知配置继续投递，检测结果照常保存。
+各通道等待该事件的摘要结果或回退决定。成功时 Telegram、飞书／Lark 和钉钉添加「AI 摘要」，Bark 在移动通知正文优先使用摘要，通用 Webhook 增加独立的 `release_summary`。原 Release 链接照常保留。摘要为空、失败、超时或停用时按原通知配置继续投递，检测结果照常保存。
 
 Worker 在独立的处理线程内安排摘要，每条事件自动尝试一次，最多同时调用一个模型。等待期限从发现事件开始计算，包含排队时间。模型在期限内完成且事件尚未回退或取消时，即使短暂的数据库写入延迟跨过期限，也会采用摘要。实际超过期限时按原内容回退。回退、取消或删除之后返回的结果不改变已确定的内容。重启后，仍在期限内的 `pending` 记录可以继续，`running` 记录以执行中断结束。重试和补发复用既有内容，已生成的摘要随事件保留。
 
@@ -433,9 +456,9 @@ PY
 | `detections/` | `detections/{id}/` | `task_id`、`kind`、`enabled` | 检测项 ID、任务 ID、规则、基线代次与检测状态 |
 | `observations/` | `observations/{id}/` | `task_id`、`detection_id`、`generation` | 观测 ID、任务和检测项 ID、基线代次、`key`、`value` 和观测时间 |
 | `events/` | `events/{uuid}/` | `task_id`、`detection_id`、`event_type`、`source`、`kind` | `id`（UUID）、`task_id`、`config_id`、`task_name`、`repository`、`detection_id`、`source`、`kind`、`event_type`、`incident_id`、`old_value`、`new_value`、`details`、`url`、`discovered_at`、`upstream_at` |
-| `deliveries/` | `deliveries/{id}/` | `task_id`、`event_id`（UUID）、`channel_id`、`status` | `id`、`task_id`、`task_name`、`config_id`、`event_id`、`channel_id`、`status`、`attempts`、`cycle_attempts`、`manual_retries`、`last_manual_retry_at`、`next_attempt_at`、`last_error`、`response_status`、`created_at`、`updated_at` |
+| `deliveries/` | `deliveries/{id}/` | `task_id`、`event_id`（UUID）、`channel_id`、`status` | `id`、`task_id`、`task_name`、`config_id`、`event_id`、`channel_id`、`status`、`attempts`、`cycle_attempts`、`manual_retries`、`last_manual_retry_at`、`next_attempt_at`、`last_error`、`response_status`、`upstream_request_id`、`upstream_code`、`created_at`、`updated_at` |
 
-事件可按首次观测（`initial_observation`）、发布（`release_published`）、故障（`source_failed`）、恢复（`source_recovered`）等类型筛选，完整枚举见 OpenAPI。首次观测事件包含观测时的当前值，旧值为空，发现时间和上游时间独立记录。事件由 Worker 产生。投递状态包括 `pending`、`retry`、`sent`、`failed`、`canceled`。通知通道测试的投递可无事件和任务，按 `channel_id` 或本次测试的队列记录定位。
+事件可按首次观测（`initial_observation`）、发布（`release_published`）、故障（`source_failed`）、恢复（`source_recovered`）等类型筛选，完整枚举见 OpenAPI。首次观测事件包含观测时的当前值，旧值为空，发现时间和上游时间独立记录。事件由 Worker 产生。投递状态包括 `pending`、`retry`、`sent`、`failed`、`canceled`。钉钉和 Bark 的 `sent` 表示上游受理，回执可查看 `upstream_request_id`、`upstream_code`。通知通道测试的投递可无事件和任务，按 `channel_id` 或本次测试的队列记录定位。
 
 ```bash
 api "$BASE/events/?task_id=17&event_type=release_published"
@@ -452,3 +475,5 @@ api -X POST "$BASE/deliveries/56/retry/"
 ## 升级
 
 升级前停止旧 Web 和 Worker，备份原 SQLite 文件，更新安装并保留原数据库路径和凭据密钥。执行 `release-sentinel migrate --noinput` 后启动服务。首次部署管理 API 时由超级管理员创建 Key。输出参数迁移为已有 LLM 接入填入 `max_tokens`。`monitoring.0015_initial_observation` 将现有任务的首次通知开关关闭，并结束全部现有检测项的首次资格，包括仍未成功检查的旧检测项。原基线、事件、绑定、缓存与投递记录继续保留。
+
+`monitoring.0017_dingtalk_bark_channels` 增加两种通道的配置和投递回执字段。已有通道及投递沿用原标识与目标，已有投递的两个新回执字段初始为空字符串。

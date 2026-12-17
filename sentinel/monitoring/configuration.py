@@ -339,6 +339,14 @@ def rebaseline_detections(detection_ids):
 
 
 def channel_target(channel):
+    if channel.kind == WebhookChannel.Kind.DINGTALK:
+        return (
+            channel.kind, channel.dingtalk_app_key, channel.encrypted_dingtalk_app_secret,
+            channel.dingtalk_robot_code, channel.dingtalk_open_conversation_id, channel.dingtalk_card_template_id,
+            channel.proxy_id,
+        )
+    if channel.kind == WebhookChannel.Kind.BARK:
+        return channel.kind, channel.bark_server_url, channel.encrypted_bark_device_key, channel.proxy_id
     if channel.kind == WebhookChannel.Kind.TELEGRAM:
         if channel.encrypted_bot_token:
             reference = ("stored", channel.encrypted_bot_token)

@@ -172,6 +172,55 @@ class ConfigurationBackupTests(TestCase):
             self.assertEqual(decrypt_secret(model.encrypted_api_key), model_key)
             self.assertEqual(restore_backup(backup, self.password), RestoreResult(0, 0, 0))
 
+    def test_portable_restore_preserves_dingtalk_and_bark_connections(self):
+        app_secret = "fixture-dingtalk-app-secret"
+        device_key = "fixture-bark-device-key"
+        proxy = ProxyServer.objects.create(
+            name="Notification proxy", alias="notification-proxy", host="proxy.example.test", port=8080, enabled=False,
+        )
+        dingtalk = WebhookChannel.objects.create(
+            name="DingTalk", alias="dingtalk", kind=WebhookChannel.Kind.DINGTALK, proxy=proxy,
+            dingtalk_app_key="ding-application", encrypted_dingtalk_app_secret=encrypt_secret(app_secret),
+            dingtalk_robot_code="ding-bot", dingtalk_open_conversation_id="cid-fixture", dingtalk_notes="Test group",
+        )
+        bark = WebhookChannel.objects.create(
+            name="Bark", alias="bark", kind=WebhookChannel.Kind.BARK, proxy=proxy,
+            bark_server_url="https://bark.example.test/notices", encrypted_bark_device_key=encrypt_secret(device_key),
+            bark_group="Node upgrades", bark_level="timeSensitive", bark_sound="minuet",
+            bark_icon_url="https://bark.example.test/icon.png",
+        )
+        self.task.channels.add(dingtalk, bark)
+        backup = create_backup(self.password)
+        self.assertNotIn(app_secret.encode(), backup)
+        self.assertNotIn(device_key.encode(), backup)
+
+        Delivery.objects.all().delete()
+        UpdateEvent.objects.all().delete()
+        MonitorTask.objects.all().delete()
+        WebhookChannel.objects.all().delete()
+        CredentialReference.objects.all().delete()
+        ProxyServer.objects.all().delete()
+
+        with override_settings(CREDENTIAL_KEY=Fernet.generate_key()):
+            self.assertEqual(restore_backup(backup, self.password), RestoreResult(3, 5, 1, proxies=1))
+            channels = MonitorTask.objects.get(config_id=self.task.config_id).channels
+            self.assertCountEqual(channels.values_list("alias", flat=True), ["lark", "telegram", "dingtalk", "bark"])
+            restored_dingtalk = channels.get(alias="dingtalk")
+            self.assertEqual(restored_dingtalk.dingtalk_open_conversation_id, "cid-fixture")
+            self.assertEqual(restored_dingtalk.dingtalk_card_template_id, "StandardCard")
+            self.assertEqual(restored_dingtalk.dingtalk_notes, "Test group")
+            self.assertEqual(decrypt_secret(restored_dingtalk.encrypted_dingtalk_app_secret), app_secret)
+            self.assertNotEqual(restored_dingtalk.encrypted_dingtalk_app_secret, dingtalk.encrypted_dingtalk_app_secret)
+            restored_bark = channels.get(alias="bark")
+            self.assertEqual(restored_bark.bark_server_url, "https://bark.example.test/notices")
+            self.assertEqual(restored_bark.bark_level, "timeSensitive")
+            self.assertEqual(decrypt_secret(restored_bark.encrypted_bark_device_key), device_key)
+            self.assertNotEqual(restored_bark.encrypted_bark_device_key, bark.encrypted_bark_device_key)
+            self.assertEqual(restored_bark.proxy, restored_dingtalk.proxy)
+            self.assertEqual(restored_bark.proxy.alias, "notification-proxy")
+            self.assertFalse(restored_bark.proxy.enabled)
+            self.assertEqual(restore_backup(backup, self.password), RestoreResult(0, 0, 0))
+
     def test_sections_are_independent_and_restored_tasks_use_existing_dependencies(self):
         self.task.channels.remove(self.telegram)
         backup = create_backup(self.password, sections=["tasks"])

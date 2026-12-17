@@ -2,7 +2,8 @@ from django.http import JsonResponse
 from django.views.decorators.http import require_safe
 
 from sentinel.monitoring.models import (
-    CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, ReleaseSummary, UpdateEvent, WebhookChannel,
+    DINGTALK_STANDARD_CARD, CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, ReleaseSummary,
+    UpdateEvent, WebhookChannel,
 )
 from sentinel.monitoring.release_emphasis import GROUP_LABELS, MAX_KEYWORD_LENGTH, MAX_KEYWORDS_PER_GROUP
 from sentinel.monitoring.source_config import GITHUB_RELEASE_DEFAULT_SCAN_PAGES, GITHUB_RELEASE_MAX_SCAN_PAGES
@@ -107,11 +108,34 @@ def resource_schemas():
     def alias_field(model):
         return {**TEXT, "pattern": r"^[-_a-zA-Z0-9]+$", "maxLength": model._meta.get_field("alias").max_length}
 
+    def channel_text(name, **options):
+        return {**TEXT, "maxLength": WebhookChannel._meta.get_field(name).max_length, **options}
+
     fields = {
         "Channel": {
             "name": TEXT, "alias": alias_field(WebhookChannel), "kind": choice(WebhookChannel.Kind.values),
             "enabled": BOOLEAN, "webhook_url": SECRET, "signing_secret": SECRET, "message_prefix": TEXT,
             "bot_token": SECRET, "chat_id": TEXT, "message_thread_id": nullable({**INTEGER, "minimum": 1}),
+            "dingtalk_app_key": channel_text("dingtalk_app_key", minLength=1),
+            "dingtalk_app_secret": {**SECRET, "minLength": 1, "maxLength": 1024},
+            "dingtalk_robot_code": channel_text("dingtalk_robot_code", minLength=1),
+            "dingtalk_open_conversation_id": channel_text("dingtalk_open_conversation_id", minLength=1),
+            "dingtalk_card_template_id": {
+                **choice((DINGTALK_STANDARD_CARD,)), "description": "钉钉普通版群聊互动卡片使用的固定模板。",
+            },
+            "dingtalk_notes": TEXT,
+            "bark_server_url": channel_text(
+                "bark_server_url", format="uri", description="Bark 服务器基础地址。发送时追加 /push。",
+            ),
+            "bark_device_key": {**SECRET, "minLength": 1, "maxLength": 512},
+            "bark_group": channel_text("bark_group"),
+            "bark_level": {
+                **choice(WebhookChannel.BarkLevel.values), "description": "critical 的提醒行为取决于设备权限和设置。",
+            },
+            "bark_sound": channel_text("bark_sound"),
+            "bark_icon_url": channel_text("bark_icon_url", description="HTTP 或 HTTPS 图标地址，空字符串清空。"),
+            "proxy": {**nullable(alias_field(ProxyServer)),
+                      "description": "钉钉和 Bark 可指定代理别名，null 表示沿用 Worker 默认通知网络。"},
         },
         "Credential": {
             "name": TEXT, "kind": {**TEXT, "enum": ["token", "ssh_key", "account"]},
@@ -135,6 +159,18 @@ def resource_schemas():
         ]
         return schema
 
+    channel_create = create("Channel", (
+        ("webhook", ("webhook_url",)),
+        ("lark", ("kind", "webhook_url")),
+        ("telegram", ("kind", "bot_token", "chat_id")),
+        ("dingtalk", ("kind", "dingtalk_app_key", "dingtalk_app_secret", "dingtalk_robot_code", "dingtalk_open_conversation_id")),
+        ("bark", ("kind", "bark_device_key")),
+    ))
+    for field in ("dingtalk_card_template_id", "bark_server_url", "bark_group", "bark_level"):
+        channel_create["properties"][field] = {
+            **fields["Channel"][field], "default": WebhookChannel._meta.get_field(field).get_default(),
+        }
+
     responses = {
         "Channel": {"is_default": BOOLEAN, "created_at": TIME, "updated_at": TIME},
         "Credential": {"alias": TEXT, "kind": choice(CredentialReference.Kind.values)},
@@ -149,11 +185,7 @@ def resource_schemas():
             })
             for name, properties in fields.items()
         },
-        "ChannelCreate": create("Channel", (
-            ("webhook", ("webhook_url",)),
-            ("lark", ("kind", "webhook_url")),
-            ("telegram", ("kind", "bot_token", "chat_id")),
-        )),
+        "ChannelCreate": channel_create,
         "CredentialCreate": create("Credential", (
             ("token", ("token",)),
             ("ssh_key", ("kind", "private_key")),
@@ -197,7 +229,8 @@ def history_schemas():
             "event_id": nullable(UUID), "channel_id": ID, "status": choice(Delivery.Status.values),
             "attempts": INTEGER, "cycle_attempts": INTEGER, "manual_retries": INTEGER,
             "last_manual_retry_at": nullable(TIME), "next_attempt_at": nullable(TIME),
-            "last_error": TEXT, "response_status": nullable(INTEGER), "created_at": TIME, "updated_at": TIME,
+            "last_error": TEXT, "response_status": nullable(INTEGER), "upstream_request_id": TEXT, "upstream_code": TEXT,
+            "created_at": TIME, "updated_at": TIME,
         }),
     }
 

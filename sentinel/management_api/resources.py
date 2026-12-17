@@ -71,7 +71,7 @@ class DeliverySerializer(serializers.ModelSerializer):
         model = Delivery
         fields = ("id", "task_id", "task_name", "config_id", "event_id", "channel_id", "status", "attempts",
                   "cycle_attempts", "manual_retries", "last_manual_retry_at", "next_attempt_at", "last_error",
-                  "response_status", "created_at", "updated_at")
+                  "response_status", "upstream_request_id", "upstream_code", "created_at", "updated_at")
 
 
 class QueueRecordSerializer(serializers.ModelSerializer):

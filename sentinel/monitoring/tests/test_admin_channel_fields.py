@@ -9,6 +9,7 @@ from django.utils.html import escape
 
 from sentinel.monitoring.credentials import decrypt_secret, encrypt_secret
 from sentinel.monitoring.models import CredentialReference, Delivery, WebhookChannel
+from sentinel.system_settings.models import ProxyServer
 
 
 @override_settings(CREDENTIAL_KEY=Fernet.generate_key())
@@ -203,3 +204,70 @@ class NotificationChannelFieldTests(TestCase):
         with patch("sentinel.monitoring.admin.channel_bot_token", side_effect=AssertionError("Unexpected secret fetch")):
             response = self.client.get(self.edit_url)
         self.assertNotContains(response, "12345:stored-token")
+
+    def test_dingtalk_form_validates_and_refills_direct_configuration(self):
+        add_url = reverse("admin:monitoring_webhookchannel_add")
+        proxy = ProxyServer.objects.create(name="Corporate proxy", alias="corporate", host="proxy.example.test", port=8080)
+        data = {
+            "name": "DingTalk releases", "alias": "dingtalk-releases", "kind": "dingtalk", "enabled": "on",
+            "dingtalk_app_key": "ding-app-key", "dingtalk_app_secret": "test-ding-secret",
+            "dingtalk_robot_code": "ding-robot", "dingtalk_open_conversation_id": "cid-test-group",
+            "dingtalk_notes": "示例群机器人", "proxy": proxy.alias,
+        }
+        invalid = self.client.post(add_url, {**data, "dingtalk_card_template_id": "unsupported-template"})
+        self.assertIn("dingtalk_card_template_id", invalid.context["adminform"].form.errors)
+        self.assertContains(invalid, data["dingtalk_app_secret"])
+        self.assertRedirects(self.client.post(add_url, data), self.list_url)
+        channel = WebhookChannel.objects.get(alias=data["alias"])
+        self.assertEqual(channel.dingtalk_card_template_id, "StandardCard")
+        self.assertEqual(channel.proxy, proxy)
+        self.assertEqual(decrypt_secret(channel.encrypted_dingtalk_app_secret), data["dingtalk_app_secret"])
+        self.assertFalse(Delivery.objects.filter(channel=channel).exists())
+        edit_url = reverse("admin:monitoring_webhookchannel_change", args=[channel.pk])
+        response = self.client.get(edit_url)
+        self.assertContains(response, 'type="text" name="dingtalk_app_secret"')
+        self.assertContains(response, data["dingtalk_app_secret"])
+        self.assertContains(response, "普通自定义机器人 Webhook URL 不能用于此接口")
+        self.assertEqual(response.context["adminform"].form["proxy"].value(), proxy.alias)
+        self.assertRedirects(self.client.post(edit_url, {
+            **data, "dingtalk_app_secret": "replacement-ding-secret", "proxy": "", "bark_level": "invalid-inactive-level",
+        }), self.list_url)
+        channel.refresh_from_db()
+        self.assertEqual(decrypt_secret(channel.encrypted_dingtalk_app_secret), "replacement-ding-secret")
+        self.assertIsNone(channel.proxy_id)
+        self.assertEqual(channel.bark_level, "active")
+
+    def test_bark_form_defaults_groups_and_refills_device_key(self):
+        add_url = reverse("admin:monitoring_webhookchannel_add")
+        data = {
+            "name": "Bark releases", "alias": "bark-releases", "kind": "bark", "enabled": "on",
+            "bark_device_key": "bark-device-test-key",
+        }
+        invalid = self.client.post(add_url, {**data, "bark_server_url": "https://bark.example.test?key=bad"})
+        self.assertIn("bark_server_url", invalid.context["adminform"].form.errors)
+        self.assertRedirects(self.client.post(add_url, data), self.list_url)
+        channel = WebhookChannel.objects.get(alias=data["alias"])
+        self.assertEqual(channel.bark_server_url, "https://api.day.app")
+        self.assertEqual(channel.bark_group, "Release Sentinel")
+        self.assertEqual(channel.bark_level, "active")
+        self.assertEqual(decrypt_secret(channel.encrypted_bark_device_key), data["bark_device_key"])
+        edit_url = reverse("admin:monitoring_webhookchannel_change", args=[channel.pk])
+        response = self.client.get(edit_url)
+        for value in ('type="text" name="bark_device_key"', data["bark_device_key"], "Bark · 基本连接", "Bark · 通知选项"):
+            self.assertContains(response, value)
+        response = self.client.post(edit_url, {
+            **data, "bark_server_url": "https://bark.example.test/instance", "bark_level": "critical",
+            "bark_group": "", "bark_sound": "alarm", "bark_icon_url": "https://bark.example.test/icon.png",
+        })
+        self.assertRedirects(response, self.list_url)
+        channel.refresh_from_db()
+        self.assertEqual(channel.bark_server_url, "https://bark.example.test/instance")
+        self.assertEqual(channel.bark_level, "critical")
+        self.assertEqual(channel.bark_group, "")
+        self.assertEqual(channel.bark_sound, "alarm")
+        self.assertEqual(channel.bark_icon_url, "https://bark.example.test/icon.png")
+
+        viewer = get_user_model().objects.create_user("bark-viewer", is_staff=True)
+        viewer.user_permissions.add(Permission.objects.get(codename="view_webhookchannel"))
+        self.client.force_login(viewer)
+        self.assertNotContains(self.client.get(edit_url), data["bark_device_key"])
