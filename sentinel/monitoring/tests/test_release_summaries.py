@@ -491,7 +491,7 @@ class ReleaseSummaryMigrationTests(TransactionTestCase):
         item = Detection.objects.only("generation", "initialized_at", "last_value").get(pk=detection.pk)
         self.assertEqual((item.generation, item.initialized_at, item.last_value), (7, now, value))
         self.assertEqual(UpdateEvent.objects.get(pk=event.pk).summary_result()["status"], "not_generated")
-        self.assertEqual(Delivery.objects.get(pk=delivery.pk).payload, payload)
+        self.assertEqual(Delivery.objects.only("payload").get(pk=delivery.pk).payload, payload)
         entry = RequestCache.objects.get(pk=cache.pk)
         self.assertEqual((entry.etag, entry.payload), (cache.etag, cache.payload))
 
