@@ -2,14 +2,14 @@ import json
 import logging
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from threading import Event, Thread
 
 from django.db import OperationalError, close_old_connections, connections, transaction
 from django.utils import timezone
 
-from sentinel.system_settings.llm import generate, snapshot_provider
+from sentinel.system_settings.llm import LLMError, generate, snapshot_provider
 
 from .github_rate_limits import github_rate_deferrals
 from .models import Delivery, Detection, MonitorTask, ReleaseSummary
@@ -111,6 +111,13 @@ def _claim_summary():
         except SourceError as error:
             _end_waiting(queryset, Status.FAILED, f"{error.category}: {error}"[:500])
             continue
+        # A pending job with captured input and a pinned model is the second and final attempt.
+        # Legacy jobs deferred during GitHub input retrieval have no body yet.
+        if summary.input_body is not None and summary.model_name:
+            if summary.model_name != config.fallback_model or summary.model_name == config.model:
+                _end_waiting(queryset, Status.CANCELED, "备用摘要模型配置已变更。")
+                continue
+            config = replace(config, model=summary.model_name, fallback_model="")
         summary.started_at = now
         summary.status = Status.RUNNING
         summary.model_name = config.model
@@ -176,6 +183,16 @@ def _generate_summary(summary, config, collector):
                           timeout_seconds=min(remaining, config.timeout_seconds))
         return SummaryOutcome(Status.SUCCEEDED, body=body, truncated=truncated, text=result.text, model=result.model)
     except SourceError as error:
+        if (
+            isinstance(error, LLMError) and error.allows_model_switch
+            and config.fallback_model and config.fallback_model != config.model
+            and timezone.now() < summary.deadline_at
+        ):
+            # Re-enter the deadline-ordered queue instead of occupying the only worker.
+            return SummaryOutcome(
+                Status.PENDING, f"{error.category}: 主模型未生成摘要，等待备用模型。",
+                body, truncated, model=config.fallback_model,
+            )
         return SummaryOutcome(Status.FAILED, f"{error.category}: {error}"[:500], body, truncated)
 
 
@@ -205,7 +222,7 @@ def _store_outcome(event_id, outcome, completed_at):
     else:
         fields.update(status=outcome.status, error=outcome.error)
         if outcome.status == Status.PENDING:
-            fields.update(started_at=None, finished_at=None)
+            fields.update(started_at=None, finished_at=None, model_name=outcome.model)
         if outcome.body is not None:
             fields.update(input_body=outcome.body, input_truncated=outcome.truncated)
         if outcome.status == Status.SUCCEEDED:

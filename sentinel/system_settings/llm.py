@@ -23,10 +23,21 @@ MAX_TEXT_CHARS = 32000
 
 
 class LLMError(SourceError):
-    def __init__(self, category, message):
+    def __init__(self, category, message, *, status_code=None, retry_after=None):
         super().__init__(category, message)
         self.message = message
         self.elapsed_ms = 0
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+    @property
+    def allows_model_switch(self):
+        # The alternate model uses the same endpoint. Respect explicit backpressure.
+        if self.retry_after:
+            return False
+        if self.category == "http":
+            return self.status_code in (408, 500, 502, 503, 504)
+        return self.category in ("empty_output", "invalid_response", "network", "rate_limited", "timeout")
 
 
 @dataclass(frozen=True)
@@ -39,6 +50,7 @@ class ModelConfig:
     max_input_chars: int
     max_output_tokens: int
     output_token_parameter: str
+    fallback_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -91,11 +103,11 @@ def snapshot_provider(provider):
         endpoint = f"{endpoint}/chat/completions"
     return ModelConfig(
         endpoint, provider.model, api_key, proxy, provider.timeout_seconds, provider.max_input_chars,
-        provider.max_output_tokens, provider.output_token_parameter,
+        provider.max_output_tokens, provider.output_token_parameter, provider.fallback_model,
     )
 
 
-def _check_status(status):
+def _check_status(status, *, retry_after=None):
     if 200 <= status < 300:
         return
     if status in (401, 403):
@@ -103,10 +115,10 @@ def _check_status(status):
     if status == 407:
         raise LLMError("proxy", "模型服务的代理要求认证（HTTP 407）。")
     if status == 429:
-        raise LLMError("rate_limited", "模型服务限流（HTTP 429）。")
+        raise LLMError("rate_limited", "模型服务限流（HTTP 429）。", status_code=status, retry_after=retry_after)
     if 300 <= status < 400:
         raise LLMError("redirect", f"模型服务返回重定向（HTTP {status}）。")
-    raise LLMError("http", f"模型服务返回 HTTP {status}。")
+    raise LLMError("http", f"模型服务返回 HTTP {status}。", status_code=status, retry_after=retry_after)
 
 
 @sensitive_variables()
@@ -117,7 +129,7 @@ async def _request(method, endpoint, *, proxy, api_key, timeout, max_reply_bytes
         headers["Authorization"] = f"Bearer {api_key}"
     async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=timeout, **options) as http:
         async with http.stream(method, endpoint, headers=headers, **request_options) as response:
-            _check_status(response.status_code)
+            _check_status(response.status_code, retry_after=response.headers.get("Retry-After"))
             body = bytearray()
             async with aclosing(response.aiter_bytes(chunk_size=8192)) as chunks:
                 async for chunk in chunks:

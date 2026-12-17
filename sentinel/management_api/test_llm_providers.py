@@ -83,6 +83,24 @@ class LLMProviderAPITests(TestCase):
         self.assertEqual(self.client.get(detail).status_code, 404)
         generate.assert_not_called()
 
+    def test_optional_fallback_model_is_preserved_validated_and_clearable(self):
+        created = self.create()
+        self.assertEqual(created["fallback_model"], "")
+        detail = f"{self.path}{created['id']}/"
+        for invalid in ("sample", "bad\nmodel", "x" * 201, 42, None):
+            response = self.client.patch(detail, {"fallback_model": invalid}, format="json")
+            self.assertEqual(response.status_code, 400, response.data)
+            self.assertIn("fallback_model", response.data)
+        updated = self.client.patch(detail, {"fallback_model": "vendor/backup:free"}, format="json")
+        self.assertEqual(updated.data["fallback_model"], "vendor/backup:free")
+        renamed = self.client.patch(detail, {"name": "Renamed"}, format="json")
+        self.assertEqual(renamed.data["fallback_model"], "vendor/backup:free")
+        self.assertEqual(self.client.patch(detail, {"model": "vendor/backup:free"}, format="json").status_code, 400)
+        cleared = self.client.patch(detail, {"fallback_model": ""}, format="json")
+        self.assertEqual(cleared.data["fallback_model"], "")
+        schema = self.client.get("/api/v1/openapi.json").json()["components"]["schemas"]
+        self.assertEqual(schema["LLMProviderCreate"]["properties"]["fallback_model"]["default"], "")
+
     def test_validation_and_permissions(self):
         body = {
             **self.setup_payload, "base_url": "https://user:pass@example.test/v1", "wait_seconds": 301,

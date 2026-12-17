@@ -30,6 +30,7 @@ class BackupResourceTests(TestCase):
         providers = export_provider_rows()
         self.assertEqual(proxies[0]["password"], "代理密码")
         self.assertEqual(providers[1]["api_key"], "fixture-model-key")
+        self.assertNotIn("fallback_model", providers[1])
         self.assertEqual(providers[1]["proxy"], self.proxy.alias)
 
         LLMProvider.objects.all().delete()

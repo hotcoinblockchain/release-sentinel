@@ -247,6 +247,10 @@ def build_schema():
         "name": {**TEXT, "maxLength": 150}, "alias": {**TEXT, "pattern": r"^[-_a-zA-Z0-9]+$", "maxLength": 100},
         "enabled": {**BOOLEAN, "default": True}, "base_url": {**TEXT, "format": "uri", "maxLength": 500},
         "model": {**TEXT, "maxLength": 200},
+        "fallback_model": {
+            **TEXT, "maxLength": 200, "default": "",
+            "description": "同一接入的备用模型 ID。仅自动摘要可切换一次，空字符串关闭，PATCH 省略时保留。",
+        },
         "proxy": {**nullable(TEXT), "description": "代理的唯一别名，null 表示直连。"},
         "timeout_seconds": {
             **INTEGER, "minimum": 1, "maximum": 120,

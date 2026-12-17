@@ -111,6 +111,15 @@ class LLMClientTests(SimpleTestCase):
                 self.assertNotIn("never surface", str(raised.exception))
                 self.assertEqual(len(calls), 1)
 
+    def test_switch_policy_distinguishes_transient_status_and_explicit_backpressure(self):
+        for status, headers, allowed in (
+            (400, {}, False), (401, {}, False), (404, {}, False), (422, {}, False), (408, {}, True),
+            (429, {}, True), (503, {}, True), (503, {"Retry-After": "60"}, False),
+        ):
+            with self.subTest(status=status, headers=headers), self.assertRaises(LLMError) as error:
+                self.send(lambda _: httpx.Response(status, headers=headers))
+            self.assertEqual(error.exception.allows_model_switch, allowed)
+
     def test_total_timeout_and_disabled_proxy_fail_closed(self):
         async def slow(_request):
             await asyncio.sleep(0.1)
@@ -137,6 +146,7 @@ class LLMProviderAdminTests(TestCase):
         listing = reverse("admin:system_settings_llmprovider_changelist")
         fields = {
             "name": "Local model", "alias": "local", "base_url": "http://localhost:8080/v1", "model": "local",
+            "fallback_model": "local:free",
             "api_key": "probe-secret", "timeout_seconds": 20, "wait_seconds": 30, "max_input_chars": 20000,
             "max_output_tokens": 800, "output_token_parameter": "max_completion_tokens",
         }
@@ -150,6 +160,8 @@ class LLMProviderAdminTests(TestCase):
         edit = reverse("admin:system_settings_llmprovider_change", args=[provider.pk])
         page = self.client.get(edit)
         self.assertContains(page, 'value="probe-secret"')
+        self.assertContains(page, 'value="local:free"')
+        self.assertEqual(provider.fallback_model, "local:free")
         self.assertContains(page, "输出上限参数")
         self.assertContains(page, 'value="max_completion_tokens" selected')
         self.assertContains(self.client.get(listing), 'data-bulk-action="test_model"')
@@ -186,3 +198,4 @@ class LLMOutputParameterMigrationTests(TransactionTestCase):
 
         config = snapshot_provider(LLMProvider.objects.get(pk=record.pk))
         self.assertEqual((config.output_token_parameter, config.max_output_tokens), ("max_tokens", 937))
+        self.assertEqual(config.fallback_model, "")
