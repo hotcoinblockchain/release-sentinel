@@ -7,6 +7,7 @@ from django.utils import timezone
 
 from .delivery import cancel_deliveries
 from .models import CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, UpdateEvent, WebhookChannel
+from .pattern_filters import pattern_list
 from .registry_config import DEFAULT_NPM_REGISTRY, REGISTRY_SOURCES, REGISTRY_TARGET_FIELDS, normalize_registry_rules
 from .source_config import github_release_scan_pages
 from .task_queue import CHECK, CONNECTION_TEST, active_task_queue, enqueue_tasks, sync_paused_check
@@ -105,6 +106,22 @@ def authentication_scope(task):
 
 
 def detection_scope(source, kind, rules):
+    scope = _detection_defaults(source, kind, rules)
+    if not isinstance(scope, dict):
+        return scope
+    # The order and multiplicity of OR alternatives cannot change the monitored set.
+    scope = scope.copy()
+    for key in ("include", "exclude", "entry_include", "entry_exclude"):
+        if key in scope:
+            try:
+                scope[key] = sorted(set(pattern_list(scope[key])))
+            except ValueError:
+                # An invalid legacy rule must still be editable.
+                pass
+    return scope
+
+
+def _detection_defaults(source, kind, rules):
     # Previously saved rules may omit optional defaults now carried by the form.
     if not isinstance(rules, dict):
         return rules

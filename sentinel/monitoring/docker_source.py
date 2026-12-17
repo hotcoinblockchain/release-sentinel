@@ -1,5 +1,4 @@
 import base64
-from fnmatch import fnmatchcase
 import re
 from urllib.parse import urlencode
 from urllib.request import parse_http_list
@@ -11,6 +10,7 @@ from packaging.version import InvalidVersion, Version
 
 from .credentials import decrypt_secret
 from .http_cache import cache_key
+from .pattern_filters import matches_patterns
 from .registry_config import (
     normalize_docker_repository, normalize_docker_tag, normalize_docker_username,
     normalize_registry_rules, normalize_registry_token,
@@ -314,11 +314,10 @@ def scan_tags(registry, request, repository, rules):
         error.preview = {"mode": "new", "received": len(tags), "cached": cached, "complete": False}
         raise
 
-    include, exclude = rules.get("include", ""), rules.get("exclude", "")
     records = [
         record(repository, tag, tag)
         for tag in tags
-        if (not include or fnmatchcase(tag, include)) and not (exclude and fnmatchcase(tag, exclude))
+        if matches_patterns(tag, rules)
     ]
     excluded = {"name_filter": len(tags) - len(records)} if len(records) != len(tags) else {}
     return scan_result("new", records, len(tags), excluded, cached)

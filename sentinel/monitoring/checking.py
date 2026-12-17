@@ -1,6 +1,5 @@
 import logging
 from datetime import timedelta
-from fnmatch import fnmatchcase
 from functools import partial
 from itertools import batched, islice
 from urllib.parse import quote
@@ -17,6 +16,7 @@ from .github import github_release_matches, newest_github_release_id
 from .http_utils import release_notes_excerpt
 from .models import Delivery, Detection, MonitorTask, ObservedObject, QueueRecord, ReleaseSummary, UpdateEvent
 from .package_sources import newest_package_version_key
+from .pattern_filters import matches_patterns
 from .release_summaries import prepare_summary, wake_release_summaries
 from .source_errors import SourceError
 from .sources import task_source
@@ -77,11 +77,6 @@ def eligible_records(item, result):
             name = record["name"]
             if matches_patterns(name, item.rules):
                 yield name, record
-
-
-def matches_patterns(name, rules):
-    include, exclude = rules.get("include", ""), rules.get("exclude", "")
-    return (not include or fnmatchcase(name, include)) and not (exclude and fnmatchcase(name, exclude))
 
 
 def release_change(item, now, record, previous, *, capture_summary=False, initial_release_id=None):

@@ -1,6 +1,5 @@
 import time
 from datetime import datetime
-from fnmatch import fnmatchcase
 from functools import partial
 from threading import Lock
 from urllib.parse import quote
@@ -27,6 +26,7 @@ from .http_utils import object_payload as _object
 from .http_utils import release_notes_excerpt
 from .http_utils import text_field as _text
 from .models import CredentialReference, Detection
+from .pattern_filters import matches_patterns
 from .release_notes_source import (
     attach_summary_inputs, capture_options, fetch_with_release_notes, process_release_notes, summary_detail_body,
 )
@@ -134,9 +134,7 @@ class ReleaseScan(list):
 def github_release_matches(record, rules):
     if record["draft"] or (record["prerelease"] and not rules.get("include_prereleases")):
         return False
-    include, exclude = rules.get("include", ""), rules.get("exclude", "")
-    tag = record["tag"]
-    return (not include or fnmatchcase(tag, include)) and not (exclude and fnmatchcase(tag, exclude))
+    return matches_patterns(record["tag"], rules)
 
 
 def newest_github_release_id(records):

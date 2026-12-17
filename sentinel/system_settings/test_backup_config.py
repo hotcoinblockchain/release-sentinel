@@ -56,6 +56,30 @@ class ConfigurationBackupTests(TestCase):
         )
         Delivery.objects.create(event=cls.event, channel=cls.lark, payload={"event_type": "tag_created"})
 
+    def test_glob_backup_roundtrip_with_legacy_and_disabled_detections(self):
+        patterns = {"include": ["v*", "stable-*"], "exclude": ["*-beta*", "*-rc*"]}
+        self.task.detections.filter(kind="release").update(rules=patterns)
+        other = MonitorTask.objects.create(name="Versions", source="directory", web_url="https://example.test/")
+        other.detections.create(kind="version", rules={
+            **patterns, "pattern": "(?P<version>.+)", "entry_include": ["*.zip", "*.tar"],
+            "entry_exclude": ["*test*", "*old*"],
+        })
+        backup = create_backup(self.password)
+        Delivery.objects.all().delete()
+        UpdateEvent.objects.all().delete()
+        MonitorTask.objects.all().delete()
+        self.assertEqual(restore_backup(backup, self.password).tasks, 2)
+        self.assertEqual(restore_backup(backup, self.password).tasks, 0)
+        self.assertEqual(Detection.objects.get(kind="tag").rules, {"include": "v*", "exclude": ""})
+        self.assertEqual(Detection.objects.get(kind="release", enabled=False).rules, patterns)
+        self.assertEqual(Detection.objects.get(kind="version").rules["entry_exclude"], ["*test*", "*old*"])
+        document = read_backup(backup, self.password)
+        MonitorTask.objects.all().delete()
+        document["tasks"][1]["detections"][0]["rules"]["exclude"] = ["valid", 42]
+        with self.assertRaises(BackupError):
+            restore_backup(seal_backup(document, self.password), self.password)
+        self.assertFalse(MonitorTask.objects.exists())
+
     def test_portable_restore_keeps_secrets_and_bindings_without_runtime_state(self):
         registry_token = "isolated-registry-backup-value"
         registry = MonitorTask.objects.create(

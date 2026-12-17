@@ -1,4 +1,3 @@
-from fnmatch import fnmatchcase
 from html.parser import HTMLParser
 from posixpath import normpath
 from time import monotonic
@@ -9,6 +8,7 @@ import regex
 from django.conf import settings
 from packaging.version import InvalidVersion, Version
 
+from .pattern_filters import matches_patterns, pattern_list
 from .source_errors import SourceError
 
 
@@ -34,8 +34,8 @@ def _compile_rules(kind, rules):
         if rules.get("entry_type", "any") not in ("any", "file", "directory"):
             raise ValueError("目录条目类型请选择任意、文件或目录。")
         filters.extend(("entry_include", "entry_exclude"))
-    if any(not isinstance(rules.get(key, ""), str) for key in filters):
-        raise ValueError("包含和排除规则必须为 glob 文本。")
+    for key in filters:
+        pattern_list(rules.get(key, ""), key)
     try:
         compiled = regex.compile(pattern, regex.VERSION0)
     except (regex.error, ValueError, OverflowError, RecursionError, MemoryError):
@@ -47,10 +47,6 @@ def _compile_rules(kind, rules):
 
 def validate_version_rules(kind, rules):
     _compile_rules(kind, rules)
-
-
-def _included(value, include, exclude):
-    return (not include or fnmatchcase(value, include)) and not (exclude and fnmatchcase(value, exclude))
 
 
 def _resolve_link(base, value):
@@ -157,7 +153,7 @@ def extract_versions(text, final_url, kind, rules):
                     preview["samples"].append({"raw": raw, "version": version, "url": url})
                 else:
                     preview["samples_truncated"] = True
-                if not entry_eligible or not _included(version, rules.get("include", ""), rules.get("exclude", "")):
+                if not entry_eligible or not matches_patterns(version, rules):
                     continue
                 preview["eligible"] += 1
                 originals, links = groups.setdefault(version, (set(), set()))
@@ -182,9 +178,7 @@ def extract_versions(text, final_url, kind, rules):
             if entry_count > bound:
                 fail("limit", "下载目录链接候选数量超过上限。")
             name, url, link_type = entry
-            selected = (entry_type in ("any", link_type)) and _included(
-                name, rules.get("entry_include", ""), rules.get("entry_exclude", ""),
-            )
+            selected = (entry_type in ("any", link_type)) and matches_patterns(name, rules, entry=True)
             record_matches(name, url, selected)
 
         parser = _DirectoryLinks(on_href, remaining)

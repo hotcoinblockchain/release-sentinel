@@ -44,6 +44,20 @@ class TaskAPITests(TestCase):
         self.assertEqual(response.status_code, expected, response.content)
         return response.json()
 
+    def test_glob_lists_in_api_and_schema(self):
+        rules = {"include": ["v*"], "exclude": ["*-rc*", "*-beta*"]}
+        created = self.post(TASKS, github(detections={"release": rules}), 201)
+        self.assertEqual(created["detections"]["release"]["include"], "v*")
+        self.assertEqual(created["detections"]["release"]["exclude"], rules["exclude"])
+        for invalid in ([""], ["x\n*"], [True], ["x" * 256], ["v*"] * 21):
+            data = {"detections": {"release": {"exclude": invalid}}}
+            self.assertIn("detections.release.exclude", self.patch(created["id"], data, 400))
+        schema = self.client.get("/api/v1/openapi.json").json()["components"]["schemas"]
+        detections = schema["TaskCreate"]["properties"]["detections"]["properties"]
+        choices = detections["release"]["properties"]["exclude"]["oneOf"]
+        self.assertEqual([option["type"] for option in choices], ["string", "array"])
+        self.assertEqual(choices[1]["maxItems"], 20)
+
     def test_single_crud_defaults_filters_and_validation(self):
         first = self.post(TASKS, github(), 201)
         pk = first["id"]

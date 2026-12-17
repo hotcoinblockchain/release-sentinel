@@ -4,6 +4,7 @@ from django.views.decorators.http import require_safe
 from sentinel.monitoring.models import (
     CredentialReference, Delivery, Detection, MonitorTask, QueueRecord, ReleaseSummary, UpdateEvent, WebhookChannel,
 )
+from sentinel.monitoring.pattern_filters import MAX_GLOB_PATTERN_LENGTH, MAX_GLOB_PATTERNS, PATTERN_RULE
 from sentinel.monitoring.release_emphasis import GROUP_LABELS, MAX_KEYWORD_LENGTH, MAX_KEYWORDS_PER_GROUP
 from sentinel.monitoring.source_config import GITHUB_RELEASE_DEFAULT_SCAN_PAGES, GITHUB_RELEASE_MAX_SCAN_PAGES
 from sentinel.monitoring.task_config_io import DETECTION_RULES, TARGET_FIELDS
@@ -20,6 +21,14 @@ BOOLEAN = {"type": "boolean"}
 TIME = {"type": "string", "format": "date-time"}
 SECRET = {**TEXT, "writeOnly": True}
 DETAIL = {"type": "object"}
+PATTERNS = {
+    "oneOf": [
+        {**TEXT, "maxLength": MAX_GLOB_PATTERN_LENGTH},
+        {"type": "array", "maxItems": MAX_GLOB_PATTERNS,
+         "items": {**TEXT, "minLength": 1, "maxLength": MAX_GLOB_PATTERN_LENGTH}},
+    ],
+    "description": "单个 glob 字符串或 glob 字符串数组；多个模式按 OR 匹配，区分大小写，排除优先。",
+}
 
 
 def obj(properties, required=()):
@@ -57,7 +66,7 @@ def config_schemas(*, create=False):
     }
     targets["registry_token"] = SECRET
     rules = {}
-    rule_types = {bool: BOOLEAN, int: INTEGER, str: TEXT, dict: DETAIL}
+    rule_types = {bool: BOOLEAN, int: INTEGER, str: TEXT, dict: DETAIL, PATTERN_RULE: PATTERNS}
     for kinds in DETECTION_RULES.values():
         for kind, fields in kinds.items():
             rules.setdefault(str(kind), {}).update({name: rule_types[value[1]] for name, value in fields.items()})
