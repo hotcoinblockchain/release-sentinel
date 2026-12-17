@@ -1,6 +1,5 @@
 import re
 from collections import Counter
-from fnmatch import fnmatchcase
 from functools import partial
 from urllib.parse import quote
 from xml.etree import ElementTree
@@ -12,6 +11,7 @@ from packaging.version import Version
 from .credentials import decrypt_secret
 from .http_cache import cache_key
 from .http_utils import date_field, object_payload
+from .pattern_filters import matches_patterns
 from .registry_config import (
     DEFAULT_NPM_REGISTRY,
     normalize_maven_coordinate,
@@ -86,13 +86,12 @@ def _collection(metadata, cached, rules):
         exclude_flags.add("prerelease")
     if not rules.get("include_yanked"):
         exclude_flags.add("yanked")
-    include, exclude = rules["include"], rules["exclude"]
     excluded = Counter(metadata["excluded"])
     observed = []
     for row in metadata["items"]:
         reason = next((flag for flag in row["flags"] if flag in exclude_flags), None)
         value = row["value"]
-        if reason is None and ((include and not fnmatchcase(value, include)) or (exclude and fnmatchcase(value, exclude))):
+        if reason is None and not matches_patterns(value, rules):
             reason = "name_filter"
         if reason is None:
             observed.append(row)

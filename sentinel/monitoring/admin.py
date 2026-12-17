@@ -82,6 +82,7 @@ from .notifiers import (
     normalize_webhook_url,
 )
 from .ops_overview import can_view_overview, monitoring_overview
+from .pattern_filters import serialize_patterns
 from .registry_config import (
     DEFAULT_NPM_REGISTRY,
     normalize_docker_repository,
@@ -307,6 +308,24 @@ class NotificationChannelAutocompleteView(AutocompleteJsonView):
         return result
 
 
+class PatternListFormField(forms.CharField):
+    def __init__(self, **kwargs):
+        super().__init__(required=False, widget=UnfoldAdminTextareaWidget(attrs={"rows": 3}), **kwargs)
+
+    def prepare_value(self, value):
+        return "\n".join(value) if isinstance(value, list) else value
+
+    def clean(self, value):
+        # API and JSON import supply lists directly. Only the textarea uses line breaks.
+        if not isinstance(value, list):
+            text = super().clean(value)
+            value = [line.strip() for line in text.splitlines() if line.strip()]
+        try:
+            return serialize_patterns(value, self.label)
+        except ValueError as error:
+            raise ValidationError(str(error)) from None
+
+
 class MonitorTaskForm(forms.ModelForm):
     legacy_references = {
         "token_credential": "token_env", "git_username_credential": "git_username_env", "ssh_key_credential": "ssh_key_env",
@@ -344,21 +363,17 @@ class MonitorTaskForm(forms.ModelForm):
     for field, group in EMPHASIS_GROUP_FIELDS.items():
         locals()[field] = forms.CharField(label=GROUP_LABELS[group], required=False, widget=forms.Textarea(attrs={"rows": 3}))
     del field, group
-    release_include = forms.CharField(
-        label="Release 包含模式", max_length=255, required=False,
-        help_text="匹配 Release 的标签名，区分大小写。留空可包含所有标签。",
+    release_include = PatternListFormField(
+        label="Release 包含模式", help_text="每行一个 glob，区分大小写。匹配任一项即可，留空包含全部标签。",
     )
-    release_exclude = forms.CharField(
-        label="Release 排除模式", max_length=255, required=False,
-        help_text="排除优先。例如使用 *-rc* 排除常见的 RC 标签。",
+    release_exclude = PatternListFormField(
+        label="Release 排除模式", help_text="每行一个 glob，区分大小写。排除优先，例如 *-rc* 和 *-beta* 分两行填写。",
     )
-    tag_include = forms.CharField(
-        label="Tag 包含模式", max_length=255, required=False,
-        help_text="使用区分大小写的 glob 模式，例如 v1.*。留空可包含所有标签。",
+    tag_include = PatternListFormField(
+        label="Tag 包含模式", help_text="每行一个 glob，区分大小写。匹配任一项即可，留空包含全部标签。",
     )
-    tag_exclude = forms.CharField(
-        label="Tag 排除模式", max_length=255, required=False,
-        help_text="使用区分大小写的 glob 模式，例如 *-rc*。排除规则优先。",
+    tag_exclude = PatternListFormField(
+        label="Tag 排除模式", help_text="每行一个 glob，区分大小写。排除优先，例如 *-rc* 和 *-beta* 分两行填写。",
     )
     version_pattern = forms.CharField(
         label="版本提取正则", max_length=MAX_PATTERN_LENGTH, required=False, strip=False,
@@ -372,30 +387,33 @@ class MonitorTaskForm(forms.ModelForm):
         help_text="网页默认 single，目录默认 all。max 按 PEP 440 排序。修改提取范围后将建立新基线。",
     )
     version_strip_v = forms.BooleanField(label="去掉单个 v 或 V 前缀", required=False)
-    version_include = forms.CharField(
-        label="版本包含模式", max_length=255, required=False,
-        help_text="对规范化版本使用区分大小写的 glob。留空匹配全部。",
+    version_include = PatternListFormField(
+        label="版本包含模式", help_text="每行一个区分大小写的 glob，作用于规范化版本；留空匹配全部。",
     )
-    version_exclude = forms.CharField(
-        label="版本排除模式", max_length=255, required=False,
-        help_text="排除优先。例如 *rc* 可排除版本号含 rc 的候选。",
+    version_exclude = PatternListFormField(
+        label="版本排除模式", help_text="每行一个 glob，区分大小写。排除优先，例如 *-rc* 和 *-beta* 分两行填写。",
     )
     entry_type = forms.ChoiceField(
         label="目录条目类型", required=False,
         choices=(("", "默认 · 文件和目录"), ("any", "文件和目录"), ("file", "仅文件"), ("directory", "仅目录")),
     )
-    entry_include = forms.CharField(
-        label="目录条目包含模式", max_length=255, required=False,
-        help_text="对解码后的条目名称使用区分大小写的 glob，不含路径和末尾斜杠。",
+    entry_include = PatternListFormField(
+        label="目录条目包含模式", help_text="每行一个区分大小写的 glob，作用于解码后的条目名称。",
     )
-    entry_exclude = forms.CharField(label="目录条目排除模式", max_length=255, required=False)
+    entry_exclude = PatternListFormField(
+        label="目录条目排除模式", help_text="每行一个 glob，区分大小写。排除优先，例如 *-rc* 和 *-beta* 分两行填写。",
+    )
     registry_mode = forms.ChoiceField(
         label="监控模式", choices=REGISTRY_MODE_CHOICES, initial="new", required=False,
         help_text="按集合新增或标签指向变化选择监控模式。",
     )
     registry_tag = forms.CharField(label="标签", max_length=255, initial="latest", required=False)
-    registry_include = forms.CharField(label="名称包含模式", max_length=255, required=False, help_text="区分大小写的 glob。留空匹配全部。")
-    registry_exclude = forms.CharField(label="名称排除模式", max_length=255, required=False, help_text="区分大小写的 glob，排除规则优先。")
+    registry_include = PatternListFormField(
+        label="名称包含模式", help_text="每行一个 glob，区分大小写。匹配任一项即可，留空匹配全部。",
+    )
+    registry_exclude = PatternListFormField(
+        label="名称排除模式", help_text="每行一个 glob，区分大小写。排除优先，例如 *-rc* 和 *-beta* 分两行填写。",
+    )
     registry_include_prereleases = forms.BooleanField(label="包含预发布版本", required=False)
     registry_include_yanked = forms.BooleanField(label="包含已撤回版本", required=False)
     registry_token = forms.CharField(
