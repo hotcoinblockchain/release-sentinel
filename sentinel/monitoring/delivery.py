@@ -153,7 +153,8 @@ def process_due(client: httpx.Client, limit: int) -> int:
             "channel__url_credential", "channel__signing_credential", "channel__bot_token_credential",
             "channel__proxy",
             "event__detection",
-        ).filter(pk=delivery_id).first()
+            "event__release_summary",
+        ).defer("event__release_summary__input_body", "event__release_summary__text").filter(pk=delivery_id).first()
         if delivery is not None and _deliver(client, delivery):
             processed += 1
     return processed
@@ -183,6 +184,14 @@ def _deliver(client: httpx.Client, delivery: Delivery) -> bool:
         return False
 
     payload = delivery.payload
+    if target.kind == WebhookChannel.Kind.LARK and delivery.event_id and "release_summary" not in payload:
+        summary = getattr(delivery.event, "release_summary", None)
+        if summary and summary.status in (
+            ReleaseSummary.Status.FAILED, ReleaseSummary.Status.SKIPPED, ReleaseSummary.Status.CANCELED,
+        ):
+            payload = {**payload, "release_summary": {
+                "status": summary.status, "category": summary.error.partition(":")[0],
+            }}
     if delivery.manual_retries and delivery.event and delivery.event.event_type == UpdateEvent.Type.SOURCE_FAILED:
         payload = {
             **payload,

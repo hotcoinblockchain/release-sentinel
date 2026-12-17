@@ -15,7 +15,7 @@ PROXY_FIELDS = {
     "auth": str, "username": str, "enabled": bool, "notes": str,
 }
 PROVIDER_FIELDS = {
-    "alias": str, "name": str, "enabled": bool, "base_url": str, "model": str,
+    "alias": str, "name": str, "enabled": bool, "base_url": str, "model": str, "fallback_model": str,
     "timeout_seconds": int, "wait_seconds": int, "max_input_chars": int,
     "max_output_tokens": int, "output_token_parameter": str,
 }
@@ -61,7 +61,12 @@ def export_proxy_rows():
 
 @sensitive_variables()
 def export_provider_rows():
-    return [_provider_row(row) for row in LLMProvider.objects.select_related("proxy").order_by("alias")]
+    rows = [_provider_row(row) for row in LLMProvider.objects.select_related("proxy").order_by("alias")]
+    # Keep the legacy wire format when the optional feature is not used.
+    for row in rows:
+        if not row["fallback_model"]:
+            del row["fallback_model"]
+    return rows
 
 
 @sensitive_variables()
@@ -129,6 +134,8 @@ def restore_proxy_rows(rows):
 
 
 def restore_provider_rows(rows):
+    # Older encrypted backups have no fallback. Apply the default before schema and conflict checks.
+    rows = [{"fallback_model": "", **row} if isinstance(row, dict) else row for row in rows]
     return _restore_rows(
         rows, queryset=LLMProvider.objects.select_related("proxy"),
         fields={**PROVIDER_FIELDS, "proxy": (str, type(None)), "api_key": str},

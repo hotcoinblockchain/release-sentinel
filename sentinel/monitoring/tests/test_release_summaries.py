@@ -164,6 +164,126 @@ class ReleaseSummaryTests(TransactionTestCase):
             self.assertEqual(received["webhook.example.test"], webhook_payload)
             model.assert_called_once()
 
+    def enable_backup_model(self):
+        self.provider.fallback_model = "fixture/alternate:free"
+        self.provider.save(update_fields=["fallback_model"])
+
+    def test_fallback_uses_the_same_endpoint_and_notes_once_then_reuses_result(self):
+        self.enable_backup_model()
+        self.scan(2, None)
+        self.collector.release_summary_body.return_value = ("Release Notes for both models", False)
+        requests = []
+        client = httpx.AsyncClient
+
+        def receive(request):
+            self.assertEqual(str(request.url), "http://127.0.0.1:9999/v1/chat/completions")
+            requests.append(json.loads(request.content))
+            if len(requests) == 1:
+                return httpx.Response(429)
+            return httpx.Response(200, json={"model": "actual:free", "choices": [{"message": {"content": "摘要"}}]})
+
+        with patch("sentinel.system_settings.llm.httpx.AsyncClient", side_effect=lambda **options: client(
+            transport=httpx.MockTransport(receive), **options,
+        )):
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            worker.tick()
+            worker._io_job.result(timeout=5)
+            worker.tick()
+            worker._io_job.result(timeout=5)
+            worker.tick()
+
+        self.assertEqual([r["model"] for r in requests], ["fixture-model", "fixture/alternate:free"])
+        self.assertEqual(requests[0]["messages"], requests[1]["messages"])
+        self.collector.release_summary_body.assert_called_once()
+        summary = ReleaseSummary.objects.get()
+        self.assertEqual((summary.status, summary.model_name, summary.text), ("succeeded", "actual:free", "摘要"))
+        self.assertEqual(Delivery.objects.get().payload["release_summary"]["model"], "actual:free")
+        self.provider.refresh_from_db()
+        self.assertEqual(self.provider.model, "fixture-model")
+
+    def test_fallback_gives_earlier_deadline_priority_and_never_loops(self):
+        self.enable_backup_model()
+        self.scan(2, "first")
+        with patch("sentinel.monitoring.release_summaries.generate", side_effect=[
+            LLMError("empty_output", "empty"), Completion("ok", "fixture-model", 1), LLMError("timeout", "timeout"),
+        ]) as model:
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            worker.tick()
+            worker._io_job.result(timeout=5)
+            self.scan(3, "urgent")
+            ReleaseSummary.objects.filter(event__new_value="v3").update(deadline_at=timezone.now() + timedelta(seconds=10))
+            for _ in range(2):
+                worker.tick()
+                worker._io_job.result(timeout=5)
+            worker.tick()
+            self.assertIsNone(worker.current)
+        self.assertEqual([call.args[0].model for call in model.call_args_list],
+                         ["fixture-model", "fixture-model", "fixture/alternate:free"])
+        self.assertEqual(model.call_args_list[0].kwargs["timeout_seconds"], 45)
+        self.assertLessEqual(model.call_args_list[1].kwargs["timeout_seconds"], 10)
+        self.assertEqual(ReleaseSummary.objects.get(event__new_value="v3").status, "succeeded")
+        self.assertEqual(ReleaseSummary.objects.get(event__new_value="v2").status, "failed")
+        self.assertNotIn("release_summary", Delivery.objects.get(event__new_value="v2").payload)
+
+    def test_requeued_model_obeys_remaining_budget_and_configuration_after_restart(self):
+        self.enable_backup_model()
+        self.scan(2, "text")
+        with patch("sentinel.monitoring.release_summaries.generate", side_effect=LLMError("timeout", "timeout")) as model:
+            worker = ReleaseSummaryWorker(self.pool, self.collector)
+            worker.tick()
+            worker._io_job.result(timeout=5)
+            worker._finish_current()
+            summary = ReleaseSummary.objects.get()
+            self.assertEqual((summary.status, summary.model_name), ("pending", self.provider.fallback_model))
+            ReleaseSummary.objects.update(deadline_at=timezone.now() + timedelta(seconds=9))
+            self.finish_worker(ReleaseSummaryWorker(self.pool, self.collector))
+            self.assertEqual(model.call_count, 2)
+            self.assertEqual(model.call_args.args[0].model, self.provider.fallback_model)
+            self.assertLessEqual(model.call_args.kwargs["timeout_seconds"], 9)
+            self.scan(3, "text")
+            worker.tick()
+            worker._io_job.result(timeout=5)
+            worker._finish_current()
+            self.provider.fallback_model = ""
+            self.provider.save(update_fields=["fallback_model"])
+            worker.tick()
+            self.assertEqual(ReleaseSummary.objects.get(event__new_value="v3").status, "canceled")
+            self.assertEqual(model.call_count, 3)
+
+    def test_permanent_errors_and_retry_after_do_not_switch(self):
+        self.enable_backup_model()
+        worker = ReleaseSummaryWorker(self.pool, self.collector)
+        errors = [
+            LLMError("http", "bad request", status_code=400), LLMError("http", "missing", status_code=404),
+            LLMError("authorization", "no access"), LLMError("rate_limited", "wait", retry_after="120"),
+        ]
+        with patch("sentinel.monitoring.release_summaries.generate", side_effect=errors) as model:
+            for index, error in enumerate(errors, start=2):
+                self.scan(index, "Notes")
+                self.finish_worker(worker)
+                summary = ReleaseSummary.objects.get(event__new_value=f"v{index}")
+                self.assertEqual(summary.status, "failed")
+                self.assertIn(error.category, summary.error)
+        self.assertEqual(model.call_count, len(errors))
+
+    def test_lark_gets_only_safe_failure_reason(self):
+        self.task.channels.add(WebhookChannel.objects.create(name="Lark", kind="lark", url_env="SUMMARY_LARK"))
+        self.scan(2, "body")
+        with patch("sentinel.monitoring.release_summaries.generate", side_effect=LLMError("timeout", "private details")):
+            self.finish_worker(ReleaseSummaryWorker(self.pool, self.collector))
+        received = {}
+
+        def receive(request):
+            received[request.url.host] = json.loads(request.content)
+            return httpx.Response(200, json={"code": 0})
+
+        with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+            self.assertEqual(process_due(client, 10), 2)
+        self.assertIn("生成失败：等待超时", str(received["lark.example.test"]))
+        self.assertNotIn("private details", str(received))
+        self.assertNotIn("release_summary", received["webhook.example.test"])
+        self.assertTrue(all("release_summary" not in item.payload for item in Delivery.objects.all()))
+
     def test_old_excerpt_requires_targeted_fetch_and_failures_keep_detection_healthy(self):
         simulated = (
             LLMError("authorization", "模型服务认证失败。"),
@@ -371,7 +491,7 @@ class ReleaseSummaryMigrationTests(TransactionTestCase):
         item = Detection.objects.only("generation", "initialized_at", "last_value").get(pk=detection.pk)
         self.assertEqual((item.generation, item.initialized_at, item.last_value), (7, now, value))
         self.assertEqual(UpdateEvent.objects.get(pk=event.pk).summary_result()["status"], "not_generated")
-        self.assertEqual(Delivery.objects.get(pk=delivery.pk).payload, payload)
+        self.assertEqual(Delivery.objects.only("payload").get(pk=delivery.pk).payload, payload)
         entry = RequestCache.objects.get(pk=cache.pk)
         self.assertEqual((entry.etag, entry.payload), (cache.etag, cache.payload))
 

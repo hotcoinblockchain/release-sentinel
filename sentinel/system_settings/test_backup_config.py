@@ -288,3 +288,19 @@ class ConfigurationBackupTests(TestCase):
         CredentialReference.objects.filter(pk=self.token_credential.pk).update(encrypted_data="unreadable")
         backup = create_backup(self.password, sections=["tasks"])
         self.assertEqual(read_backup(backup, self.password)["credentials"], [])
+
+    def test_legacy_and_current_encrypted_model_backups(self):
+        provider = LLMProvider.objects.create(
+            name="Fixture", alias="model", base_url="https://models.example.test/v1",
+            model="primary", fallback_model="fixture:free",
+        )
+        current = create_backup(self.password, sections=["llm_providers"])
+        document = read_backup(current, self.password)
+        self.assertEqual(document["llm_providers"][0].pop("fallback_model"), "fixture:free")
+        legacy = seal_backup(document, self.password)
+        provider.delete()
+        for raw, expected in ((legacy, ""), (current, "fixture:free")):
+            self.assertEqual(restore_backup(raw, self.password).llm_providers, 1)
+            self.assertEqual(LLMProvider.objects.get().fallback_model, expected)
+            self.assertEqual(restore_backup(raw, self.password).llm_providers, 0)
+            LLMProvider.objects.all().delete()

@@ -384,6 +384,24 @@ def _ai_summary_text(payload):
     return f"{label}\n{text.replace('<', '＜').replace('>', '＞').replace('@', '＠')}"
 
 
+def _lark_summary_text(payload):
+    if text := _ai_summary_text(payload):
+        return text
+    summary = payload.get("release_summary") or {}
+    labels = {"failed": "生成失败", "skipped": "未生成", "canceled": "已取消"}
+    if not (label := labels.get(summary.get("status"))):
+        return ""
+    # Show only known reasons in group chats. Diagnostic details stay on the event.
+    reasons = {
+        "timeout": "等待超时", "rate_limited": "模型服务限流", "authorization": "模型认证失败",
+        "empty_input": "Release Notes 为空", "empty_output": "模型未返回文本",
+        "configuration": "模型接入不可用", "invalid_response": "模型响应无效",
+        "http": "模型服务请求失败", "network": "无法连接模型服务",
+    }
+    reason = reasons.get(summary.get("category"))
+    return f"AI 摘要\n{label}" + (f"：{reason}" if reason else "")
+
+
 def _lark_body(payload, target, now):
     heading, template = _notification_header(payload)
     summary = _lark_plain_text("")
@@ -419,7 +437,7 @@ def _lark_body(payload, target, now):
 
     text = _message_text(payload, target.prefix)
     text = _fit_text(text, lambda candidate: len(encode(candidate)) <= LARK_MAX_BYTES)
-    if ai := _ai_summary_text(payload):
+    if ai := _lark_summary_text(payload):
         ai_element = {"tag": "div", "text": _lark_plain_text("")}
         elements.insert(1, ai_element)
 

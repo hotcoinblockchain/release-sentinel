@@ -163,7 +163,8 @@ class LLMProviderForm(forms.ModelForm):
     class Meta:
         model = LLMProvider
         fields = (
-            "name", "alias", "enabled", "base_url", "api_key", "proxy", "model", "timeout_seconds", "wait_seconds",
+            "name", "alias", "enabled", "base_url", "api_key", "proxy", "model", "fallback_model",
+            "timeout_seconds", "wait_seconds",
             "max_input_chars", "max_output_tokens", "output_token_parameter",
         )
         help_texts = {"model": "可搜索列表，也可直接输入模型 ID。"}
@@ -263,12 +264,12 @@ class LLMProviderAdmin(ModelAdmin):
                              "elapsed_ms": result.elapsed_ms})
 
     def get_fieldsets(self, request, obj=None):
-        fields = self.form.Meta.fields[:7]
+        fields = self.form.Meta.fields[:8]
         if obj is not None and not self.has_change_permission(request, obj):
             fields = tuple(field for field in fields if field != "api_key")
         return [
             (None, {"fields": fields}),
-            ("高级设置", {"fields": self.form.Meta.fields[7:], "classes": ("collapse",)}),
+            ("高级设置", {"fields": self.form.Meta.fields[8:], "classes": ("collapse",)}),
         ]
 
     @method_decorator(sensitive_post_parameters("api_key"))

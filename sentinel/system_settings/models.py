@@ -133,6 +133,10 @@ class LLMProvider(models.Model):
     )
     encrypted_api_key = models.TextField(blank=True, editable=False)
     model = models.CharField("模型名称", max_length=200)
+    fallback_model = models.CharField(
+        "备用摘要模型", max_length=200, blank=True, default="",
+        help_text="可选择同一接入提供的 free 模型或输入其他模型 ID。仅在主模型暂时失败时切换一次，留空关闭。费用以接入方为准。",
+    )
     proxy = models.ForeignKey(
         ProxyServer, verbose_name="代理", on_delete=models.PROTECT, related_name="llm_providers", null=True, blank=True,
     )
@@ -156,6 +160,14 @@ class LLMProvider(models.Model):
         verbose_name = "LLM 接入"
         verbose_name_plural = "LLM 接入"
         ordering = ("name", "pk")
+
+    def clean(self):
+        super().clean()
+        if self.fallback_model:
+            if self.fallback_model == self.model:
+                raise ValidationError({"fallback_model": "备用模型需要与主模型不同。"})
+            if not self.fallback_model.isprintable() or self.fallback_model.strip() != self.fallback_model:
+                raise ValidationError({"fallback_model": "备用模型 ID 不能包含控制字符或首尾空白。"})
 
     @property
     def is_available(self):

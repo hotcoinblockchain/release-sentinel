@@ -29,7 +29,21 @@
     model.setAttribute("aria-controls", options.id);
     model.setAttribute("aria-expanded", "false");
 
+    const fallback = form.elements.namedItem("fallback_model");
+    const freeModels = document.createElement("datalist");
+    if (fallback) {
+        freeModels.id = "llm-free-models";
+        fallback.setAttribute("list", freeModels.id);
+        fallback.after(freeModels);
+    }
+
     let models = [];
+    function updateFreeModels() {
+        // Suggestions only. Never change the operator's saved model automatically.
+        const suggestions = models.filter(id => /(?:^|[:/])free$/i.test(id) && id !== model.value.trim());
+        freeModels.replaceChildren(...suggestions.map(id => new Option(id, id)));
+    }
+    model.addEventListener("change", updateFreeModels);
     let activeIndex = -1;
     let connectionKey;
     let attempted = false;
@@ -216,6 +230,7 @@
             generation += 1;
             controller?.abort();
             models = [];
+            updateFreeModels();
             setExpanded(false);
             status.textContent = "";
         }
@@ -265,6 +280,7 @@
                 return;
             }
             models = data.models.map(item => item.id);
+            updateFreeModels();
             status.textContent = models.length ? `已获取 ${models.length} 个模型。` : "未返回可选模型，可手动输入。";
             if (!options.hidden) showOptions(model.value);
         } catch {

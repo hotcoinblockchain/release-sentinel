@@ -23,7 +23,7 @@ class LLMProviderSerializer(serializers.ModelSerializer):
     class Meta:
         model = LLMProvider
         fields = (
-            "id", "name", "alias", "enabled", "base_url", "model", "proxy", "timeout_seconds", "wait_seconds",
+            "id", "name", "alias", "enabled", "base_url", "model", "fallback_model", "proxy", "timeout_seconds", "wait_seconds",
             "max_input_chars", "max_output_tokens", "output_token_parameter",
         )
 
@@ -33,7 +33,7 @@ class LLMProviders(Resource):
     queryset = LLMProvider.objects.select_related("proxy")
     serializer_class = LLMProviderSerializer
     form_class = LLMProviderForm
-    string_fields = ("name", "alias", "base_url", "api_key", "model", "proxy", "output_token_parameter")
+    string_fields = ("name", "alias", "base_url", "api_key", "model", "fallback_model", "proxy", "output_token_parameter")
     number_fields = ("timeout_seconds", "wait_seconds", "max_input_chars", "max_output_tokens")
     boolean_fields = ("enabled",)
     nullable_fields = ("proxy",)
