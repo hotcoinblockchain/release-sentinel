@@ -24,7 +24,8 @@ from sentinel.monitoring.source_config import (
     github_release_scan_pages, normalize_gitlab_api_url, normalize_gitlab_project, normalize_web_url,
 )
 from sentinel.monitoring.task_config_io import (
-    DETECTION_RULES, ReleaseSummaryConfigError, release_summary_fields, release_summary_settings,
+    DETECTION_RULES, ReleaseSummaryConfigError, normalize_detection_rule_value,
+    release_summary_fields, release_summary_settings,
 )
 from sentinel.monitoring.web_versions import MAX_PATTERN_LENGTH, validate_version_rules
 
@@ -172,8 +173,10 @@ def _validate_rules(source, kind, enabled, rules):
     if allowed is None or not isinstance(rules, dict) or not rules.keys() <= allowed.keys():
         raise BackupError("任务的检测项或规则不适用于当前来源。")
     for name, value in rules.items():
-        if type(value) is not allowed[name][1]:
-            raise BackupError("任务的检测规则字段类型无效。")
+        try:
+            normalize_detection_rule_value(value, allowed[name][1])
+        except ValueError as error:
+            raise BackupError(f"任务的检测规则字段无效：{error}") from None
         length_limit = MAX_PATTERN_LENGTH if name == "pattern" else 255
         if isinstance(value, str) and (len(value) > length_limit or "\x00" in value):
             raise BackupError("任务的检测规则字段内容无效。")

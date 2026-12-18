@@ -106,6 +106,8 @@ def _check_status(status):
         raise LLMError("rate_limited", "模型服务限流（HTTP 429）。")
     if 300 <= status < 400:
         raise LLMError("redirect", f"模型服务返回重定向（HTTP {status}）。")
+    if status in (408, 500, 502, 503, 504):
+        raise LLMError("transient_http", f"模型服务返回 HTTP {status}。")
     raise LLMError("http", f"模型服务返回 HTTP {status}。")
 
 

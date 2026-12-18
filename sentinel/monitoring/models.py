@@ -437,6 +437,8 @@ class ReleaseSummary(models.Model):
     deadline_at = models.DateTimeField()
     started_at = models.DateTimeField(null=True)
     finished_at = models.DateTimeField(null=True)
+    model_attempts = models.PositiveSmallIntegerField(default=0)
+    next_attempt_at = models.DateTimeField(null=True, blank=True)
     text = models.TextField(blank=True)
     error = models.CharField(max_length=500, blank=True)
 

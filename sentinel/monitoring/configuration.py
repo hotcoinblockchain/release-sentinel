@@ -107,7 +107,8 @@ def normalized_pattern_scope(rules, keys):
     scope = dict(rules)
     try:
         for key in keys:
-            scope[key] = normalize_patterns(scope.get(key, ""), label=f"{key} 规则")
+            patterns = normalize_patterns(scope.get(key, ""), label=f"{key} 规则")
+            scope[key] = tuple(sorted(set(patterns)))
     except ValueError:
         # 保留异常历史配置的原始值，让现有保存流程继续处理。
         return scope
